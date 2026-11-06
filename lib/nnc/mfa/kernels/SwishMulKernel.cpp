@@ -198,19 +198,20 @@ inline float stable_swish_gradient(float z)
     if (clamp_enabled)
       shader += "  av = metal::clamp(av, (float4)(-clamp_limit), (float4)(clamp_limit));\n  bv = min(bv, (float4)(clamp_limit));\n";
     // The sigmoid reads the gate itself; the soft caps bound its linear factor and the value.
-    // The fast tanh loses accuracy for large inputs, as in the tanh kernel.
+    // The fast tanh loses accuracy for large inputs, as in the tanh kernel. The sigmoid and the
+    // capped gate factor are evaluated before the safe block, which keeps the written order.
     if (upSoftCap)
       shader += "  av = up_soft_cap * precise::tanh(av / up_soft_cap);\n";
     if (gateSoftCap)
-      shader += std::string("  float4 result = av * (gate_soft_cap * precise::tanh(bv / gate_soft_cap)) * stable_sigmoid(") + (beta_is_one ? "bv" : "beta * bv") + ");\n";
+      shader += std::string("  const float4 sigmoid_b = stable_sigmoid(") + (beta_is_one ? "bv" : "beta * bv") + ");\n  const float4 gate_b = gate_soft_cap * precise::tanh(bv / gate_soft_cap);\n  float4 result;\n  {\n#pragma METAL fp math_mode(safe)\n    result = (av * gate_b) * sigmoid_b;\n  }\n";
     else if (beta_is_one)
-      shader += "  float4 result = av * bv * stable_sigmoid(bv);\n";
+      shader += "  const float4 sigmoid_b = stable_sigmoid(bv);\n  float4 result;\n  {\n#pragma METAL fp math_mode(safe)\n    result = (av * bv) * sigmoid_b;\n  }\n";
     else
-      shader += "  float4 result = av * bv * stable_sigmoid(beta * bv);\n";
+      shader += "  const float4 sigmoid_b = stable_sigmoid(beta * bv);\n  float4 result;\n  {\n#pragma METAL fp math_mode(safe)\n    result = (av * bv) * sigmoid_b;\n  }\n";
     if (!scale_is_one)
-      shader += "  result *= scale;\n";
+      shader += "  {\n#pragma METAL fp math_mode(safe)\n    result = result * scale;\n  }\n";
     if (weighted)
-      shader += "  result *= (float)(weight[(idx * 4) / row_width]);\n";
+      shader += "  {\n#pragma METAL fp math_mode(safe)\n    // Weight last, as written: fast-math must not reassociate the products.\n    result = result * (float)(weight[(idx * 4) / row_width]);\n  }\n";
     shader += R"(
   destination[idx] = (realA4)result;
 }
@@ -235,15 +236,15 @@ inline float stable_swish_gradient(float z)
     if (upSoftCap)
       shader += "  av = up_soft_cap * precise::tanh(av / up_soft_cap);\n";
     if (gateSoftCap)
-      shader += std::string("  float result = av * (gate_soft_cap * precise::tanh(bv / gate_soft_cap)) * stable_sigmoid(") + (beta_is_one ? "bv" : "beta * bv") + ");\n";
+      shader += std::string("  const float sigmoid_b = stable_sigmoid(") + (beta_is_one ? "bv" : "beta * bv") + ");\n  const float gate_b = gate_soft_cap * precise::tanh(bv / gate_soft_cap);\n  float result;\n  {\n#pragma METAL fp math_mode(safe)\n    result = (av * gate_b) * sigmoid_b;\n  }\n";
     else if (beta_is_one)
-      shader += "  float result = av * bv * stable_sigmoid(bv);\n";
+      shader += "  const float sigmoid_b = stable_sigmoid(bv);\n  float result;\n  {\n#pragma METAL fp math_mode(safe)\n    result = (av * bv) * sigmoid_b;\n  }\n";
     else
-      shader += "  float result = av * bv * stable_sigmoid(beta * bv);\n";
+      shader += "  const float sigmoid_b = stable_sigmoid(beta * bv);\n  float result;\n  {\n#pragma METAL fp math_mode(safe)\n    result = (av * bv) * sigmoid_b;\n  }\n";
     if (!scale_is_one)
-      shader += "  result *= scale;\n";
+      shader += "  {\n#pragma METAL fp math_mode(safe)\n    result = result * scale;\n  }\n";
     if (weighted)
-      shader += "  result *= (float)(weight[idx / row_width]);\n";
+      shader += "  {\n#pragma METAL fp math_mode(safe)\n    // Weight last, as written: fast-math must not reassociate the products.\n    result = result * (float)(weight[idx / row_width]);\n  }\n";
     shader += R"(
   destination[idx] = (realA)result;
 }

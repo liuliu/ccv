@@ -639,7 +639,13 @@ inline void segmented_int8_swiglu_shared_rows(
 )";
     shader += (descriptor.gateSoftCap || descriptor.upSoftCap) ? R"(
     destination[row] = (real)(soft_cap_swiglu(gate, up));)" : R"(
-    destination[row] = (real)(up * gate * stable_sigmoid(gate));)";
+    {
+      const float sigmoid_gate = stable_sigmoid(gate);
+      {
+#pragma METAL fp math_mode(safe)
+        destination[row] = (real)((up * gate) * sigmoid_gate);
+      }
+    })";
     shader += R"(
   }
 }
@@ -781,7 +787,13 @@ inline void segmented_int8_swiglu_shared_rows(
 )";
     shader += (descriptor.gateSoftCap || descriptor.upSoftCap) ? R"(
       destination[row_base + 0] = (real)(soft_cap_swiglu(gate, up));)" : R"(
-      destination[row_base + 0] = (real)(up * gate * stable_sigmoid(gate));)";
+      {
+        const float sigmoid_gate = stable_sigmoid(gate);
+        {
+#pragma METAL fp math_mode(safe)
+          destination[row_base + 0] = (real)((up * gate) * sigmoid_gate);
+        }
+      })";
     shader += R"(
     }
     if (lane == 1 && active1) {
@@ -795,7 +807,13 @@ inline void segmented_int8_swiglu_shared_rows(
 )";
     shader += (descriptor.gateSoftCap || descriptor.upSoftCap) ? R"(
       destination[row_base + 1] = (real)(soft_cap_swiglu(gate, up));)" : R"(
-      destination[row_base + 1] = (real)(up * gate * stable_sigmoid(gate));)";
+      {
+        const float sigmoid_gate = stable_sigmoid(gate);
+        {
+#pragma METAL fp math_mode(safe)
+          destination[row_base + 1] = (real)((up * gate) * sigmoid_gate);
+        }
+      })";
     shader += R"(
     }
   }
@@ -888,11 +906,13 @@ inline float stable_sigmoid(const float value)
   if (descriptor.gateSoftCap || descriptor.upSoftCap) {
     // The sigmoid reads the gate itself, while the soft caps bound its linear factor and up. The
     // fast tanh loses accuracy for large inputs, as in the tanh kernel.
-    shader += "inline float soft_cap_swiglu(const float gate, const float up)\n{\n  return (";
+    // The sigmoid and the capped factors are evaluated before the safe block, which keeps the
+    // written order (up * gate) * sigmoid.
+    shader += "inline float soft_cap_swiglu(const float gate, const float up)\n{\n  const float sigmoid_gate = stable_sigmoid(gate);\n  const float up_factor = ";
     shader += descriptor.upSoftCap ? "up_soft_cap * precise::tanh(up / up_soft_cap)" : "up";
-    shader += ") * (";
+    shader += ";\n  const float gate_factor = ";
     shader += descriptor.gateSoftCap ? "gate_soft_cap * precise::tanh(gate / gate_soft_cap)" : "gate";
-    shader += ") * stable_sigmoid(gate);\n}\n\n";
+    shader += ";\n  {\n#pragma METAL fp math_mode(safe)\n    return (up_factor * gate_factor) * sigmoid_gate;\n  }\n}\n\n";
   }
   appendRoutesSignature(shader);
   shader += R"(
@@ -971,10 +991,23 @@ inline float stable_sigmoid(const float value)
     up0 = clamp(up0, -clamp_limit, clamp_limit);
 )";
   shader += (descriptor.gateSoftCap || descriptor.upSoftCap) ? R"(
-    destination[row_base + 0] = (real)(
-      route_weight * soft_cap_swiglu(gate0, up0));)" : R"(
-    destination[row_base + 0] = (real)(
-      route_weight * up0 * gate0 * stable_sigmoid(gate0));)";
+    {
+      const float swiglu0 = soft_cap_swiglu(gate0, up0);
+      {
+#pragma METAL fp math_mode(safe)
+        // The capped SwiGLU, then the weight, as in the weighted SwishMul.
+        destination[row_base + 0] = (real)(swiglu0 * route_weight);
+      }
+    })" : R"(
+    {
+      const float sigmoid_gate0 = stable_sigmoid(gate0);
+      {
+#pragma METAL fp math_mode(safe)
+        // ((up * gate) * sigmoid) * weight, as in the weighted SwishMul: fast-math must not
+        // reassociate the weighted product.
+        destination[row_base + 0] = (real)(((up0 * gate0) * sigmoid_gate0) * route_weight);
+      }
+    })";
   shader += R"(
   }
 }
@@ -1026,11 +1059,13 @@ inline float stable_sigmoid(const float value)
   if (descriptor.gateSoftCap || descriptor.upSoftCap) {
     // The sigmoid reads the gate itself, while the soft caps bound its linear factor and up. The
     // fast tanh loses accuracy for large inputs, as in the tanh kernel.
-    shader += "inline float soft_cap_swiglu(const float gate, const float up)\n{\n  return (";
+    // The sigmoid and the capped factors are evaluated before the safe block, which keeps the
+    // written order (up * gate) * sigmoid.
+    shader += "inline float soft_cap_swiglu(const float gate, const float up)\n{\n  const float sigmoid_gate = stable_sigmoid(gate);\n  const float up_factor = ";
     shader += descriptor.upSoftCap ? "up_soft_cap * precise::tanh(up / up_soft_cap)" : "up";
-    shader += ") * (";
+    shader += ";\n  const float gate_factor = ";
     shader += descriptor.gateSoftCap ? "gate_soft_cap * precise::tanh(gate / gate_soft_cap)" : "gate";
-    shader += ") * stable_sigmoid(gate);\n}\n\n";
+    shader += ";\n  {\n#pragma METAL fp math_mode(safe)\n    return (up_factor * gate_factor) * sigmoid_gate;\n  }\n}\n\n";
   }
   appendRoutesSignature(shader);
   shader += R"(
@@ -1112,10 +1147,23 @@ inline float stable_sigmoid(const float value)
     up0 = clamp(up0, -clamp_limit, clamp_limit);
 )";
   shader += (descriptor.gateSoftCap || descriptor.upSoftCap) ? R"(
-    destination[row_base + 0] = (real)(
-      route_weight * soft_cap_swiglu(gate0, up0));)" : R"(
-    destination[row_base + 0] = (real)(
-      route_weight * up0 * gate0 * stable_sigmoid(gate0));)";
+    {
+      const float swiglu0 = soft_cap_swiglu(gate0, up0);
+      {
+#pragma METAL fp math_mode(safe)
+        // The capped SwiGLU, then the weight, as in the weighted SwishMul.
+        destination[row_base + 0] = (real)(swiglu0 * route_weight);
+      }
+    })" : R"(
+    {
+      const float sigmoid_gate0 = stable_sigmoid(gate0);
+      {
+#pragma METAL fp math_mode(safe)
+        // ((up * gate) * sigmoid) * weight, as in the weighted SwishMul: fast-math must not
+        // reassociate the weighted product.
+        destination[row_base + 0] = (real)(((up0 * gate0) * sigmoid_gate0) * route_weight);
+      }
+    })";
   shader += R"(
   }
 }
@@ -1167,11 +1215,13 @@ inline float stable_sigmoid(const float value)
   if (descriptor.gateSoftCap || descriptor.upSoftCap) {
     // The sigmoid reads the gate itself, while the soft caps bound its linear factor and up. The
     // fast tanh loses accuracy for large inputs, as in the tanh kernel.
-    shader += "inline float soft_cap_swiglu(const float gate, const float up)\n{\n  return (";
+    // The sigmoid and the capped factors are evaluated before the safe block, which keeps the
+    // written order (up * gate) * sigmoid.
+    shader += "inline float soft_cap_swiglu(const float gate, const float up)\n{\n  const float sigmoid_gate = stable_sigmoid(gate);\n  const float up_factor = ";
     shader += descriptor.upSoftCap ? "up_soft_cap * precise::tanh(up / up_soft_cap)" : "up";
-    shader += ") * (";
+    shader += ";\n  const float gate_factor = ";
     shader += descriptor.gateSoftCap ? "gate_soft_cap * precise::tanh(gate / gate_soft_cap)" : "gate";
-    shader += ") * stable_sigmoid(gate);\n}\n\n";
+    shader += ";\n  {\n#pragma METAL fp math_mode(safe)\n    return (up_factor * gate_factor) * sigmoid_gate;\n  }\n}\n\n";
   }
   appendRoutesSignature(shader);
   shader += R"(
@@ -1250,10 +1300,23 @@ inline float stable_sigmoid(const float value)
     up0 = clamp(up0, -clamp_limit, clamp_limit);
 )";
   shader += (descriptor.gateSoftCap || descriptor.upSoftCap) ? R"(
-    destination[row_base + 0] = (real)(
-      route_weight * soft_cap_swiglu(gate0, up0));)" : R"(
-    destination[row_base + 0] = (real)(
-      route_weight * up0 * gate0 * stable_sigmoid(gate0));)";
+    {
+      const float swiglu0 = soft_cap_swiglu(gate0, up0);
+      {
+#pragma METAL fp math_mode(safe)
+        // The capped SwiGLU, then the weight, as in the weighted SwishMul.
+        destination[row_base + 0] = (real)(swiglu0 * route_weight);
+      }
+    })" : R"(
+    {
+      const float sigmoid_gate0 = stable_sigmoid(gate0);
+      {
+#pragma METAL fp math_mode(safe)
+        // ((up * gate) * sigmoid) * weight, as in the weighted SwishMul: fast-math must not
+        // reassociate the weighted product.
+        destination[row_base + 0] = (real)(((up0 * gate0) * sigmoid_gate0) * route_weight);
+      }
+    })";
   shader += R"(
   }
 }
@@ -1693,11 +1756,13 @@ inline float stable_sigmoid(const float value)
   if (descriptor.gateSoftCap || descriptor.upSoftCap) {
     // The sigmoid reads the gate itself, while the soft caps bound its linear factor and up. The
     // fast tanh loses accuracy for large inputs, as in the tanh kernel.
-    shader += "inline float soft_cap_swiglu(const float gate, const float up)\n{\n  return (";
+    // The sigmoid and the capped factors are evaluated before the safe block, which keeps the
+    // written order (up * gate) * sigmoid.
+    shader += "inline float soft_cap_swiglu(const float gate, const float up)\n{\n  const float sigmoid_gate = stable_sigmoid(gate);\n  const float up_factor = ";
     shader += descriptor.upSoftCap ? "up_soft_cap * precise::tanh(up / up_soft_cap)" : "up";
-    shader += ") * (";
+    shader += ";\n  const float gate_factor = ";
     shader += descriptor.gateSoftCap ? "gate_soft_cap * precise::tanh(gate / gate_soft_cap)" : "gate";
-    shader += ") * stable_sigmoid(gate);\n}\n\n";
+    shader += ";\n  {\n#pragma METAL fp math_mode(safe)\n    return (up_factor * gate_factor) * sigmoid_gate;\n  }\n}\n\n";
   }
   appendRoutesSignature(shader);
   shader += R"(
@@ -1775,10 +1840,23 @@ inline float stable_sigmoid(const float value)
     up0 = clamp(up0, -clamp_limit, clamp_limit);
 )";
   shader += (descriptor.gateSoftCap || descriptor.upSoftCap) ? R"(
-    destination[row_base + 0] = (real)(
-      route_weight * soft_cap_swiglu(gate0, up0));)" : R"(
-    destination[row_base + 0] = (real)(
-      route_weight * up0 * gate0 * stable_sigmoid(gate0));)";
+    {
+      const float swiglu0 = soft_cap_swiglu(gate0, up0);
+      {
+#pragma METAL fp math_mode(safe)
+        // The capped SwiGLU, then the weight, as in the weighted SwishMul.
+        destination[row_base + 0] = (real)(swiglu0 * route_weight);
+      }
+    })" : R"(
+    {
+      const float sigmoid_gate0 = stable_sigmoid(gate0);
+      {
+#pragma METAL fp math_mode(safe)
+        // ((up * gate) * sigmoid) * weight, as in the weighted SwishMul: fast-math must not
+        // reassociate the weighted product.
+        destination[row_base + 0] = (real)(((up0 * gate0) * sigmoid_gate0) * route_weight);
+      }
+    })";
   shader += R"(
   }
 }
@@ -1943,11 +2021,13 @@ inline float stable_sigmoid(const float value)
   if (descriptor.gateSoftCap || descriptor.upSoftCap) {
     // The sigmoid reads the gate itself, while the soft caps bound its linear factor and up. The
     // fast tanh loses accuracy for large inputs, as in the tanh kernel.
-    shader += "inline float soft_cap_swiglu(const float gate, const float up)\n{\n  return (";
+    // The sigmoid and the capped factors are evaluated before the safe block, which keeps the
+    // written order (up * gate) * sigmoid.
+    shader += "inline float soft_cap_swiglu(const float gate, const float up)\n{\n  const float sigmoid_gate = stable_sigmoid(gate);\n  const float up_factor = ";
     shader += descriptor.upSoftCap ? "up_soft_cap * precise::tanh(up / up_soft_cap)" : "up";
-    shader += ") * (";
+    shader += ";\n  const float gate_factor = ";
     shader += descriptor.gateSoftCap ? "gate_soft_cap * precise::tanh(gate / gate_soft_cap)" : "gate";
-    shader += ") * stable_sigmoid(gate);\n}\n\n";
+    shader += ";\n  {\n#pragma METAL fp math_mode(safe)\n    return (up_factor * gate_factor) * sigmoid_gate;\n  }\n}\n\n";
   }
   appendRoutesSignature(shader);
   shader += R"(
@@ -2022,10 +2102,23 @@ inline float stable_sigmoid(const float value)
     up0 = clamp(up0, -clamp_limit, clamp_limit);
 )";
   shader += (descriptor.gateSoftCap || descriptor.upSoftCap) ? R"(
-    destination[row_base + 0] = (real)(
-      route_weight * soft_cap_swiglu(gate0, up0));)" : R"(
-    destination[row_base + 0] = (real)(
-      route_weight * up0 * gate0 * stable_sigmoid(gate0));)";
+    {
+      const float swiglu0 = soft_cap_swiglu(gate0, up0);
+      {
+#pragma METAL fp math_mode(safe)
+        // The capped SwiGLU, then the weight, as in the weighted SwishMul.
+        destination[row_base + 0] = (real)(swiglu0 * route_weight);
+      }
+    })" : R"(
+    {
+      const float sigmoid_gate0 = stable_sigmoid(gate0);
+      {
+#pragma METAL fp math_mode(safe)
+        // ((up * gate) * sigmoid) * weight, as in the weighted SwishMul: fast-math must not
+        // reassociate the weighted product.
+        destination[row_base + 0] = (real)(((up0 * gate0) * sigmoid_gate0) * route_weight);
+      }
+    })";
   shader += R"(
   }
 }
