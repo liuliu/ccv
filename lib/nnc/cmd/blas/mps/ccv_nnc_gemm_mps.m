@@ -321,6 +321,9 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 		const int w_qx_subtype = CCV_GET_DATA_TYPE(w->info.datatype) == CCV_QX ? (w->info.datatype & 0xf00) : 0;
 		const int w_qx_8i_rowwise = (w_qx_subtype == CCV_NNC_QX_8I_ROWWISE || w_qx_subtype == CCV_NNC_QX_8I_ROWWISE_X);
 		const uint32_t w_8i_rowwise_x_flags = w_qx_subtype == CCV_NNC_QX_8I_ROWWISE_X ? (uint32_t)w->info.reserved : 0;
+		// An FTQ format with a bit it does not define is not a weight any path here reads.
+		if (!ccv_nnc_8i_rowwise_x_ftq_bits_are_valid((int)w_8i_rowwise_x_flags))
+			return CCV_NNC_EXEC_INVALID;
 		const int activation_hadamard_256 = !!(w_8i_rowwise_x_flags & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256);
 		// The codec alone; the codebook is the slot in w->info.reserved.
 		const uint32_t w_8i_rowwise_x_format = (uint32_t)ccv_nnc_8i_rowwise_x_codec((int)w_8i_rowwise_x_flags);

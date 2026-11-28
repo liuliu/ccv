@@ -62,7 +62,7 @@ uint32_t SegmentedInt8SwiGLUDescriptor::groupsPerRow() const noexcept
 
 uint64_t SegmentedInt8SwiGLUDescriptor::inputScaleOffset() const noexcept
 {
-  // FTQ: the FP16 scales of the whole (expertCount N) x K blob, after its header (its schedule's scale_offset).
+  // FTQ: the FP16 scales of the whole (expertCount N) x K blob (its schedule's scale_offset).
   if (const uint32_t rate = segmentedFTQRate(format))
     return ccv_nnc_8i_rowwise_x_ftq_schedule_of_rate(rate, (uint64_t)expertCount * matrixDimensions[0], matrixDimensions[1]).scale_offset;
   // TMCQ: (rows / 16) (K / 16) tiles of 16n bits (tmcq_tile_count), for N % 16 == 0 and K % 16 == 0.
@@ -111,7 +111,7 @@ uint64_t SegmentedInt8SwiGLUDescriptor::inputScaleOffset() const noexcept
 
 uint64_t SegmentedInt8SwiGLUDescriptor::weightExpertStride() const noexcept
 {
-  // FTQ: an expert is (N / 16) (K / 16) tiles of 16 n bits; the kernel adds the blob's 32-byte header.
+  // FTQ: an expert is (N / 16) (K / 16) tiles of 16 n bits, the first at byte 0 of the blob.
   if (const uint32_t rate = segmentedFTQRate(format)) {
     CCV_NNC_MFA_PRECONDITION((matrixDimensions[0] % 16) == 0 && (matrixDimensions[1] % 16) == 0);
     const uint64_t expertBits =

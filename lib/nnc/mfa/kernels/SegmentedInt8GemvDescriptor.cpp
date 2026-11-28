@@ -118,7 +118,7 @@ uint64_t SegmentedInt8GemvDescriptor::inputScaleOffset() const noexcept
   const uint32_t K = matrixDimensions[1];
   if (format == 0)
     return ((uint64_t)expertCount * N * K + 127) & ~UINT64_C(127);
-  // FTQ: the scales of the whole (expertCount N) x K blob, after its header (its schedule's scale_offset).
+  // FTQ: the scales of the whole (expertCount N) x K blob (its schedule's scale_offset).
   if (const uint32_t rate = segmentedFTQRate(format))
     return ccv_nnc_8i_rowwise_x_ftq_schedule_of_rate(rate, (uint64_t)expertCount * N, K).scale_offset;
   const uint64_t payloadBits = segmentedTMCQRate(format) ?
@@ -139,7 +139,7 @@ uint64_t SegmentedInt8GemvDescriptor::weightExpertStride() const noexcept
     (uint64_t)N * groupsPerRow() * groupBits();
   CCV_NNC_MFA_PRECONDITION((expertBits % 8) == 0);
   // TMCQ / FTQ experts are whole tile rows read as 32-bit words (an FTQ expert starts expertBits / 8 bytes after the
-  // previous one, all after the blob's 32-byte header).
+  // previous one, the first at byte 0 of the blob).
   CCV_NNC_MFA_PRECONDITION(!(segmentedTMCQRate(format) || segmentedFTQRate(format)) || ((N % 16) == 0 && (expertBits % 32) == 0));
   return expertBits / 8;
 }

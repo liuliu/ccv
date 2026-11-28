@@ -102,7 +102,7 @@ static int _ccv_nnc_index_select_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hin
 		if (subtype == CCV_NNC_QX_8I_ROWWISE_X && (format == CCV_NNC_QX_8I_ROWWISE_IQ1_S || format == CCV_NNC_QX_8I_ROWWISE_IQ1_M))
 			return CCV_NNC_EXEC_INVALID;
 		// A TMCQ / FTQ / FTQ-VR tile spans 16 rows, thus a row cannot be gathered on its own (see
-		// CCV_NNC_QX_8I_ROWWISE_TMCQ_N16); FTQ blobs also carry a header of the whole tensor.
+		// CCV_NNC_QX_8I_ROWWISE_TMCQ_N16).
 		if (subtype == CCV_NNC_QX_8I_ROWWISE_X && ccv_nnc_8i_rowwise_x_is_tiled(format))
 			return CCV_NNC_EXEC_INVALID;
 		const size_t group_size = subtype == CCV_NNC_QX_8I_ROWWISE ? 1 : ccv_nnc_8i_rowwise_x_group_size(a->info.reserved);

@@ -1,6 +1,7 @@
 #include "ccv_nnc_mfa.hpp"
 #include "kernels/Dequantize8iRowwiseXDescriptor.hpp"
 #include "kernels/Dequantize8iRowwiseXKernel.hpp"
+#include "../ccv_nnc_ftq_schedule.inc"
 #include <cstring>
 
 using namespace ccv::nnc;
@@ -18,7 +19,7 @@ static size_t align_up(const size_t value, const size_t alignment) noexcept
 	return (value + alignment - 1) & ~(alignment - 1);
 }
 
-// Variable-rate FTQ (CCVFTQVR blobs, see CCV_NNC_QX_8I_ROWWISE_FTQ_VR_N16).
+// Variable-rate FTQ (see CCV_NNC_QX_8I_ROWWISE_FTQ_VR_N16).
 static bool is_ftq_vr(const uint32_t format) noexcept
 {
 	const uint32_t codec = format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK;
@@ -85,16 +86,13 @@ void ccv_nnc_mfa_encode_dequantize_8i_rowwise_x(ccv_nnc_mfa_context_t* context, 
 	descriptor.rowLength = (uint32_t)params.row_length;
 	descriptor.length = (uint32_t)params.length;
 	if (is_ftq_vr(params.format)) {
-		// The kernel switches over the blob's level mask (header words 3 and 4), read from the shared buffer: the pipeline
-		// is keyed by it. The tile row prefix after the header is bound again as a constant buffer.
+		// The kernel switches over the blob's level mask, derived from its tile row prefix read from the shared buffer:
+		// the pipeline is keyed by it. The prefix at the start of the blob is bound again as a constant buffer.
 		const uint8_t* const blob = static_cast<const uint8_t*>(tensors[0]->contents());
 		CCV_NNC_MFA_PRECONDITION(blob != nullptr);
-		// Bits 32 - 40 of the mask (n 72 ... 88) are bits 18 - 26 of the table word (header word 4); its bits 27 - 31 are not
-		// mask bits (zero, and the state window in 30 - 31).
-		uint32_t words[2];
-		memcpy(words, blob + tensor_offsets[0] + 20, sizeof(words));
-		descriptor.levelMask = (uint64_t)words[0] | ((uint64_t)((words[1] >> 18) & 0x1ffu) << 32);
-		encoder->setBuffer(tensors[0], tensor_offsets[0] + 32, NS::UInteger(6));
+		descriptor.levelMask = ccv_nnc_8i_rowwise_x_ftq_vr_level_mask(blob + tensor_offsets[0], row_count / 16, params.row_length / 16);
+		CCV_NNC_MFA_PRECONDITION(descriptor.levelMask != 0);
+		encoder->setBuffer(tensors[0], tensor_offsets[0], NS::UInteger(6));
 	}
 	encoder->setBuffer(tensors[0], tensor_offsets[0] + (size_t)descriptor.inputScaleOffset(), NS::UInteger(2));
 	encoder->setBuffer(tensors[1], tensor_offsets[1] + (size_t)descriptor.outputScaleOffset(), NS::UInteger(3));

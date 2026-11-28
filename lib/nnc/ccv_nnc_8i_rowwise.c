@@ -10,7 +10,7 @@
 #endif
 #include "ccv_nnc_8i_rowwise_packed_grids.inc"
 // The built-in pair codebook, ccv_nnc_trellis_builtin_table[2 k + parity] with k = (cw * 0x83DCD12D) >> 23:
-// TMCQ (and its quantizer) and FTQ table id 0.
+// TMCQ (and its quantizer) and FTQ with codebook slot 0.
 #include "ccv_nnc_trellis_builtin_table.inc"
 #include "ccv_nnc_codebook.h"
 #ifdef USE_DISPATCH
@@ -1435,7 +1435,7 @@ static void _ccv_nnc_8i_rowwise_packed_quant_iq3_xxs(const double* const y, cons
 	}
 }
 
-// A tile of T = 16 n bits from bit 256 + start of an FTQ blob (the code follows the 32-byte header). Pair j reads
+// A tile of T = 16 n bits from bit start of an FTQ blob (the code starts at byte 0). Pair j reads
 // the L-bit LSB-first window ending at floor((j + 1) T / 128), wrapping inside the tile (L = 16 + 2 window, see
 // CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_SHIFT), and takes pair (x * 0x83DCD12D) >> shift of the table with
 // x = state + (state >> 16) (x = state for L = 16; shift 23 for 512 pairs). shift 0: a quadrant-folded table
@@ -1451,7 +1451,7 @@ static void _ccv_nnc_8i_rowwise_ftq_decode_tile(const uint8_t* const input, cons
 	int p;
 	for (p = 0; p < T; p++)
 	{
-		const uint64_t b = 256 + start + p;
+		const uint64_t b = start + p;
 		bits[p] = (input[b >> 3] >> (b & 7)) & 1;
 	}
 	int pj;
@@ -2295,7 +2295,7 @@ typedef struct {
 	int window;
 	int n;
 	size_t row_length;
-	size_t bit_base; // Bit of the first tile: 0 for TMCQ, 256 (after the header) for FTQ, after the offsets for VR.
+	size_t bit_base; // Bit of the first tile: 0 for TMCQ and FTQ, after the tile row offsets for VR.
 	const int* rates; // Variable-rate FTQ: n_r per tile row; 0 for one rate n.
 	const uint32_t* offsets; // Variable-rate FTQ: the code word of tile row r; 0 for one rate n.
 	uint8_t* u8;
@@ -2363,10 +2363,8 @@ static void _ccv_nnc_8i_rowwise_trellis_quantize_tile_row(const ccv_nnc_8i_rowwi
 	ccfree(x);
 }
 
-// TMCQ writes the code from byte 0. FTQ writes the CCVFTQSR header ("CCVFTQSR", rows, cols, high_bits = 16 n,
-// drop_count = 0, table = built-in (id 0, log2 9), table_crc = 0) and the code after it. Variable-rate FTQ writes
-// the CCVFTQVR header (rows, cols, 16 nm, level_mask, table, table_crc), the R + 1 tile row word offsets and the
-// code at rates[r] (all nm without rates). All zero the padding up to the scales.
+// TMCQ and FTQ write the code from byte 0. Variable-rate FTQ writes the R + 1 tile row word offsets and the code
+// after them at rates[r] (all nm without rates). All zero the padding up to the scales.
 static size_t _ccv_nnc_quantize_8i_rowwise_x_trellis(const void* input, const int datatype, const size_t input_length, const size_t row_length, const int format, const int* const rates, void* output, const size_t output_length)
 {
 	const size_t row_count = input_length / row_length;
@@ -2406,23 +2404,15 @@ static size_t _ccv_nnc_quantize_8i_rowwise_x_trellis(const void* input, const in
 	memset(u8, 0, scale_offset);
 	const int window = (ftq || vr) ? 16 : 15;
 	uint32_t* offsets = 0;
-	if (ftq || vr)
-	{
-		// Bits 32 - 40 of the level mask (n 72 ... 88) go to bits 18 - 26 of the table word, see
-		// CCV_NNC_QX_8I_ROWWISE_FTQ_VR_N16.
-		const uint32_t header[6] = { (uint32_t)row_count, (uint32_t)row_length, (uint32_t)(16 * n), (uint32_t)level_mask, (9u << 8) | (uint32_t)((level_mask >> 32) << 18), 0 };
-		memcpy(u8, vr ? "CCVFTQVR" : "CCVFTQSR", 8);
-		memcpy(u8 + 8, header, sizeof(header));
-	}
 	if (vr)
 	{
-		// off[r + 1] = off[r] + C n_r / 2 words, written little-endian after the header.
+		// off[r + 1] = off[r] + C n_r / 2 words, written little-endian at the start of the blob.
 		offsets = (uint32_t*)ccmalloc(sizeof(uint32_t) * (tile_rows + 1));
 		offsets[0] = 0;
 		size_t r;
 		for (r = 0; r < tile_rows; r++)
 			offsets[r + 1] = offsets[r] + (uint32_t)(strips * (size_t)(rates ? rates[r] : n) / 2);
-		memcpy(u8 + 32, offsets, sizeof(uint32_t) * (tile_rows + 1));
+		memcpy(u8, offsets, sizeof(uint32_t) * (tile_rows + 1));
 	}
 	ccv_nnc_8i_rowwise_trellis_rows_t rows_data = {
 		.input = input,
@@ -2430,7 +2420,7 @@ static size_t _ccv_nnc_quantize_8i_rowwise_x_trellis(const void* input, const in
 		.window = window,
 		.n = n,
 		.row_length = row_length,
-		.bit_base = vr ? (32 + 4 * (tile_rows + 1)) * 8 : ftq ? 256 : 0,
+		.bit_base = vr ? 4 * (tile_rows + 1) * 8 : 0,
 		.rates = vr ? rates : 0,
 		.offsets = offsets,
 		.u8 = u8,
@@ -2987,36 +2977,18 @@ CCV_WARN_UNUSED(size_t) ccv_nnc_quantize_8i_rowwise_x_ftq_vr(const void* input, 
 	return _ccv_nnc_quantize_8i_rowwise_x_trellis(input, datatype, input_length, row_length, format, rates, output, output_length);
 }
 
-// The table of an FTQ header (table field, table_crc) against the tensor's codebook slot: id 0 is the built-in table
-// (log2 9, crc 0, slot 0); otherwise the slot is a registered table of 2^log2 pairs whose crc32 is table_crc. Bits
-// 16 - 17 are the structure, 0 plain, 1 quadrant fold (a non-zero id of 512 base pairs, the slot registered with
-// CCV_NNC_CODEBOOK_FOLD); bits 18 - 29 are zero (in a CCVFTQVR header bits 18 - 26 are level mask bits, which this
-// takes as they are, see ccv_nnc_8i_rowwise_x_ftq_table_field) and bits 30 - 31 are the state window of the tensor's
-// format (CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_SHIFT). Returns the table and the lookup shift (32 - log2, 0 when folded), or 0 if any check fails.
-static const int8_t* _ccv_nnc_8i_rowwise_ftq_table(const int format, const uint32_t field, const uint32_t table_crc, int* const shift)
+// The table of an FTQ tensor: its codebook slot's (0 the built-in table), with the lookup shift (32 - log2 P, 0 when
+// the slot is quadrant folded, CCV_NNC_CODEBOOK_FOLD, which registration allows for 512 pairs only). 0 if the slot is
+// not registered.
+static const int8_t* _ccv_nnc_8i_rowwise_ftq_table(const int format, int* const shift)
 {
 	const int slot = ccv_nnc_codebook_slot_of(format);
-	const uint32_t table_id = field & 0xff;
-	const uint32_t table_log2 = (field >> 8) & 0xff;
-	const uint32_t table_structure = (field >> 16) & 3;
-	if (ccv_nnc_8i_rowwise_x_ftq_header_window_mismatch(field, format) || table_structure > 1)
-		return 0;
 	const int slot_flags = ccv_nnc_codebook_flags(slot);
-	if (slot_flags < 0 || (table_structure == 1) != !!(slot_flags & CCV_NNC_CODEBOOK_FOLD) || (table_structure == 1 && (table_id == 0 || table_log2 != 9)))
-		return 0;
 	int entries = 0;
-	uint32_t crc = 0;
-	const int8_t* const table = ccv_nnc_codebook_get(slot, &entries, &crc);
+	const int8_t* const table = slot_flags >= 0 ? ccv_nnc_codebook_get(slot, &entries, 0) : 0;
 	if (!table)
 		return 0;
-	if (table_id == 0)
-	{
-		if (slot != 0 || table_log2 != 9 || table_crc != 0)
-			return 0;
-	} else if ((int)table_log2 != ccv_nnc_codebook_log2_entries(entries) || table_crc != crc)
-		// A table other than the built-in one is checked by its content: the id is not looked up.
-		return 0;
-	*shift = table_structure == 1 ? 0 : 32 - ccv_nnc_codebook_log2_entries(entries);
+	*shift = (slot_flags & CCV_NNC_CODEBOOK_FOLD) ? 0 : 32 - ccv_nnc_codebook_log2_entries(entries);
 	return table;
 }
 
@@ -3033,33 +3005,23 @@ static int _ccv_nnc_8i_rowwise_ftq_scales_valid(const uint8_t* const scales, con
 	return 1;
 }
 
-// Every check of the CCVFTQSR container, run at load time (ccv_nnc_8i_rowwise_x_ftq_load_check) and by the CPU decode,
+// Every check of a static-rate FTQ blob, run at load time (ccv_nnc_8i_rowwise_x_ftq_load_check) and by the CPU decode,
 // also in release builds: a wrong table or schedule would read past the table or the code. The blob must hold at
-// least the scale offset plus 2 bytes a row; the table it names is returned with its index shift.
+// least the scale offset plus 2 bytes a row; the table of the format's slot is returned with its index shift.
 static const int8_t* _ccv_nnc_8i_rowwise_ftq_container(const uint8_t* const u8, const size_t length, const int format, const size_t row_count, const size_t row_length, ccv_nnc_8i_rowwise_x_ftq_schedule_t* const schedule_out, int* const shift)
 {
 	if (!ccv_nnc_8i_rowwise_x_is_ftq(format) || (format & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256) || row_length == 0 || row_length % 16 != 0 || row_count == 0 || row_count % 16 != 0 || row_count > UINT32_MAX || row_length > UINT32_MAX)
 		return 0;
 	const ccv_nnc_8i_rowwise_x_ftq_schedule_t schedule = ccv_nnc_8i_rowwise_x_ftq_schedule(format, row_count, row_length);
-	if (schedule.high_bits > 1408 || length < schedule.scale_offset + 2 * row_count)
+	if (schedule.tile_bits > 1408 || length < schedule.scale_offset + 2 * row_count)
 		return 0;
-	// "CCVFTQSR", rows, cols, high_bits, drop_count, table, table_crc.
-	uint32_t header[6];
-	memcpy(header, u8 + 8, sizeof(header));
-	if (memcmp(u8, "CCVFTQSR", 8) != 0 || header[0] != row_count || header[1] != row_length || header[2] != schedule.high_bits || header[3] != schedule.drop_count)
-		return 0;
-	// The header's table must be the tensor's codebook slot, see _ccv_nnc_8i_rowwise_ftq_table. A mismatch would
-	// index out of the table.
-	const int8_t* const table = _ccv_nnc_8i_rowwise_ftq_table(format, header[4], header[5], shift);
+	const int8_t* const table = _ccv_nnc_8i_rowwise_ftq_table(format, shift);
 	if (!table)
 		return 0;
-	// The rest of the container: unused bits of the last code byte and the padding to the scales are zero,
-	// and the FP16 scales are finite and not negative (-0 passes).
-	const size_t code_end = 32 + (schedule.code_bits + 7) / 8;
-	if (schedule.code_bits % 8 != 0 && (u8[code_end - 1] >> (schedule.code_bits % 8)) != 0)
-		return 0;
+	// The padding to the scales is zero (every tile is whole bytes), and the FP16 scales are finite and not negative
+	// (-0 passes).
 	size_t p;
-	for (p = code_end; p < schedule.scale_offset; p++)
+	for (p = schedule.code_bits / 8; p < schedule.scale_offset; p++)
 		if (u8[p] != 0)
 			return 0;
 	if (!_ccv_nnc_8i_rowwise_ftq_scales_valid(u8 + schedule.scale_offset, row_count))
@@ -3076,28 +3038,17 @@ int ccv_nnc_8i_rowwise_x_resolve_inline(const void* const data, const size_t siz
 		return format;
 	if (!ccv_nnc_8i_rowwise_x_codebook_is_valid(format) || !data || size < inline_size)
 		return -1;
-	int flags = 0;
-	if (ccv_nnc_8i_rowwise_x_is_ftq_any(format))
-	{
-		// The FTQ blob after the codebook names its table structure in its header (table bits 16 - 17): 0 plain, 1
-		// quadrant fold. Its id, log2 and crc are checked against the resolved slot where the blob is decoded or
-		// loaded (_ccv_nnc_8i_rowwise_ftq_table); the id stays the one the blob was fitted with and is not looked up.
-		const uint8_t* const head = (const uint8_t*)data + inline_size;
-		if (size < inline_size + 32 || memcmp(head, ccv_nnc_8i_rowwise_x_is_ftq_vr(format) ? "CCVFTQVR" : "CCVFTQSR", 8) != 0)
-			return -1;
-		uint32_t field;
-		memcpy(&field, head + 24, 4);
-		const uint32_t structure = (field >> 16) & 3;
-		if (structure > 1)
-			return -1;
-		flags = structure ? CCV_NNC_CODEBOOK_FOLD : 0;
-	}
-	return ccv_nnc_codebook_resolve_inline_with_flags(data, format, flags);
+	const int resolved = ccv_nnc_codebook_resolve_inline(data, format);
+	// The prefix's flags word names a folded table, which exists for FTQ and FTQ-VR only.
+	if (resolved < 0 || ((ccv_nnc_codebook_flags(ccv_nnc_codebook_slot_of(resolved)) & CCV_NNC_CODEBOOK_FOLD) && !ccv_nnc_8i_rowwise_x_is_ftq_any(format)))
+		return -1;
+	return resolved;
 }
 
 int ccv_nnc_8i_rowwise_x_ftq_load_check(const void* const data, const size_t length, const int format, const size_t row_count, const size_t row_length)
 {
-	if (!ccv_nnc_8i_rowwise_x_is_ftq(format) || row_length == 0 || row_count == 0 || row_count % 16 != 0 || row_length % 16 != 0)
+	// The bounds come before the schedule, whose byte counts are products of them.
+	if (!data || !ccv_nnc_8i_rowwise_x_is_ftq(format) || !ccv_nnc_8i_rowwise_x_codebook_is_valid(format) || row_length == 0 || row_count == 0 || row_count % 16 != 0 || row_length % 16 != 0 || row_count > UINT32_MAX || row_length > UINT32_MAX)
 		return -1;
 	// A stored blob is exactly the size its schedule gives.
 	if (length != ccv_nnc_8i_rowwise_x_ftq_schedule(format, row_count, row_length).scale_offset + 2 * row_count)
@@ -3106,55 +3057,47 @@ int ccv_nnc_8i_rowwise_x_ftq_load_check(const void* const data, const size_t len
 	return _ccv_nnc_8i_rowwise_ftq_container((const uint8_t*)data, length, format, row_count, row_length, 0, &shift) ? 0 : -1;
 }
 
-// The 41-bit CCVFTQVR level mask of header words 3 (bits 0 - 31) and 4 (bits 18 - 26 as bits 32 - 40), see
-// CCV_NNC_QX_8I_ROWWISE_FTQ_VR_N16. Bits 27 - 31 of word 4 are not level mask bits (27 - 29 are zero, 30 - 31 the state
-// window).
-static inline uint64_t _ccv_nnc_8i_rowwise_ftq_vr_level_mask(const uint32_t* const header)
+int ccv_nnc_8i_rowwise_x_ftq_data_is_valid(const void* const data, const size_t size, const int format, const int datatype, const size_t row_count, const size_t row_length)
 {
-	return (uint64_t)header[3] | ((uint64_t)((header[4] >> 18) & 0x1ffu) << 32);
+	if (!ccv_nnc_8i_rowwise_x_is_ftq_any(format))
+		return 1;
+	// Static-rate FTQ has an FP16 or FP32 base, variable-rate FTQ FP16 only.
+	if (datatype != CCV_16F && (datatype != CCV_32F || !ccv_nnc_8i_rowwise_x_is_ftq(format)))
+		return 0;
+	const int resolved = ccv_nnc_8i_rowwise_x_resolve_inline(data, size, format);
+	if (resolved < 0)
+		return 0;
+	const size_t inline_size = ccv_nnc_8i_rowwise_x_inline_codebook_size(format);
+	const void* const blob = (const uint8_t*)data + inline_size;
+	const size_t blob_bytes = size - inline_size;
+	if (ccv_nnc_8i_rowwise_x_is_ftq_vr(format))
+		return ccv_nnc_8i_rowwise_x_ftq_vr_check(blob, blob_bytes, resolved, row_count, row_length, 0) == 0;
+	return ccv_nnc_8i_rowwise_x_ftq_load_check(blob, blob_bytes, resolved, row_count, row_length) == 0;
 }
 
 int ccv_nnc_8i_rowwise_x_ftq_vr_check(const void* const data, const size_t length, const int format, const size_t row_count, const size_t row_length, uint64_t* const level_mask_out)
 {
-	if (!ccv_nnc_8i_rowwise_x_is_ftq_vr(format) || (format & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256) || row_length == 0 || row_length % 16 != 0 || row_count == 0 || row_count % 16 != 0 || row_count > UINT32_MAX || row_length > UINT32_MAX)
+	if (!data || !ccv_nnc_8i_rowwise_x_is_ftq_vr(format) || !ccv_nnc_8i_rowwise_x_codebook_is_valid(format) || (format & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256) || row_length == 0 || row_length % 16 != 0 || row_count == 0 || row_count % 16 != 0 || row_count > UINT32_MAX || row_length > UINT32_MAX)
 		return -1;
 	const uint8_t* const u8 = (const uint8_t*)data;
 	const size_t tile_rows = row_count / 16;
 	const size_t tiles = row_length / 16;
 	const uint64_t nm = (uint64_t)ccv_nnc_8i_rowwise_x_ftq_vr_rate(format);
-	const size_t code_start = 32 + 4 * (tile_rows + 1);
+	const size_t code_start = 4 * (tile_rows + 1);
 	const size_t scale_offset = (code_start + tile_rows * tiles * 2 * nm + 127) & ~(size_t)127;
 	// The blob is exactly scale_offset + 2 rows bytes.
-	if (length != scale_offset + 2 * row_count || memcmp(u8, "CCVFTQVR", 8) != 0)
-		return -1;
-	uint32_t header[6];
-	memcpy(header, u8 + 8, sizeof(header));
-	if (header[0] != row_count || header[1] != row_length || header[2] != 16 * nm)
-		return -1;
-	const uint64_t level_mask = _ccv_nnc_8i_rowwise_ftq_vr_level_mask(header);
-	// Levels are n = 8 + 2 i for i = 0 .. 40 (n 8 ... 88); at most 6 of them.
-	if ((level_mask >> 41) != 0 || __builtin_popcountll(level_mask) > 6)
+	if (length != scale_offset + 2 * row_count)
 		return -1;
 	int shift;
-	if (!_ccv_nnc_8i_rowwise_ftq_table(format, header[4], header[5], &shift))
+	if (!_ccv_nnc_8i_rowwise_ftq_table(format, &shift))
+		return -1;
+	// off[0] = 0, every tile row a non-zero multiple of C words with n_r in 8 ... 88, at most 6 rates (the level mask),
+	// and the code within the R C 2 nm byte budget.
+	const uint64_t level_mask = ccv_nnc_8i_rowwise_x_ftq_vr_level_mask(u8, tile_rows, tiles);
+	if (!level_mask)
 		return -1;
 	uint32_t previous;
-	memcpy(&previous, u8 + 32, 4);
-	if (previous != 0)
-		return -1;
-	size_t r;
-	for (r = 0; r < tile_rows; r++)
-	{
-		uint32_t next;
-		memcpy(&next, u8 + 32 + 4 * (r + 1), 4);
-		// Non-decreasing, a multiple of C words per tile row (n_r even), and n_r a level of the mask (n_r = 0 is none).
-		if (next < previous || (next - previous) % tiles != 0)
-			return -1;
-		const uint64_t nr = 2 * (uint64_t)(next - previous) / tiles;
-		if (nr < 8 || nr > 88 || !(level_mask & ((uint64_t)1 << ((nr - 8) / 2))))
-			return -1;
-		previous = next;
-	}
+	memcpy(&previous, u8 + 4 * tile_rows, 4);
 	if ((uint64_t)previous * 2 > (uint64_t)tile_rows * tiles * nm)
 		return -1;
 	size_t p;
@@ -3228,7 +3171,7 @@ int ccv_nnc_dequantize_8i_rowwise_x(const void* input, const int datatype, const
 	const uint8_t* const scales = u8 + scale_offset;
 	if (ccv_nnc_8i_rowwise_x_is_ftq(format))
 	{
-		// Every check of the FTQ container returns -1 (_ccv_nnc_8i_rowwise_ftq_container).
+		// Every check of the FTQ blob returns -1 (_ccv_nnc_8i_rowwise_ftq_container).
 		if (datatype != CCV_16F)
 			return -1;
 		ccv_nnc_8i_rowwise_x_ftq_schedule_t schedule;
@@ -3247,8 +3190,8 @@ int ccv_nnc_dequantize_8i_rowwise_x(const void* input, const int datatype, const
 			for (tc = 0; tc < strips; tc++)
 			{
 				int8_t q8[256];
-				const uint64_t start = ((uint64_t)tr * strips + tc) * schedule.high_bits;
-				_ccv_nnc_8i_rowwise_ftq_decode_tile(u8, start, (int)schedule.high_bits, ccv_nnc_8i_rowwise_x_ftq_window(format), table, shift, q8);
+				const uint64_t start = ((uint64_t)tr * strips + tc) * schedule.tile_bits;
+				_ccv_nnc_8i_rowwise_ftq_decode_tile(u8, start, (int)schedule.tile_bits, ccv_nnc_8i_rowwise_x_ftq_window(format), table, shift, q8);
 				int t;
 				for (t = 0; t < 256; t++)
 					_ccv_nnc_8i_rowwise_packed_write_value(output, datatype, ((size_t)tr * 16 + t / 16) * row_length + tc * 16 + t % 16, scale[t / 16] * q8[t]);
@@ -3258,23 +3201,20 @@ int ccv_nnc_dequantize_8i_rowwise_x(const void* input, const int datatype, const
 	}
 	if (ccv_nnc_8i_rowwise_x_is_ftq_vr(format))
 	{
-		// Every check of the CCVFTQVR container returns -1, also in release builds (ccv_nnc_8i_rowwise_x_ftq_vr_check).
+		// Every check of the variable-rate blob returns -1, also in release builds (ccv_nnc_8i_rowwise_x_ftq_vr_check).
 		// payload_length is the caller's buffer after any inline codebook (it may be a padded tensor, checked >= above);
 		// the blob is its first
 		// ccv_nnc_8i_rowwise_x_data_size bytes.
 		if (datatype != CCV_16F || ccv_nnc_8i_rowwise_x_ftq_vr_check(u8, ccv_nnc_8i_rowwise_x_data_size(format, datatype, output_length, row_length), format, row_count, row_length, 0) != 0)
 			return -1;
-		uint32_t header[6];
-		memcpy(header, u8 + 8, sizeof(header));
 		int shift;
-		const int8_t* const table = _ccv_nnc_8i_rowwise_ftq_table(format, header[4], header[5], &shift);
+		const int8_t* const table = _ccv_nnc_8i_rowwise_ftq_table(format, &shift);
 		const size_t tile_rows = row_count / 16;
 		const size_t strips = row_length / 16;
-		// Tile tc of tile row r: 16 n_r bits from word off[r] + tc n_r / 2 of the code, which starts at word 8 + R + 1;
-		// _ccv_nnc_8i_rowwise_ftq_decode_tile counts bits from bit 256 (word 8).
+		// Tile tc of tile row r: 16 n_r bits from word off[r] + tc n_r / 2 of the code, which starts at word R + 1.
 		parallel_for(tr, (int)tile_rows) {
 			uint32_t off[2];
-			memcpy(off, u8 + 32 + 4 * (size_t)tr, sizeof(off));
+			memcpy(off, u8 + 4 * (size_t)tr, sizeof(off));
 			const int nr = (int)(2 * (off[1] - off[0]) / strips);
 			double scale[16];
 			int i;

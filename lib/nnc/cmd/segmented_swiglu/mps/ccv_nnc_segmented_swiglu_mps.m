@@ -76,6 +76,10 @@ static int _ccv_nnc_segmented_swiglu_shared_forw(const float clamp, const float 
 	const int up_rowwise = up_subtype == CCV_NNC_QX_8I_ROWWISE || up_subtype == CCV_NNC_QX_8I_ROWWISE_X;
 	const uint32_t gate_format = gate_subtype == CCV_NNC_QX_8I_ROWWISE_X ? (uint32_t)ccv_nnc_8i_rowwise_x_kernel_format(gate_w->info.reserved) : 0;
 	const uint32_t up_format = up_subtype == CCV_NNC_QX_8I_ROWWISE_X ? (uint32_t)ccv_nnc_8i_rowwise_x_kernel_format(up_w->info.reserved) : 0;
+	// An FTQ format with a bit it does not define is not a weight any path here reads.
+	if ((gate_subtype == CCV_NNC_QX_8I_ROWWISE_X && !ccv_nnc_8i_rowwise_x_ftq_bits_are_valid(gate_w->info.reserved)) ||
+		(up_subtype == CCV_NNC_QX_8I_ROWWISE_X && !ccv_nnc_8i_rowwise_x_ftq_bits_are_valid(up_w->info.reserved)))
+		return CCV_NNC_EXEC_INVALID;
 	// TMCQ kernels take the codebook format; it equals gate_format for the built-in table.
 	uint32_t gate_codebook_format = gate_format;
 	mtl_buffer_t* codebook;
@@ -365,6 +369,10 @@ static int _ccv_nnc_segmented_swiglu_routed_forw(const ccv_nnc_cmd_t cmd, ccv_nn
 	const int up_rowwise = up_subtype == CCV_NNC_QX_8I_ROWWISE || up_subtype == CCV_NNC_QX_8I_ROWWISE_X;
 	const uint32_t gate_format = gate_subtype == CCV_NNC_QX_8I_ROWWISE_X ? (uint32_t)ccv_nnc_8i_rowwise_x_kernel_format(gate_w->info.reserved) : 0;
 	const uint32_t up_format = up_subtype == CCV_NNC_QX_8I_ROWWISE_X ? (uint32_t)ccv_nnc_8i_rowwise_x_kernel_format(up_w->info.reserved) : 0;
+	// An FTQ format with a bit it does not define is not a weight any path here reads.
+	if ((gate_subtype == CCV_NNC_QX_8I_ROWWISE_X && !ccv_nnc_8i_rowwise_x_ftq_bits_are_valid(gate_w->info.reserved)) ||
+		(up_subtype == CCV_NNC_QX_8I_ROWWISE_X && !ccv_nnc_8i_rowwise_x_ftq_bits_are_valid(up_w->info.reserved)))
+		return CCV_NNC_EXEC_INVALID;
 	// TMCQ kernels take the codebook format; it equals gate_format for the built-in table.
 	uint32_t gate_codebook_format = gate_format;
 	mtl_buffer_t* codebook;
@@ -372,7 +380,7 @@ static int _ccv_nnc_segmented_swiglu_routed_forw(const ccv_nnc_cmd_t cmd, ccv_nn
 		return CCV_NNC_EXEC_INVALID;
 	// TMCQ and FTQ are a 16 x 16 tile grid (K % 16, N % 16); the other packed codecs take whole 256-weight blocks.
 	const int rowwise_shape_supported = gate_format == 0 ? (K % 4) == 0 : ccv_nnc_8i_rowwise_x_is_tiled(gate_format) ? (K % 16) == 0 && (N % 16) == 0 : (K % 256) == 0 && (N % 256) == 0;
-	// Static-rate FTQ gate and up: each one CCVFTQSR blob of expert_count N x K experts (as SEGMENTED_GEMM_FORWARD), at
+	// Static-rate FTQ gate and up: each one blob of expert_count N x K experts (as SEGMENTED_GEMM_FORWARD), at
 	// the same rate and codebook slot, with an FP16 or FP32 base matching the activation, read as 32-bit words. A few
 	// rows take the packed SwiGLU kernel, gate and up in one pass; larger batches take the W8A8
 	// segmented scaled SwiGLU, decoding the tiles in registers (N % 64, K % 64) or expanding the selected experts to int8

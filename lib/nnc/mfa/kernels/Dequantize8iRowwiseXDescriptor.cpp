@@ -26,7 +26,7 @@ static uint32_t tmcq_rate(const uint32_t format) noexcept
 	return 16 + 2 * ((format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK) - CCV_NNC_QX_8I_ROWWISE_TMCQ_N16);
 }
 
-// FTQ (CCVFTQSR blobs, see CCV_NNC_QX_8I_ROWWISE_FTQ_N16).
+// FTQ (see CCV_NNC_QX_8I_ROWWISE_FTQ_N16).
 static bool is_ftq(const uint32_t format) noexcept
 {
 	const uint32_t codec = format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK;
@@ -38,7 +38,7 @@ static uint32_t ftq_rate(const uint32_t format) noexcept
 	return 8 + 2 * ((format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK) - CCV_NNC_QX_8I_ROWWISE_FTQ_BLOCK_FIRST);
 }
 
-// Variable-rate FTQ (CCVFTQVR blobs, see CCV_NNC_QX_8I_ROWWISE_FTQ_VR_N16); its mean rate.
+// Variable-rate FTQ (see CCV_NNC_QX_8I_ROWWISE_FTQ_VR_N16); its mean rate.
 static bool is_ftq_vr(const uint32_t format) noexcept
 {
 	const uint32_t codec = format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK;
@@ -105,7 +105,7 @@ uint32_t Dequantize8iRowwiseXDescriptor::groupsPerRow() const noexcept {
 uint32_t Dequantize8iRowwiseXDescriptor::groupBits() const noexcept {
 	if (is_tmcq(format))
 		return 16 * tmcq_rate(format);
-	// 16 n bits per tile, after the 32-byte FTQ header (inputScaleOffset).
+	// 16 n bits per tile.
 	if (is_ftq(format))
 		return 16 * ftq_rate(format);
 	// The variable-rate FTQ budget: 16 nm bits per tile on average.
@@ -157,8 +157,8 @@ uint32_t Dequantize8iRowwiseXDescriptor::tileTail() const noexcept {
 
 uint64_t Dequantize8iRowwiseXDescriptor::inputScaleOffset() const noexcept {
 	const uint64_t payloadBits = (uint64_t)totalGroups() * groupBits();
-	// The 32-byte header, and for variable-rate FTQ the R + 1 word tile row offsets after it.
-	const uint64_t payloadBytes = (payloadBits + 7) / 8 + (is_ftq(format) ? 32 : 0) + (is_ftq_vr(format) ? 32 + 4 * ((uint64_t)rowCount() / 16 + 1) : 0);
+	// Variable-rate FTQ: the R + 1 word tile row offsets in front of the code.
+	const uint64_t payloadBytes = (payloadBits + 7) / 8 + (is_ftq_vr(format) ? 4 * ((uint64_t)rowCount() / 16 + 1) : 0);
 	return align_up_64(payloadBytes, 128);
 }
 
@@ -313,7 +313,7 @@ uint32_t Dequantize8iRowwiseXSelectedDescriptor::groupsPerExpert() const noexcep
 uint64_t Dequantize8iRowwiseXSelectedDescriptor::inputScaleOffset() const noexcept {
 	// FTQ: the experts are one (expertCount rowsPerExpert) x rowLength blob, so this is its schedule's scale_offset.
 	const uint64_t payloadBits = (uint64_t)expertCount * groupsPerExpert() * groupBits();
-	const uint64_t payloadBytes = (payloadBits + 7) / 8 + (is_ftq(format) ? 32 : 0);
+	const uint64_t payloadBytes = (payloadBits + 7) / 8;
 	return align_up_64(payloadBytes, 128);
 }
 
@@ -348,7 +348,7 @@ std::pair<Dequantize8iRowwiseXKernelDescriptor, PipelineValue<Dequantize8iRowwis
 	(void)binaryArchivesToRead;
 	(void)binaryArchiveToWrite;
 	(void)pathToWrite;
-	// A static-rate FTQ blob of expertCount experts is one (expertCount rowsPerExpert) x rowLength blob: one header, the
+	// A static-rate FTQ blob of expertCount experts is one (expertCount rowsPerExpert) x rowLength blob: the
 	// experts' tiles in order (every expert is whole tile rows of 16 n bit tiles) and one FP16 scale per row. A
 	// variable-rate blob has no fixed expert stride.
 	CCV_NNC_MFA_PRECONDITION(!is_ftq_vr(format));

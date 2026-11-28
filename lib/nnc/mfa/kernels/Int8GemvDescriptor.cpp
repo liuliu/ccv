@@ -14,7 +14,7 @@ bool is_tmcq(const uint32_t format)
   return codec >= CCV_NNC_QX_8I_ROWWISE_TMCQ_N16 && codec <= CCV_NNC_QX_8I_ROWWISE_TMCQ_N32;
 }
 
-// FTQ (CCVFTQSR blobs, see CCV_NNC_QX_8I_ROWWISE_FTQ_N16).
+// FTQ (see CCV_NNC_QX_8I_ROWWISE_FTQ_N16).
 bool is_ftq(const uint32_t format)
 {
   const uint32_t codec = format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK;
@@ -26,7 +26,7 @@ uint32_t ftq_rate(const uint32_t format)
   return 8 + 2 * ((format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK) - CCV_NNC_QX_8I_ROWWISE_FTQ_BLOCK_FIRST);
 }
 
-// Variable-rate FTQ (CCVFTQVR blobs, see CCV_NNC_QX_8I_ROWWISE_FTQ_VR_N16); its mean rate.
+// Variable-rate FTQ (see CCV_NNC_QX_8I_ROWWISE_FTQ_VR_N16); its mean rate.
 bool is_ftq_vr(const uint32_t format)
 {
   const uint32_t codec = format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK;
@@ -114,7 +114,7 @@ uint32_t Int8GemvDescriptor::groupsPerRow() const noexcept {
 uint32_t Int8GemvDescriptor::groupBits() const noexcept {
   if (is_tmcq(format))
     return 16 * (16 + 2 * ((format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK) - CCV_NNC_QX_8I_ROWWISE_TMCQ_N16));
-  // 16 n bits per tile, after the 32-byte FTQ header (inputScaleOffset).
+  // 16 n bits per tile.
   if (is_ftq(format))
     return 16 * ftq_rate(format);
   // The variable-rate FTQ budget: 16 nm bits per tile on average.
@@ -175,8 +175,8 @@ uint64_t Int8GemvDescriptor::inputScaleOffset() const noexcept {
   const uint64_t payloadBits = (is_tmcq(format) || is_ftq_any(format)) ?
     tmcq_tile_count(nrows, ncols) * groupBits() :
     (uint64_t)nrows * groupsPerRow() * groupBits();
-  // The 32-byte header, and for variable-rate FTQ the R + 1 word tile row offsets after it.
-  const uint64_t payloadBytes = (payloadBits + 7) / 8 + (is_ftq(format) ? 32 : 0) + (is_ftq_vr(format) ? 32 + 4 * ((uint64_t)nrows / 16 + 1) : 0);
+  // Variable-rate FTQ: the R + 1 word tile row offsets in front of the code.
+  const uint64_t payloadBytes = (payloadBits + 7) / 8 + (is_ftq_vr(format) ? 4 * ((uint64_t)nrows / 16 + 1) : 0);
   return (payloadBytes + 127) & ~UINT64_C(127);
 }
 

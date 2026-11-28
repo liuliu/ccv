@@ -32,7 +32,7 @@ struct Dequantize8iRowwiseXDescriptor {
 	uint32_t scaleSize;
 	uint32_t rowLength;
 	uint32_t length;
-	// Variable-rate FTQ: the level mask of the blob's header (words 3 and 4); 0 for every other format.
+	// Variable-rate FTQ: the level mask derived from the blob's tile row offsets; 0 for every other format.
 	uint64_t levelMask = 0;
 
 	bool operator==(const Dequantize8iRowwiseXDescriptor& rhs) const;

@@ -173,12 +173,25 @@ size_t ccv_nnc_codebook_serialize(const int slot, void* const data, const size_t
 	return total;
 }
 
-int ccv_nnc_codebook_resolve_inline(const void* const data, const int reserved)
+size_t ccv_nnc_codebook_serialize_inline(const int slot, void* const data, const size_t size)
 {
-	return ccv_nnc_codebook_resolve_inline_with_flags(data, reserved, 0);
+	int entries;
+	const int flags = ccv_nnc_codebook_flags(slot);
+	if (flags < 0 || !ccv_nnc_codebook_get(slot, &entries, 0))
+		return 0;
+	const size_t total = 128 + (size_t)entries * 2;
+	if (size < total)
+		return 0;
+	uint8_t* const p = (uint8_t*)data;
+	memset(p, 0, total);
+	ccv_nnc_codebook_serialize(slot, p, total);
+	int i;
+	for (i = 0; i < 4; i++)
+		p[CCV_NNC_CODEBOOK_HEADER_SIZE + (size_t)entries * 2 + i] = (uint8_t)((uint32_t)flags >> (8 * i));
+	return total;
 }
 
-int ccv_nnc_codebook_resolve_inline_with_flags(const void* const data, const int reserved, const int flags)
+int ccv_nnc_codebook_resolve_inline(const void* const data, const int reserved)
 {
 	const int entries = ccv_nnc_codebook_inline_entries(reserved);
 	if (!entries)
@@ -189,8 +202,13 @@ int ccv_nnc_codebook_resolve_inline_with_flags(const void* const data, const int
 	const size_t size = (size_t)entries * 2;
 	if (memcmp(p, CCV_NNC_CODEBOOK_MAGIC, 8) != 0 || _ccv_nnc_codebook_u32(p + 8) != (uint32_t)entries)
 		return -1;
+	// The flags word after the pairs: CCV_NNC_CODEBOOK_FOLD or 0 (register_with_flags checks a folded table's P and
+	// values), then zeros.
+	const uint32_t flags = _ccv_nnc_codebook_u32(p + CCV_NNC_CODEBOOK_HEADER_SIZE + size);
+	if (flags & ~(uint32_t)CCV_NNC_CODEBOOK_FOLD)
+		return -1;
 	size_t i;
-	for (i = CCV_NNC_CODEBOOK_HEADER_SIZE + size; i < 128 + size; i++)
+	for (i = CCV_NNC_CODEBOOK_HEADER_SIZE + size + 4; i < 128 + size; i++)
 		if (p[i])
 			return -1;
 	const int8_t* const pairs = (const int8_t*)(p + CCV_NNC_CODEBOOK_HEADER_SIZE);
@@ -200,14 +218,14 @@ int ccv_nnc_codebook_resolve_inline_with_flags(const void* const data, const int
 	const int count = __atomic_load_n(&codebook_count, __ATOMIC_ACQUIRE);
 	int slot;
 	for (slot = 1; slot <= count; slot++)
-		if (codebooks[slot].entries == entries && codebooks[slot].flags == flags && codebooks[slot].crc32 == crc && memcmp(codebooks[slot].pairs, pairs, size) == 0)
+		if (codebooks[slot].entries == entries && codebooks[slot].flags == (int)flags && codebooks[slot].crc32 == crc && memcmp(codebooks[slot].pairs, pairs, size) == 0)
 			break;
 	if (slot > count)
 	{
 		// The stored crc32 must be the table's; register_with_flags computes it and checks the values.
 		if (ccv_nnc_codebook_crc32(pairs, size) != crc)
 			return -1;
-		slot = ccv_nnc_codebook_register_with_flags(pairs, entries, flags);
+		slot = ccv_nnc_codebook_register_with_flags(pairs, entries, (int)flags);
 	}
 	if (slot < 0)
 		return -1;

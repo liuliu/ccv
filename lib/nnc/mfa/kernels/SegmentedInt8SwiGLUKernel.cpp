@@ -1483,7 +1483,7 @@ static uint32_t ftqSwiGLURate(const uint32_t format)
 // and both dot products share its activation loads; each sum accumulates per stream, adds the xor-16 pair, then the
 // SIMD groups' partials in order, and takes its FP16 row scale. The wider split sums in another order than the GEMV,
 // so gate and up match the two GEMVs' float values to rounding, not bit for bit. The SwiGLU epilogue is the other formats'. The weights are
-// CCVFTQSR blobs of expert_count experts: tiles after the 32-byte header, expert e's from e weight_expert_stride bytes,
+// static-rate FTQ blobs of expert_count experts: expert e's tiles from e weight_expert_stride bytes,
 // and FP16 row scales (buffers 4 and 5) whatever the activation type. An external table arrives half2 at buffer(15).
 static std::string buildFTQShader(
   const SegmentedInt8SwiGLUKernelDescriptor& descriptor, const uint32_t rate)
@@ -1596,8 +1596,8 @@ kernel void segmented_int8_swiglu(
   // An expert is nrows / 16 whole tile rows, so weight_expert_stride is a whole number of words.
 )";
   const std::string tileRowWords = std::to_string(rate / 2) + "u";
-  shader += "  device const uint* gate_code = (device const uint*)(gate_weights + 32 + (ulong)expert * weight_expert_stride) + (ulong)tile_row * tiles_per_row * " + tileRowWords + ";\n";
-  shader += "  device const uint* up_code = (device const uint*)(up_weights + 32 + (ulong)expert * weight_expert_stride) + (ulong)tile_row * tiles_per_row * " + tileRowWords + ";\n";
+  shader += "  device const uint* gate_code = (device const uint*)(gate_weights + (ulong)expert * weight_expert_stride) + (ulong)tile_row * tiles_per_row * " + tileRowWords + ";\n";
+  shader += "  device const uint* up_code = (device const uint*)(up_weights + (ulong)expert * weight_expert_stride) + (ulong)tile_row * tiles_per_row * " + tileRowWords + ";\n";
   shader += R"(
   activation += broadcast_input ? 0 : (ulong)route * ncols;
   device const real4* y4 = (device const real4*)activation;

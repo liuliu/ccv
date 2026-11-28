@@ -286,6 +286,9 @@ static int _ccv_nnc_segmented_gemm_routed_forw(const ccv_nnc_cmd_t cmd, const cc
 		const int w_qx_subtype = w->info.datatype & 0xf00;
 		const int w_qx_8i_rowwise = (w_qx_subtype == CCV_NNC_QX_8I_ROWWISE || w_qx_subtype == CCV_NNC_QX_8I_ROWWISE_X);
 		const uint32_t w_8i_rowwise_x_format = w_qx_subtype == CCV_NNC_QX_8I_ROWWISE_X ? (uint32_t)ccv_nnc_8i_rowwise_x_kernel_format(w->info.reserved) : 0;
+		// An FTQ format with a bit it does not define is not a weight any path here reads.
+		if (w_qx_subtype == CCV_NNC_QX_8I_ROWWISE_X && !ccv_nnc_8i_rowwise_x_ftq_bits_are_valid(w->info.reserved))
+			return CCV_NNC_EXEC_INVALID;
 		// External pair codebooks (ccv_nnc_codebook.h): a TMCQ or FTQ weight may name one in bits 16 - 23 of reserved (0 is
 		// the built-in table). The TMCQ kernels below (fused GEMV, fused tile GEMM, selected-expert decode, fp decode) and
 		// the FTQ ones (fused GEMV, fused tile GEMM, selected-expert decode) take it, FTQ also quadrant folded; no other codec
@@ -301,8 +304,8 @@ static int _ccv_nnc_segmented_gemm_routed_forw(const ccv_nnc_cmd_t cmd, const cc
 			return CCV_NNC_EXEC_INVALID;
 		const int a_datatype = CCV_GET_DATA_TYPE(a->info.datatype) == CCV_QX ? ((a->info.datatype & 0xff) << 12) : a->info.datatype;
 		const int w_datatype = CCV_GET_DATA_TYPE(w->info.datatype) == CCV_QX ? ((w->info.datatype & 0xff) << 12) : w->info.datatype;
-		// Static-rate FTQ: the [E, N, K] weight is one CCVFTQSR blob of E N rows (expert e's tiles at 32 + e (N / 16)
-		// (K / 16) 2n bytes, its FP16 scales at e N of the blob's scales), on the same 16 x 16 tile grid as TMCQ. One
+		// Static-rate FTQ: the [E, N, K] weight is one blob of E N rows (expert e's tiles at byte e (N / 16)
+		// (K / 16) 2n, its FP16 scales at e N of the blob's scales), on the same 16 x 16 tile grid as TMCQ. One
 		// activation row per bin takes the fused FTQ GEMV; other batches take the W8A8 segmented scaled GEMM, decoding
 		// the tiles in registers (N % 64 and K % 64, see ccv_nnc_mfa_segmented_scaled_gemm_fuses_packed_format) or
 		// expanding the selected experts to int8 rows first. FP16 or FP32 activation, weight base and output alike, no bias, no

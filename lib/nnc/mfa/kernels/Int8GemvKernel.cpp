@@ -1117,7 +1117,7 @@ kernel void int8_gemv(
 }
 
 
-// FTQ (CCVFTQSR blobs, see CCV_NNC_QX_8I_ROWWISE_FTQ_N16).
+// FTQ (see CCV_NNC_QX_8I_ROWWISE_FTQ_N16).
 bool is_ftq(const uint32_t format)
 {
   const uint32_t codec = format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK;
@@ -1138,7 +1138,7 @@ bool is_ftq(const uint32_t format)
 // (ccv_nnc_mfa_codebook_buffer).
 // fold: a quadrant-folded external table (CCV_NNC_MFA_CODEBOOK_FOLD, log2Entries 9): base pair (h >> 16) & 511 of
 // h = state * 0x83DCD12D, signs from bits 15 / 31 of h xored straight into the half2's sign bits.
-// Variable-rate FTQ (CCVFTQVR blobs, see CCV_NNC_QX_8I_ROWWISE_FTQ_VR_N16).
+// Variable-rate FTQ (see CCV_NNC_QX_8I_ROWWISE_FTQ_VR_N16).
 static bool is_ftq_vr(const uint32_t format)
 {
   const uint32_t codec = format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK;
@@ -1152,10 +1152,10 @@ static const char* const ftq_gemv_accumulate =
   "      acc0[m] += dot(qa[0], float4(y0[0])) + dot(qa[1], float4(y0[1])) + dot(qa[2], float4(y0[2])) + dot(qa[3], float4(y0[3]));\n"
   "    }\n";
 
-// levelMask (variable-rate FTQ): tile row tr spans words prefix[tr] .. prefix[tr + 1] of the code after the header and
-// the R + 1 word prefix (bound again as a constant buffer at buffer(6)); n_r = 2 (prefix[tr + 1] - prefix[tr]) /
-// tiles_per_row is uniform in the threadgroup, which switches once to the static-rate loop at n_r for every level of
-// the mask (bit i is n = 8 + 2 i).
+// levelMask (variable-rate FTQ): tile row tr spans words prefix[tr] .. prefix[tr + 1] of the code after the R + 1 word
+// prefix at the start of the blob (bound again as a constant buffer at buffer(6)); n_r = 2 (prefix[tr + 1] -
+// prefix[tr]) / tiles_per_row is uniform in the threadgroup, which switches once to the static-rate loop at n_r for
+// every level of the mask (bit i is n = 8 + 2 i, derived from the prefix on the host).
 static void append_ftq_kernel(std::string& shader, const uint32_t format, const uint32_t mrows, const bool fusedBias, const uint32_t log2Entries = 9, const bool externalTable = false, const bool fold = false, const uint64_t levelMask = 0)
 {
   const bool vr = is_ftq_vr(format);
@@ -1210,7 +1210,7 @@ kernel void int8_gemv(
   const uint r = tiisg & 15u;
   const uint stream = sgitg * 2u + (tiisg >> 4);
   const uint tiles_per_row = ncols >> 4;
-  device const uint* code = reinterpret_cast<device const uint*>(src0 + 32);
+  device const uint* code = reinterpret_cast<device const uint*>(src0);
   threadgroup float partials[S * M * 16];
   threadgroup half2 tmcq_tg[ftq_entries];
 )";

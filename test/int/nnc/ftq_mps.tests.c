@@ -52,9 +52,8 @@ static int ftq_format(const int n)
 }
 
 // Start bit and length of every tile (tile row major), by summing lengths: every tile has high (16 n) bits.
-static void ftq_ref_layout(const int rows, const int cols, const uint32_t high, const uint64_t drop, uint64_t* const starts, uint32_t* const lengths)
+static void ftq_ref_layout(const int rows, const int cols, const uint32_t high, uint64_t* const starts, uint32_t* const lengths)
 {
-	(void)drop;
 	const uint64_t count = (uint64_t)rows / 16 * (cols / 16);
 	uint64_t bit = 0, t;
 	for (t = 0; t < count; t++)
@@ -65,12 +64,12 @@ static void ftq_ref_layout(const int rows, const int cols, const uint32_t high, 
 	}
 }
 
-static void ftq_ref_decode_matrix(const uint8_t* const code, const int rows, const int cols, const uint32_t high, const uint64_t drop, const int8_t* const table, const int log2_entries, int8_t* const q8)
+static void ftq_ref_decode_matrix(const uint8_t* const code, const int rows, const int cols, const uint32_t high, const int8_t* const table, const int log2_entries, int8_t* const q8)
 {
 	const uint64_t count = (uint64_t)rows * cols / 256;
 	uint64_t* const starts = (uint64_t*)ccmalloc(sizeof(uint64_t) * count);
 	uint32_t* const lengths = (uint32_t*)ccmalloc(sizeof(uint32_t) * count);
-	ftq_ref_layout(rows, cols, high, drop, starts, lengths);
+	ftq_ref_layout(rows, cols, high, starts, lengths);
 	const int strips = cols / 16;
 	uint64_t t;
 	for (t = 0; t < count; t++)
@@ -98,20 +97,14 @@ static void ftq_ref_decode_matrix(const uint8_t* const code, const int rows, con
 	ccfree(starts);
 }
 
-// A CCVFTQSR blob: header ("CCVFTQSR", rows, cols, high_bits, drop_count, table, table_crc), random code bits,
-// random FP16 scales.
-static void ftq_fill(uint8_t* const data, const size_t size, const int format, const int rows, const int cols, const uint32_t table, const uint32_t table_crc, uint32_t seed)
+// A static-rate FTQ blob: random code bits from byte 0, zero padding, random FP16 scales.
+static void ftq_fill(uint8_t* const data, const size_t size, const int format, const int rows, const int cols, uint32_t seed)
 {
 	const ccv_nnc_8i_rowwise_x_ftq_schedule_t schedule = ccv_nnc_8i_rowwise_x_ftq_schedule(format, rows, cols);
 	memset(data, 0, size);
-	memcpy(data, "CCVFTQSR", 8);
-	const uint32_t header[6] = { (uint32_t)rows, (uint32_t)cols, schedule.high_bits, (uint32_t)schedule.drop_count, table, table_crc };
-	memcpy(data + 8, header, sizeof(header));
 	size_t i;
-	for (i = 0; i < (schedule.code_bits + 7) / 8; i++)
-		data[32 + i] = (uint8_t)(ftq_rng_next(&seed) >> 24);
-	if (schedule.code_bits % 8)
-		data[32 + schedule.code_bits / 8] &= (uint8_t)((1u << (schedule.code_bits % 8)) - 1);
+	for (i = 0; i < schedule.code_bits / 8; i++)
+		data[i] = (uint8_t)(ftq_rng_next(&seed) >> 24);
 	float* const scales = (float*)ccmalloc(sizeof(float) * rows);
 	int r;
 	for (r = 0; r < rows; r++)
@@ -120,24 +113,22 @@ static void ftq_fill(uint8_t* const data, const size_t size, const int format, c
 	ccfree(scales);
 }
 
-static const uint32_t ftq_builtin_table = 9u << 8; // id 0 (the built-in table), 2^9 pairs
-
 // (rows, cols, n): small grids (32 x 256 n16, 272 x 256 n16, a single tile row 16 x 256 n16 and 16 x 4352 n32),
 // odd word counts per tile (n18, n = 2 * 9 words), n24, the real 0.8B / 4B projection sizes at n20, rates 36 - 48,
 // the rates above 3 bpw (n56, n64; the lane windows span more than 64 bits) and every rate above 4 bpw (n66 - n88, tiles
 // of 1056 - 1408 bits; n70, n78 and n86 have an odd word count per tile).
 static const int ftq_cases[][3] = {
 	{ 32, 256, 16 }, { 272, 256, 16 }, { 16, 256, 16 }, { 16, 4352, 32 }, { 48, 768, 18 }, { 64, 1024, 24 }, { 528, 1024, 20 }, { 3584, 1024, 20 }, { 9216, 2560, 20 },
-	// Rates above TMCQ's (to 3 bpw, high_bits to 768).
+	// Rates above TMCQ's (to 3 bpw, tiles to 768 bits).
 	{ 528, 1024, 36 }, { 64, 1024, 40 }, { 9216, 2560, 36 }, { 9216, 2560, 40 }, { 9216, 2560, 48 }, { 16, 4352, 48 },
-	// Above 3 bpw (high_bits 800 - 1024).
+	// Above 3 bpw (tiles of 800 - 1024 bits).
 	{ 272, 512, 50 }, { 48, 768, 54 }, { 3584, 1024, 56 }, { 9216, 2560, 56 }, { 528, 1024, 62 }, { 3584, 1024, 64 }, { 9216, 2560, 64 }, { 16, 4352, 64 },
-	// Above 4 bpw (high_bits 1056 - 1408).
+	// Above 4 bpw (tiles of 1056 - 1408 bits).
 	{ 272, 512, 66 }, { 48, 768, 68 }, { 528, 1024, 70 }, { 64, 1024, 72 }, { 9216, 2560, 72 }, { 16, 4352, 74 }, { 48, 768, 76 },
 	{ 272, 512, 78 }, { 528, 1024, 80 }, { 48, 768, 82 }, { 64, 1024, 84 }, { 272, 512, 86 }, { 3584, 1024, 88 }, { 9216, 2560, 88 }, { 16, 4352, 88 },
 };
 
-TEST_CASE("ftq schedule has full word-aligned tiles and a header outside the TMCQ budget")
+TEST_CASE("ftq schedule has full word-aligned tiles and the TMCQ layout at n <= 32")
 {
 	int c;
 	for (c = 0; c < (int)(sizeof(ftq_cases) / sizeof(ftq_cases[0])); c++)
@@ -147,22 +138,21 @@ TEST_CASE("ftq schedule has full word-aligned tiles and a header outside the TMC
 		const ccv_nnc_8i_rowwise_x_ftq_schedule_t schedule = ccv_nnc_8i_rowwise_x_ftq_schedule(format, rows, cols);
 		const size_t size = ccv_nnc_8i_rowwise_x_data_size(format, CCV_16F, (size_t)rows * cols, cols);
 		const uint64_t tiles = (uint64_t)rows / 16 * (cols / 16);
-		REQUIRE_EQ(schedule.high_bits, 16u * n, "case %d high_bits is 16 n", c);
-		REQUIRE_EQ((int)schedule.drop_count, 0, "case %d drops no bit", c);
+		REQUIRE_EQ(schedule.tile_bits, 16u * n, "case %d tile_bits is 16 n", c);
 		REQUIRE_EQ(schedule.code_bits, tiles * 16 * n, "case %d code bits", c);
-		REQUIRE_EQ(schedule.scale_offset, (32 + tiles * 2 * n + 127) & ~(uint64_t)127, "case %d scale offset", c);
+		REQUIRE_EQ(schedule.scale_offset, (tiles * 2 * n + 127) & ~(uint64_t)127, "case %d scale offset", c);
 		REQUIRE_EQ(size, (size_t)schedule.scale_offset + 2 * rows, "case %d size", c);
 		if (n <= 32)
 		{
-			// The header is outside the TMCQ_N<n> budget: 32 bytes plus the padding to the next 128.
+			// No header: an FP16 FTQ_N<n> blob has the size of TMCQ_N<n>, code and FP16 scales.
 			const int tmcq = CCV_NNC_QX_8I_ROWWISE_TMCQ_N16 + (n - 16) / 2;
 			const size_t tmcq_size = ccv_nnc_8i_rowwise_x_data_size(tmcq, CCV_16F, (size_t)rows * cols, cols);
-			REQUIRE_EQ(size - tmcq_size, (size_t)(((32 + tiles * 2 * n + 127) & ~(uint64_t)127) - ((tiles * 2 * n + 127) & ~(uint64_t)127)), "case %d size is TMCQ plus the header", c);
+			REQUIRE_EQ(size, tmcq_size, "case %d size is TMCQ's", c);
 		}
 		const uint64_t count = schedule.tile_count;
 		uint64_t* const starts = (uint64_t*)ccmalloc(sizeof(uint64_t) * count);
 		uint32_t* const lengths = (uint32_t*)ccmalloc(sizeof(uint32_t) * count);
-		ftq_ref_layout(rows, cols, schedule.high_bits, schedule.drop_count, starts, lengths);
+		ftq_ref_layout(rows, cols, schedule.tile_bits, starts, lengths);
 		REQUIRE_EQ(starts[count - 1] + lengths[count - 1], schedule.code_bits, "case %d tiles fill the code", c);
 		uint64_t t, misaligned = 0;
 		for (t = 0; t < count; t++)
@@ -192,7 +182,7 @@ TEST_CASE("ftq schedule has full word-aligned tiles and a header outside the TMC
 
 TEST_CASE("cpu ftq decode matches the reference with the built-in and a registered table")
 {
-	// A registered 1024-pair table (slot from the registry, header id 1, log2 10, its crc32).
+	// A registered 1024-pair table (its slot in the format).
 	int8_t* const big = (int8_t*)ccmalloc(2048);
 	uint32_t seed = 0xc0ffeeu;
 	int i;
@@ -200,8 +190,6 @@ TEST_CASE("cpu ftq decode matches the reference with the built-in and a register
 		big[i] = (int8_t)((int)(ftq_rng_next(&seed) % 255) - 127);
 	const int slot = ccv_nnc_codebook_register(big, 1024);
 	REQUIRE(slot >= 1, "the 1024-pair table registers");
-	uint32_t big_crc;
-	ccv_nnc_codebook_get(slot, 0, &big_crc);
 	static const int cases[][3] = { { 32, 256, 16 }, { 272, 256, 16 }, { 48, 768, 18 }, { 64, 1024, 24 }, { 528, 1024, 20 }, { 528, 1024, 40 }, { 9216, 2560, 48 },
 		{ 48, 768, 66 }, { 528, 1024, 72 }, { 272, 512, 80 }, { 64, 1024, 86 }, { 528, 1024, 88 } };
 	int c, which;
@@ -212,10 +200,10 @@ TEST_CASE("cpu ftq decode matches the reference with the built-in and a register
 			const int format = ftq_format(n) | (which ? (slot << CCV_NNC_CODEBOOK_SLOT_SHIFT) : 0);
 			ccv_nnc_tensor_t* const hq = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_CPU_MEMORY, rows, cols), format), 0);
 			const size_t size = ccv_nnc_tensor_data_size_without_padding(hq->info);
-			ftq_fill(hq->data.u8, size, format, rows, cols, which ? (1u | (10u << 8)) : ftq_builtin_table, which ? big_crc : 0, 0x1700u + c);
+			ftq_fill(hq->data.u8, size, format, rows, cols, 0x1700u + c);
 			const ccv_nnc_8i_rowwise_x_ftq_schedule_t schedule = ccv_nnc_8i_rowwise_x_ftq_schedule(format, rows, cols);
 			int8_t* const q8 = (int8_t*)ccmalloc((size_t)rows * cols);
-			ftq_ref_decode_matrix(hq->data.u8 + 32, rows, cols, schedule.high_bits, schedule.drop_count, which ? big : ccv_nnc_trellis_builtin_table, which ? 10 : 9, q8);
+			ftq_ref_decode_matrix(hq->data.u8, rows, cols, schedule.tile_bits, which ? big : ccv_nnc_trellis_builtin_table, which ? 10 : 9, q8);
 			float* const scales = (float*)ccmalloc(sizeof(float) * rows);
 			ccv_half_precision_to_float((uint16_t*)(hq->data.u8 + schedule.scale_offset), scales, rows);
 			uint16_t* const out = (uint16_t*)ccmalloc(sizeof(uint16_t) * rows * cols);
@@ -237,37 +225,14 @@ TEST_CASE("cpu ftq decode matches the reference with the built-in and a register
 	ccfree(big);
 }
 
-// One rejection case: a valid FTQ blob (528 x 1024 n20, a registered 1024-pair table unless table is 0), with
-// `mutate` applied, must make the CPU decode return -1.
+// One rejection case: a valid FTQ blob (528 x 1024 n20, a registered 1024-pair table), with `mutate` applied, must
+// make the CPU decode return -1.
 typedef void (*ftq_mutation_f)(uint8_t* const data, const ccv_nnc_8i_rowwise_x_ftq_schedule_t* const schedule, int* const format, const int slot);
 
-static void ftq_bad_magic(uint8_t* const d, const ccv_nnc_8i_rowwise_x_ftq_schedule_t* const s, int* const f, const int slot) { d[7] = '6'; }
-static void ftq_bad_rows(uint8_t* const d, const ccv_nnc_8i_rowwise_x_ftq_schedule_t* const s, int* const f, const int slot) { d[8] ^= 16; }
-static void ftq_bad_cols(uint8_t* const d, const ccv_nnc_8i_rowwise_x_ftq_schedule_t* const s, int* const f, const int slot) { d[12] ^= 1; }
-static void ftq_bad_high(uint8_t* const d, const ccv_nnc_8i_rowwise_x_ftq_schedule_t* const s, int* const f, const int slot) { d[16] ^= 1; }
-static void ftq_bad_drop(uint8_t* const d, const ccv_nnc_8i_rowwise_x_ftq_schedule_t* const s, int* const f, const int slot) { d[20] ^= 1; }
-static void ftq_bad_reserved(uint8_t* const d, const ccv_nnc_8i_rowwise_x_ftq_schedule_t* const s, int* const f, const int slot) { d[26] = 1; }
-static void ftq_bad_log2(uint8_t* const d, const ccv_nnc_8i_rowwise_x_ftq_schedule_t* const s, int* const f, const int slot) { d[25] = 11; }
-static void ftq_bad_crc(uint8_t* const d, const ccv_nnc_8i_rowwise_x_ftq_schedule_t* const s, int* const f, const int slot) { d[28] ^= 1; }
-static void ftq_id_without_slot(uint8_t* const d, const ccv_nnc_8i_rowwise_x_ftq_schedule_t* const s, int* const f, const int slot) { *f = ccv_nnc_codebook_with_slot(*f, 0); }
 static void ftq_unregistered_slot(uint8_t* const d, const ccv_nnc_8i_rowwise_x_ftq_schedule_t* const s, int* const f, const int slot) { *f = ccv_nnc_codebook_with_slot(*f, 250); }
-static void ftq_id0_with_crc(uint8_t* const d, const ccv_nnc_8i_rowwise_x_ftq_schedule_t* const s, int* const f, const int slot)
-{
-	*f = ccv_nnc_codebook_with_slot(*f, 0);
-	const uint32_t t[2] = { 9u << 8, 1 };
-	memcpy(d + 24, t, sizeof(t));
-}
-static void ftq_id0_log2_10(uint8_t* const d, const ccv_nnc_8i_rowwise_x_ftq_schedule_t* const s, int* const f, const int slot)
-{
-	*f = ccv_nnc_codebook_with_slot(*f, 0);
-	const uint32_t t[2] = { 10u << 8, 0 };
-	memcpy(d + 24, t, sizeof(t));
-}
-static void ftq_id0_with_slot(uint8_t* const d, const ccv_nnc_8i_rowwise_x_ftq_schedule_t* const s, int* const f, const int slot)
-{
-	const uint32_t t[2] = { 9u << 8, 0 };
-	memcpy(d + 24, t, sizeof(t));
-}
+static void ftq_inline_slot(uint8_t* const d, const ccv_nnc_8i_rowwise_x_ftq_schedule_t* const s, int* const f, const int slot) { *f = ccv_nnc_codebook_with_slot(*f, 255); }
+static void ftq_first_padding(uint8_t* const d, const ccv_nnc_8i_rowwise_x_ftq_schedule_t* const s, int* const f, const int slot) { d[s->code_bits / 8] = 1; }
+static void ftq_last_padding(uint8_t* const d, const ccv_nnc_8i_rowwise_x_ftq_schedule_t* const s, int* const f, const int slot) { d[s->scale_offset - 1] = 0x80; }
 static void ftq_negative_scale(uint8_t* const d, const ccv_nnc_8i_rowwise_x_ftq_schedule_t* const s, int* const f, const int slot)
 {
 	d[s->scale_offset + 1] |= 0x80;
@@ -288,25 +253,23 @@ TEST_CASE("cpu ftq decode rejects every broken container, also without asserts")
 		big[i] = (int8_t)((int)(ftq_rng_next(&seed) % 255) - 127);
 	const int slot = ccv_nnc_codebook_register(big, 1024);
 	REQUIRE(slot >= 1, "the table registers");
-	uint32_t crc;
-	ccv_nnc_codebook_get(slot, 0, &crc);
-	const int rows = 528, cols = 1024, n = 20;
+	// 33 x 48 n18 tiles end 64 bytes short of 128, so the code has padding after it, and K = 768 takes H256.
+	const int rows = 528, cols = 768, n = 18;
 	const int base = ftq_format(n) | (slot << CCV_NNC_CODEBOOK_SLOT_SHIFT);
 	const ccv_nnc_8i_rowwise_x_ftq_schedule_t schedule = ccv_nnc_8i_rowwise_x_ftq_schedule(base, rows, cols);
+	REQUIRE(schedule.code_bits / 8 < schedule.scale_offset, "padding follows the code");
 	const size_t size = ccv_nnc_8i_rowwise_x_data_size(base, CCV_16F, (size_t)rows * cols, cols);
 	uint8_t* const blob = (uint8_t*)ccmalloc(size);
 	uint8_t* const work = (uint8_t*)ccmalloc(size);
 	uint16_t* const out = (uint16_t*)ccmalloc(sizeof(uint16_t) * rows * cols);
-	ftq_fill(blob, size, base, rows, cols, 1u | (10u << 8), crc, 0x4242u);
+	ftq_fill(blob, size, base, rows, cols, 0x4242u);
 	REQUIRE_EQ(ccv_nnc_dequantize_8i_rowwise_x(blob, CCV_16F, CCV_TENSOR_CPU_MEMORY, size, cols, base, out, (size_t)rows * cols), 0, "the valid container decodes");
 	static const struct {
 		const char* name;
 		ftq_mutation_f mutate;
 	} cases[] = {
-		{ "magic", ftq_bad_magic }, { "rows", ftq_bad_rows }, { "cols", ftq_bad_cols }, { "high_bits", ftq_bad_high },
-		{ "drop_count", ftq_bad_drop }, { "table bits 16 - 31", ftq_bad_reserved }, { "log2 entries", ftq_bad_log2 },
-		{ "table crc", ftq_bad_crc }, { "a table id without a slot", ftq_id_without_slot }, { "an unregistered slot", ftq_unregistered_slot },
-		{ "id 0 with a crc", ftq_id0_with_crc }, { "id 0 with log2 10", ftq_id0_log2_10 }, { "id 0 with a slot", ftq_id0_with_slot },
+		{ "an unregistered slot", ftq_unregistered_slot }, { "the inline slot without an inline codebook", ftq_inline_slot },
+		{ "first padding byte", ftq_first_padding }, { "last padding byte", ftq_last_padding },
 		{ "a negative scale", ftq_negative_scale }, { "an infinite scale", ftq_infinite_scale },
 		{ "H256", ftq_hadamard },
 	};
@@ -321,22 +284,30 @@ TEST_CASE("cpu ftq decode rejects every broken container, also without asserts")
 		REQUIRE_EQ(ccv_nnc_8i_rowwise_x_ftq_load_check(work, size, format, rows, cols), -1, "FTQ with a broken %s fails the load check", cases[c].name);
 	}
 	REQUIRE_EQ(ccv_nnc_8i_rowwise_x_ftq_load_check(blob, size, base, rows, cols), 0, "the valid container passes the load check");
+	// A stored blob is exactly its size: one byte more or less fails the load check.
+	REQUIRE_EQ(ccv_nnc_8i_rowwise_x_ftq_load_check(blob, size - 1, base, rows, cols), -1, "a short blob fails the load check");
+	REQUIRE_EQ(ccv_nnc_8i_rowwise_x_ftq_load_check(blob, size + 1, base, rows, cols), -1, "a long blob fails the load check");
+	// -0 passes as a scale.
+	memcpy(work, blob, size);
+	work[schedule.scale_offset] = 0, work[schedule.scale_offset + 1] = 0x80;
+	REQUIRE_EQ(ccv_nnc_8i_rowwise_x_ftq_load_check(work, size, base, rows, cols), 0, "a -0 scale passes the load check");
+	REQUIRE_EQ(ccv_nnc_dequantize_8i_rowwise_x(work, CCV_16F, CCV_TENSOR_CPU_MEMORY, size, cols, base, out, (size_t)rows * cols), 0, "a -0 scale decodes");
 	// The code is always whole bytes (16 n bits a tile) and the padding after it must be zero; the FP16-only
 	// rule is checked on the same small container.
 	{
-		const int r2 = 16, c2 = 256, n2 = 16;
+		const int r2 = 16, c2 = 256, n2 = 18; // 16 n18 tiles are 576 bytes, so 64 bytes of padding follow the code.
 		const int f2 = ftq_format(n2);
 		const ccv_nnc_8i_rowwise_x_ftq_schedule_t s2 = ccv_nnc_8i_rowwise_x_ftq_schedule(f2, r2, c2);
 		const size_t z2 = ccv_nnc_8i_rowwise_x_data_size(f2, CCV_16F, (size_t)r2 * c2, c2);
 		REQUIRE_EQ(s2.code_bits % 8, 0, "the code is whole bytes");
-		REQUIRE(32 + s2.code_bits / 8 < s2.scale_offset, "padding follows the code");
+		REQUIRE(s2.code_bits / 8 < s2.scale_offset, "padding follows the code");
 		uint8_t* const b2 = (uint8_t*)ccmalloc(z2);
-		ftq_fill(b2, z2, f2, r2, c2, ftq_builtin_table, 0, 7);
+		ftq_fill(b2, z2, f2, r2, c2, 7);
 		REQUIRE_EQ(ccv_nnc_dequantize_8i_rowwise_x(b2, CCV_16F, CCV_TENSOR_CPU_MEMORY, z2, c2, f2, out, (size_t)r2 * c2), 0, "the small container decodes");
-		b2[32 + s2.code_bits / 8] = 1;
+		b2[s2.code_bits / 8] = 1;
 		REQUIRE_EQ(ccv_nnc_dequantize_8i_rowwise_x(b2, CCV_16F, CCV_TENSOR_CPU_MEMORY, z2, c2, f2, out, (size_t)r2 * c2), -1, "FTQ with non-zero padding is rejected");
 		REQUIRE_EQ(ccv_nnc_8i_rowwise_x_ftq_load_check(b2, z2, f2, r2, c2), -1, "FTQ with non-zero padding fails the load check");
-		b2[32 + s2.code_bits / 8] = 0;
+		b2[s2.code_bits / 8] = 0;
 		REQUIRE_EQ(ccv_nnc_8i_rowwise_x_ftq_load_check(b2, z2, f2, r2, c2), 0, "the small container passes the load check");
 		// Not FP16 output and a short input are rejected too.
 		REQUIRE_EQ(ccv_nnc_dequantize_8i_rowwise_x(b2, CCV_32F, CCV_TENSOR_CPU_MEMORY, z2, c2, f2, out, (size_t)r2 * c2), -1, "FTQ decodes to FP16 only");
@@ -405,10 +376,10 @@ TEST_CASE("mps ftq int8 decode matches the reference bit for bit")
 		ccv_nnc_tensor_t* const hq = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_CPU_MEMORY, rows, cols), format), 0);
 		ccv_nnc_tensor_t* const gq = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_GPU_MEMORY, rows, cols), format), 0);
 		const size_t size = ccv_nnc_tensor_data_size_without_padding(hq->info);
-		ftq_fill(hq->data.u8, size, format, rows, cols, ftq_builtin_table, 0, 0x5170u + c);
+		ftq_fill(hq->data.u8, size, format, rows, cols, 0x5170u + c);
 		const ccv_nnc_8i_rowwise_x_ftq_schedule_t schedule = ccv_nnc_8i_rowwise_x_ftq_schedule(format, rows, cols);
 		int8_t* const q8 = (int8_t*)ccmalloc((size_t)rows * cols);
-		ftq_ref_decode_matrix(hq->data.u8 + 32, rows, cols, schedule.high_bits, schedule.drop_count, ccv_nnc_trellis_builtin_table, 9, q8);
+		ftq_ref_decode_matrix(hq->data.u8, rows, cols, schedule.tile_bits, ccv_nnc_trellis_builtin_table, 9, q8);
 		const size_t out_scale_offset = ((size_t)rows * cols + 127) & ~(size_t)127;
 		const size_t out_bytes = out_scale_offset + rows * 2;
 		ccv_nnc_tensor_t* const gout = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32S, (int)((out_bytes + 3) / 4)), 0);
@@ -443,7 +414,7 @@ static ccv_nnc_tensor_t* ftq_rowwise_reference(const ccv_nnc_tensor_t* const hq,
 	ccv_nnc_tensor_t* const hr = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise(ftq_params(CCV_TENSOR_CPU_MEMORY, rows, cols)), 0);
 	const size_t r_scale = ((size_t)rows * cols + 127) & ~(size_t)127;
 	memset(hr->data.u8, 0, r_scale);
-	ftq_ref_decode_matrix(hq->data.u8 + 32, rows, cols, schedule.high_bits, schedule.drop_count, ccv_nnc_trellis_builtin_table, 9, (int8_t*)hr->data.u8);
+	ftq_ref_decode_matrix(hq->data.u8, rows, cols, schedule.tile_bits, ccv_nnc_trellis_builtin_table, 9, (int8_t*)hr->data.u8);
 	memcpy(hr->data.u8 + r_scale, hq->data.u8 + schedule.scale_offset, rows * 2);
 	return hr;
 }
@@ -461,7 +432,7 @@ TEST_CASE("mps ftq gemm from 4 rows equals the gemm on its decoded 8i rowwise we
 		const int format = ftq_format(n);
 		ccv_nnc_tensor_t* const hq = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_CPU_MEMORY, rows, cols), format), 0);
 		ccv_nnc_tensor_t* const gq = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_GPU_MEMORY, rows, cols), format), 0);
-		ftq_fill(hq->data.u8, ccv_nnc_tensor_data_size_without_padding(hq->info), format, rows, cols, ftq_builtin_table, 0, 0x9a9au + c);
+		ftq_fill(hq->data.u8, ccv_nnc_tensor_data_size_without_padding(hq->info), format, rows, cols, 0x9a9au + c);
 		ccv_nnc_tensor_t* const hr = ftq_rowwise_reference(hq, format, rows, cols);
 		ccv_nnc_tensor_t* const gr = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise(ftq_params(CCV_TENSOR_GPU_MEMORY, rows, cols)), 0);
 		ccv_nnc_tensor_param_t bias_params = ftq_params(CCV_TENSOR_CPU_MEMORY, rows, 0);
@@ -557,10 +528,10 @@ TEST_CASE("mps ftq fused gemv for 1 to 3 rows matches the reference bit for bit"
 		const int format = ftq_format(n);
 		ccv_nnc_tensor_t* const hq = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_CPU_MEMORY, rows, cols), format), 0);
 		ccv_nnc_tensor_t* const gq = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_GPU_MEMORY, rows, cols), format), 0);
-		ftq_fill(hq->data.u8, ccv_nnc_tensor_data_size_without_padding(hq->info), format, rows, cols, ftq_builtin_table, 0, 0x77u + c);
+		ftq_fill(hq->data.u8, ccv_nnc_tensor_data_size_without_padding(hq->info), format, rows, cols, 0x77u + c);
 		const ccv_nnc_8i_rowwise_x_ftq_schedule_t schedule = ccv_nnc_8i_rowwise_x_ftq_schedule(format, rows, cols);
 		int8_t* const q8 = (int8_t*)ccmalloc((size_t)rows * cols);
-		ftq_ref_decode_matrix(hq->data.u8 + 32, rows, cols, schedule.high_bits, schedule.drop_count, ccv_nnc_trellis_builtin_table, 9, q8);
+		ftq_ref_decode_matrix(hq->data.u8, rows, cols, schedule.tile_bits, ccv_nnc_trellis_builtin_table, 9, q8);
 		float* const scales = (float*)ccmalloc(sizeof(float) * rows);
 		ccv_half_precision_to_float((uint16_t*)(hq->data.u8 + schedule.scale_offset), scales, rows);
 		ccv_nnc_tensor_param_t bias_params = ftq_params(CCV_TENSOR_CPU_MEMORY, rows, 0);
@@ -670,12 +641,11 @@ TEST_CASE("ftq quantize round trip: CPU, GPU int8 and fused GEMV decodes agree a
 		const size_t size = ccv_nnc_tensor_data_size_without_padding(hq->info);
 		REQUIRE_EQ(ccv_nnc_quantize_8i_rowwise_x(half, CCV_16F, CCV_TENSOR_CPU_MEMORY, count, cols, format, 0, 0, 0, 0, hq->data.u8, size), size, "FTQ n%d quantizes to the blob size", n);
 		const ccv_nnc_8i_rowwise_x_ftq_schedule_t schedule = ccv_nnc_8i_rowwise_x_ftq_schedule(format, rows, cols);
-		uint32_t header[6];
-		memcpy(header, hq->data.u8 + 8, sizeof(header));
-		REQUIRE(memcmp(hq->data.u8, "CCVFTQSR", 8) == 0 && header[0] == rows && header[1] == cols && header[2] == 16 * n && header[3] == 0 && header[4] == ftq_builtin_table && header[5] == 0, "FTQ n%d header", n);
+		// The code starts the blob: no header.
+		REQUIRE_EQ(ccv_nnc_8i_rowwise_x_ftq_load_check(hq->data.u8, size, format, rows, cols), 0, "FTQ n%d blob passes the load check", n);
 		// CPU decode equals stored scale times the reference codes, bit for bit.
 		int8_t* const q8 = (int8_t*)ccmalloc(count);
-		ftq_ref_decode_matrix(hq->data.u8 + 32, rows, cols, schedule.high_bits, schedule.drop_count, ccv_nnc_trellis_builtin_table, 9, q8);
+		ftq_ref_decode_matrix(hq->data.u8, rows, cols, schedule.tile_bits, ccv_nnc_trellis_builtin_table, 9, q8);
 		float* const scales = (float*)ccmalloc(sizeof(float) * rows);
 		ccv_half_precision_to_float((uint16_t*)(hq->data.u8 + schedule.scale_offset), scales, rows);
 		REQUIRE_EQ(ccv_nnc_dequantize_8i_rowwise_x(hq->data.u8, CCV_16F, CCV_TENSOR_CPU_MEMORY, size, cols, format, out, count), 0, "FTQ n%d CPU decode accepts the blob", n);
@@ -781,14 +751,12 @@ TEST_CASE("mps ftq rejects an unregistered codebook and index select")
 	ccv_nnc_tensor_free(gq);
 }
 
-// An external pair table for FTQ: its pairs (2 * 2^log2 int8), the registry slot, and the header fields that name it
-// (header id 1, log2 entries, crc32). expand > 0 replicates the built-in table (entry i = T[i >> expand]); 0 is a random table.
+// An external pair table for FTQ: its pairs (2 * 2^log2 int8) and the registry slot. expand > 0 replicates the
+// built-in table (entry i = T[i >> expand]); 0 is a random table.
 typedef struct {
 	int8_t* pairs;
 	int log2;
 	int slot;
-	uint32_t table;
-	uint32_t crc;
 } ftq_table_t;
 
 static ftq_table_t ftq_table_new(const int log2, const int expand, uint32_t seed)
@@ -808,8 +776,6 @@ static ftq_table_t ftq_table_new(const int log2, const int expand, uint32_t seed
 		}
 	t.log2 = log2;
 	t.slot = ccv_nnc_codebook_register(t.pairs, entries);
-	ccv_nnc_codebook_get(t.slot, 0, &t.crc);
-	t.table = 1u | ((uint32_t)log2 << 8);
 	return t;
 }
 
@@ -885,7 +851,7 @@ TEST_CASE("mps ftq with external codebooks matches the reference and the built-i
 		ccv_nnc_tensor_t* const h0 = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_CPU_MEMORY, rows, cols), base), 0);
 		ccv_nnc_tensor_t* const g0 = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_GPU_MEMORY, rows, cols), base), 0);
 		const size_t size = ccv_nnc_tensor_data_size_without_padding(h0->info);
-		ftq_fill(h0->data.u8, size, base, rows, cols, ftq_builtin_table, 0, 0xe0e0u + c);
+		ftq_fill(h0->data.u8, size, base, rows, cols, 0xe0e0u + c);
 		ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(h0), TENSOR_LIST(g0), 0);
 		float* const scales = (float*)ccmalloc(sizeof(float) * rows);
 		ccv_half_precision_to_float((uint16_t*)(h0->data.u8 + schedule.scale_offset), scales, rows);
@@ -915,10 +881,8 @@ TEST_CASE("mps ftq with external codebooks matches the reference and the built-i
 			ccv_nnc_tensor_t* const hq = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_CPU_MEMORY, rows, cols), format), 0);
 			ccv_nnc_tensor_t* const gq = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_GPU_MEMORY, rows, cols), format), 0);
 			memcpy(hq->data.u8, h0->data.u8, size);
-			const uint32_t header_table[2] = { t.table, t.crc };
-			memcpy(hq->data.u8 + 24, header_table, sizeof(header_table));
 			ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(hq), TENSOR_LIST(gq), 0);
-			ftq_ref_decode_matrix(hq->data.u8 + 32, rows, cols, schedule.high_bits, schedule.drop_count, t.pairs, t.log2, q8);
+			ftq_ref_decode_matrix(hq->data.u8, rows, cols, schedule.tile_bits, t.pairs, t.log2, q8);
 			// GPU int8 decode.
 			ccv_nnc_mps_dequantize_8i_rowwise_x_to_8i_rowwise(gq->data.u8, CCV_16F, size, cols, format, gout->data.u8, (size_t)rows * cols, 0);
 			ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(gout), TENSOR_LIST(hout), 0);
@@ -1023,7 +987,7 @@ TEST_CASE("mps ftq with external codebooks matches the reference and the built-i
 // to the explicit 2048-pair table (pair i: base pair i & 511, the first value negated by bit 9 of i, the second by bit
 // 10) and looks it up with the index i = ((h >> 16) & 511) | bit 15 of h << 9 | bit 31 of h << 10, h = state *
 // 0x83DCD12D, written independently of the codec.
-static void ftq_ref_decode_fold(const uint8_t* const code, const int rows, const int cols, const uint32_t high, const uint64_t drop, const int8_t* const base, int8_t* const q8)
+static void ftq_ref_decode_fold(const uint8_t* const code, const int rows, const int cols, const uint32_t high, const int8_t* const base, int8_t* const q8)
 {
 	int8_t expanded[4096];
 	int i;
@@ -1036,7 +1000,7 @@ static void ftq_ref_decode_fold(const uint8_t* const code, const int rows, const
 	const uint64_t count = (uint64_t)rows * cols / 256;
 	uint64_t* const starts = (uint64_t*)ccmalloc(sizeof(uint64_t) * count);
 	uint32_t* const lengths = (uint32_t*)ccmalloc(sizeof(uint32_t) * count);
-	ftq_ref_layout(rows, cols, high, drop, starts, lengths);
+	ftq_ref_layout(rows, cols, high, starts, lengths);
 	const int strips = cols / 16;
 	uint64_t t;
 	for (t = 0; t < count; t++)
@@ -1106,9 +1070,6 @@ TEST_CASE("ftq quadrant-folded tables match the explicit 2048-pair reference on 
 	int8_t* const base = ftq_fold_base_new(0x0f17u);
 	const int slot = ccv_nnc_codebook_register_with_flags(base, 512, CCV_NNC_CODEBOOK_FOLD);
 	REQUIRE(slot >= 1, "folded table registers");
-	uint32_t crc = 0;
-	ccv_nnc_codebook_get(slot, 0, &crc);
-	const uint32_t table_field = 1u | (9u << 8) | (1u << 16);
 	// (rows, cols, n, one-hot GEMV): small grids, the 4B size at n20, n40, n64 and n88, and n56, n66, n72 and n80.
 	static const int cases[][4] = { { 64, 1024, 24, 1 }, { 272, 256, 16, 1 }, { 9216, 2560, 20, 0 }, { 9216, 2560, 40, 0 }, { 64, 1024, 56, 1 }, { 272, 512, 64, 1 }, { 9216, 2560, 64, 0 },
 		{ 64, 1024, 66, 1 }, { 272, 512, 72, 1 }, { 64, 1024, 80, 1 }, { 9216, 2560, 88, 0 } };
@@ -1121,10 +1082,10 @@ TEST_CASE("ftq quadrant-folded tables match the explicit 2048-pair reference on 
 		ccv_nnc_tensor_t* const hq = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_CPU_MEMORY, rows, cols), format), 0);
 		ccv_nnc_tensor_t* const gq = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_GPU_MEMORY, rows, cols), format), 0);
 		const size_t size = ccv_nnc_tensor_data_size_without_padding(hq->info);
-		ftq_fill(hq->data.u8, size, format, rows, cols, table_field, crc, 0xf0f0u + c);
+		ftq_fill(hq->data.u8, size, format, rows, cols, 0xf0f0u + c);
 		ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(hq), TENSOR_LIST(gq), 0);
 		int8_t* const q8 = (int8_t*)ccmalloc((size_t)rows * cols);
-		ftq_ref_decode_fold(hq->data.u8 + 32, rows, cols, schedule.high_bits, schedule.drop_count, base, q8);
+		ftq_ref_decode_fold(hq->data.u8, rows, cols, schedule.tile_bits, base, q8);
 		size_t k, negatives = 0;
 		for (k = 0; k < (size_t)rows * cols; k++)
 			negatives += q8[k] < 0;
@@ -1263,82 +1224,88 @@ TEST_CASE("ftq quadrant-folded tables match the explicit 2048-pair reference on 
 	ccfree(base);
 }
 
-TEST_CASE("cpu ftq decode rejects a fold field that does not match the table, also without asserts")
+TEST_CASE("cpu ftq decode takes the fold from the codebook slot, and only for ftq")
 {
 	int8_t* const base = ftq_fold_base_new(0x0f23u);
 	const int plain = ccv_nnc_codebook_register(base, 512);
 	const int folded = ccv_nnc_codebook_register_with_flags(base, 512, CCV_NNC_CODEBOOK_FOLD);
-	uint32_t crc = 0;
-	ccv_nnc_codebook_get(folded, 0, &crc);
+	REQUIRE(plain >= 1 && folded >= 1 && plain != folded, "the same pairs register plain and folded");
 	const int rows = 64, cols = 1024;
 	const int base_format = ftq_format(24);
 	const size_t size = ccv_nnc_8i_rowwise_x_data_size(base_format, CCV_16F, (size_t)rows * cols, cols);
+	const ccv_nnc_8i_rowwise_x_ftq_schedule_t schedule = ccv_nnc_8i_rowwise_x_ftq_schedule(base_format, rows, cols);
 	uint8_t* const data = (uint8_t*)ccmalloc(size);
 	uint16_t* const out = (uint16_t*)ccmalloc(sizeof(uint16_t) * rows * cols);
-	// (slot, table field, expected): good folded, the fold bit with a plain slot, a plain field with a folded slot,
-	// fold with log2 10, fold with id 0, structure 2, bits 18 - 31.
-	const struct { int slot; uint32_t field; int ok; const char* what; } cases[] = {
-		{ folded, 1u | (9u << 8) | (1u << 16), 0, "folded" },
-		{ plain, 1u | (9u << 8) | (1u << 16), -1, "fold bit, plain slot" },
-		{ folded, 1u | (9u << 8), -1, "plain field, folded slot" },
-		{ folded, 1u | (10u << 8) | (1u << 16), -1, "fold with log2 10" },
-		{ folded, (9u << 8) | (1u << 16), -1, "fold with id 0" },
-		{ folded, 1u | (9u << 8) | (2u << 16), -1, "structure 2" },
-		{ folded, 1u | (9u << 8) | (1u << 16) | (1u << 18), -1, "bit 18" },
-		{ folded, 1u | (9u << 8) | (1u << 16) | (1u << 31), -1, "bit 31" },
-	};
-	int i;
-	for (i = 0; i < (int)(sizeof(cases) / sizeof(cases[0])); i++)
+	int8_t* const q8 = (int8_t*)ccmalloc((size_t)rows * cols);
+	float* const scales = (float*)ccmalloc(sizeof(float) * rows);
+	ftq_fill(data, size, base_format, rows, cols, 0x77u);
+	ccv_half_precision_to_float((uint16_t*)(data + schedule.scale_offset), scales, rows);
+	// The same blob with the plain and the folded slot: each decodes as its reference.
+	int f;
+	for (f = 0; f < 2; f++)
 	{
-		const int format = base_format | (cases[i].slot << CCV_NNC_CODEBOOK_SLOT_SHIFT);
-		ftq_fill(data, size, format, rows, cols, cases[i].field, crc, 0x77u);
-		REQUIRE_EQ(ccv_nnc_dequantize_8i_rowwise_x(data, CCV_16F, CCV_TENSOR_CPU_MEMORY, size, cols, format, out, (size_t)rows * cols), cases[i].ok, "FTQ %s", cases[i].what);
+		const int format = base_format | ((f ? folded : plain) << CCV_NNC_CODEBOOK_SLOT_SHIFT);
+		if (f)
+			ftq_ref_decode_fold(data, rows, cols, schedule.tile_bits, base, q8);
+		else
+			ftq_ref_decode_matrix(data, rows, cols, schedule.tile_bits, base, 9, q8);
+		REQUIRE_EQ(ccv_nnc_dequantize_8i_rowwise_x(data, CCV_16F, CCV_TENSOR_CPU_MEMORY, size, cols, format, out, (size_t)rows * cols), 0, "FTQ with the %s slot decodes", f ? "folded" : "plain");
+		size_t k, mismatches = 0;
+		for (k = 0; k < (size_t)rows * cols; k++)
+		{
+			const float v = (float)q8[k] * scales[k / cols];
+			uint16_t e;
+			ccv_float_to_half_precision(&v, &e, 1);
+			mismatches += out[k] != e;
+		}
+		REQUIRE_EQ((int)mismatches, 0, "FTQ with the %s slot decodes as its reference", f ? "folded" : "plain");
 	}
 	// A folded slot names a table for FTQ only.
 	const int tmcq_format = CCV_NNC_QX_8I_ROWWISE_TMCQ_N20 | (folded << CCV_NNC_CODEBOOK_SLOT_SHIFT);
 	REQUIRE_EQ(ccv_nnc_8i_rowwise_x_data_size(tmcq_format, CCV_16F, (size_t)rows * cols, cols) > 0 ? ccv_nnc_dequantize_8i_rowwise_x(data, CCV_16F, CCV_TENSOR_CPU_MEMORY, ccv_nnc_8i_rowwise_x_data_size(tmcq_format, CCV_16F, (size_t)rows * cols, cols), cols, tmcq_format, out, (size_t)rows * cols) : -1, -1, "TMCQ with a folded slot");
+	ccfree(scales);
+	ccfree(q8);
 	ccfree(out);
 	ccfree(data);
 	ccfree(base);
 }
 
-TEST_CASE("an ftq checkpoint with a folded table inline reads into the folded slot and other schedules fail to load")
+TEST_CASE("an ftq checkpoint with a folded table inline reads into the folded slot, and bad prefix flags or a broken blob fail to load")
 {
 	int8_t* const base = ftq_fold_base_new(0x0f31u);
 	const int plain = ccv_nnc_codebook_register(base, 512);
-	REQUIRE(plain >= 1, "base table registers");
-	uint32_t crc = 0;
-	ccv_nnc_codebook_get(plain, 0, &crc);
-	const int rows = 64, cols = 1024;
-	// The base table inline; the header keeps id 4 (not looked up) and names the structure.
+	const int folded = ccv_nnc_codebook_register_with_flags(base, 512, CCV_NNC_CODEBOOK_FOLD);
+	REQUIRE(plain >= 1 && folded >= 1, "base table registers");
+	// 4 x 63 n24 tiles end 64 bytes short of 128: the code has padding after it.
+	const int rows = 64, cols = 1008;
+	// The base table inline, its flags word naming the fold.
 	const int file_format = ccv_nnc_8i_rowwise_x_with_inline_codebook(ftq_format(24), 512);
 	const size_t prefix = ccv_nnc_8i_rowwise_x_inline_codebook_size(file_format);
+	const ccv_nnc_8i_rowwise_x_ftq_schedule_t schedule = ccv_nnc_8i_rowwise_x_ftq_schedule(ftq_format(24), rows, cols);
+	REQUIRE(schedule.code_bits / 8 < schedule.scale_offset, "padding follows the code");
 	sqlite3* db = 0;
 	REQUIRE_EQ(sqlite3_open(":memory:", &db), SQLITE_OK, "in-memory database opens");
-	// header: 0 as filled, 1 a non-zero drop_count, 2 high_bits 16 n - 1 (schedules FTQ rejects).
-	const struct { const char* name; uint32_t field; int folded; int header; } tensors[] = {
-		{ "w_fold", 4u | (9u << 8) | (1u << 16), 1, 0 },
-		{ "w_plain", 4u | (9u << 8), 0, 0 },
-		{ "w_bad_structure", 4u | (9u << 8) | (3u << 16), -1, 0 },
-		{ "w_drop", 4u | (9u << 8), -1, 1 },
-		{ "w_short_high", 4u | (9u << 8), -1, 2 },
+	// flags: the prefix flags word; broken: 0 as filled, 1 a non-zero padding byte, 2 a negative scale.
+	const struct { const char* name; uint32_t flags; int folded; int broken; } tensors[] = {
+		{ "w_fold", CCV_NNC_CODEBOOK_FOLD, 1, 0 },
+		{ "w_plain", 0, 0, 0 },
+		{ "w_bad_flags", 3, -1, 0 },
+		{ "w_padding", CCV_NNC_CODEBOOK_FOLD, -1, 1 },
+		{ "w_negative_scale", 0, -1, 2 },
 	};
 	const int tensor_count = (int)(sizeof(tensors) / sizeof(tensors[0]));
 	int i;
 	for (i = 0; i < tensor_count; i++)
 	{
 		ccv_nnc_tensor_t* const t = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_CPU_MEMORY, rows, cols), file_format), 0);
-		memset(t->data.u8, 0, prefix);
-		REQUIRE_EQ(ccv_nnc_codebook_serialize(plain, t->data.u8, prefix), 16 + 1024, "the base table serializes");
+		REQUIRE_EQ(ccv_nnc_codebook_serialize_inline(plain, t->data.u8, prefix), prefix, "the base table serializes");
+		memcpy(t->data.u8 + 16 + 1024, &tensors[i].flags, 4);
 		uint8_t* const blob = t->data.u8 + prefix;
-		ftq_fill(blob, ccv_nnc_tensor_data_size_without_padding(t->info) - prefix, ftq_format(24), rows, cols, tensors[i].field, crc, 0x99u + i);
-		if (tensors[i].header)
-		{
-			uint32_t v;
-			memcpy(&v, blob + (tensors[i].header == 1 ? 20 : 16), 4);
-			v = tensors[i].header == 1 ? 1 : v - 1;
-			memcpy(blob + (tensors[i].header == 1 ? 20 : 16), &v, 4);
-		}
+		ftq_fill(blob, ccv_nnc_tensor_data_size_without_padding(t->info) - prefix, ftq_format(24), rows, cols, 0x99u + i);
+		if (tensors[i].broken == 1)
+			blob[schedule.scale_offset - 1] = 1;
+		else if (tensors[i].broken == 2)
+			blob[schedule.scale_offset + 1] |= 0x80;
 		REQUIRE_EQ(ccv_nnc_tensor_write(t, db, tensors[i].name, 0), CCV_IO_FINAL, "%s writes", tensors[i].name);
 		ccv_nnc_tensor_free(t);
 	}
@@ -1357,8 +1324,7 @@ TEST_CASE("an ftq checkpoint with a folded table inline reads into the folded sl
 		REQUIRE(resolved >= 0, "%s resolves", tensors[i].name);
 		const int slot = ccv_nnc_codebook_slot_of(resolved);
 		REQUIRE_EQ(ccv_nnc_codebook_flags(slot), tensors[i].folded ? CCV_NNC_CODEBOOK_FOLD : 0, "%s slot flags", tensors[i].name);
-		if (!tensors[i].folded)
-			REQUIRE_EQ(slot, plain, "%s takes the plain slot", tensors[i].name);
+		REQUIRE_EQ(slot, tensors[i].folded ? folded : plain, "%s takes the %s slot", tensors[i].name, tensors[i].folded ? "folded" : "plain");
 		uint16_t* const out = (uint16_t*)ccmalloc(sizeof(uint16_t) * rows * cols);
 		REQUIRE_EQ(ccv_nnc_dequantize_8i_rowwise_x(restored->data.u8, CCV_16F, CCV_TENSOR_CPU_MEMORY, ccv_nnc_tensor_data_size_without_padding(restored->info), cols, restored->info.reserved, out, (size_t)rows * cols), 0, "%s decodes", tensors[i].name);
 		ccfree(out);
@@ -1378,8 +1344,6 @@ TEST_CASE("mps ftq decode is exact across odd tile-row counts with the built-in 
 	int8_t* const base = ftq_fold_base_new(0xb0d7u);
 	const int fold_slot = ccv_nnc_codebook_register_with_flags(base, 512, CCV_NNC_CODEBOOK_FOLD);
 	REQUIRE(fold_slot >= 1, "folded table registers");
-	uint32_t fold_crc = 0;
-	ccv_nnc_codebook_get(fold_slot, 0, &fold_crc);
 	static const int shapes[][2] = { { 16, 256 }, { 48, 256 }, { 208, 768 }, { 272, 512 } };
 	static const int rates[] = { 16, 22, 48, 56, 64, 66, 72, 86, 88 };
 	int s, r, folded;
@@ -1393,13 +1357,13 @@ TEST_CASE("mps ftq decode is exact across odd tile-row counts with the built-in 
 				ccv_nnc_tensor_t* const hq = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_CPU_MEMORY, rows, cols), format), 0);
 				ccv_nnc_tensor_t* const gq = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_GPU_MEMORY, rows, cols), format), 0);
 				const size_t size = ccv_nnc_tensor_data_size_without_padding(hq->info);
-				ftq_fill(hq->data.u8, size, format, rows, cols, folded ? 1u | (9u << 8) | (1u << 16) : ftq_builtin_table, folded ? fold_crc : 0, 0xb0d0u + s * 16 + r * 2 + folded);
+				ftq_fill(hq->data.u8, size, format, rows, cols, 0xb0d0u + s * 16 + r * 2 + folded);
 				ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(hq), TENSOR_LIST(gq), 0);
 				int8_t* const q8 = (int8_t*)ccmalloc((size_t)rows * cols);
 				if (folded)
-					ftq_ref_decode_fold(hq->data.u8 + 32, rows, cols, schedule.high_bits, schedule.drop_count, base, q8);
+					ftq_ref_decode_fold(hq->data.u8, rows, cols, schedule.tile_bits, base, q8);
 				else
-					ftq_ref_decode_matrix(hq->data.u8 + 32, rows, cols, schedule.high_bits, schedule.drop_count, ccv_nnc_trellis_builtin_table, 9, q8);
+					ftq_ref_decode_matrix(hq->data.u8, rows, cols, schedule.tile_bits, ccv_nnc_trellis_builtin_table, 9, q8);
 				float* const scales = (float*)ccmalloc(sizeof(float) * rows);
 				ccv_half_precision_to_float((uint16_t*)(hq->data.u8 + schedule.scale_offset), scales, rows);
 				// CPU decode.
@@ -1472,20 +1436,13 @@ static void ftq_vr_rates(const int tile_rows, const int nm, int* const rates)
 	}
 }
 
-// A CCVFTQVR blob at the given tile row rates: header, offsets, random code words, zero padding, random FP16 scales.
-// The level mask's bits 0 - 31 go to header word 3, bits 32 - 40 (n 72 ... 88) to bits 18 - 26 of the table word.
-static void ftq_vr_fill(uint8_t* const data, const size_t size, const int format, const int rows, const int cols, const int* const rates, const uint32_t table, const uint32_t table_crc, uint32_t seed)
+// A variable-rate FTQ blob at the given tile row rates: offsets, random code words, zero padding, random FP16 scales.
+static void ftq_vr_fill(uint8_t* const data, const size_t size, const int format, const int rows, const int cols, const int* const rates, uint32_t seed)
 {
 	const int tile_rows = rows / 16, tiles = cols / 16;
 	memset(data, 0, size);
-	memcpy(data, "CCVFTQVR", 8);
-	uint64_t mask = 0;
 	int r;
-	for (r = 0; r < tile_rows; r++)
-		mask |= (uint64_t)1 << ((rates[r] - 8) / 2);
-	const uint32_t header[6] = { (uint32_t)rows, (uint32_t)cols, 16u * ccv_nnc_8i_rowwise_x_ftq_vr_rate(format), (uint32_t)mask, table | (uint32_t)((mask >> 32) << 18), table_crc };
-	memcpy(data + 8, header, sizeof(header));
-	uint32_t* const off = (uint32_t*)(data + 32);
+	uint32_t* const off = (uint32_t*)data;
 	off[0] = 0;
 	for (r = 0; r < tile_rows; r++)
 		off[r + 1] = off[r] + (uint32_t)(tiles * rates[r] / 2);
@@ -1501,20 +1458,21 @@ static void ftq_vr_fill(uint8_t* const data, const size_t size, const int format
 	ccfree(scales);
 }
 
-// The reference decode of a CCVFTQVR blob: tile row r is static-rate FTQ at rate n_r from word off[r] of the code.
+// The reference decode of a variable-rate FTQ blob: tile row r is static-rate FTQ at rate n_r from word off[r] of the
+// code.
 static void ftq_vr_ref_decode(const uint8_t* const data, const int rows, const int cols, const int8_t* const table, const int folded, int8_t* const q8)
 {
 	const int tile_rows = rows / 16, tiles = cols / 16;
-	const uint32_t* const off = (const uint32_t*)(data + 32);
+	const uint32_t* const off = (const uint32_t*)data;
 	const uint8_t* const code = (const uint8_t*)(off + tile_rows + 1);
 	int r;
 	for (r = 0; r < tile_rows; r++)
 	{
 		const uint32_t high = 16u * (2u * (off[r + 1] - off[r]) / tiles);
 		if (folded)
-			ftq_ref_decode_fold(code + 4 * (size_t)off[r], 16, cols, high, 0, table, q8 + (size_t)r * 16 * cols);
+			ftq_ref_decode_fold(code + 4 * (size_t)off[r], 16, cols, high, table, q8 + (size_t)r * 16 * cols);
 		else
-			ftq_ref_decode_matrix(code + 4 * (size_t)off[r], 16, cols, high, 0, table, 9, q8 + (size_t)r * 16 * cols);
+			ftq_ref_decode_matrix(code + 4 * (size_t)off[r], 16, cols, high, table, 9, q8 + (size_t)r * 16 * cols);
 	}
 }
 
@@ -1592,9 +1550,9 @@ TEST_CASE("ftq_vr enum block, sizes and the rate formula")
 	for (code = CCV_NNC_QX_8I_ROWWISE_FTQ_VR_BLOCK_FIRST; code <= CCV_NNC_QX_8I_ROWWISE_FTQ_VR_BLOCK_LAST; code++)
 		REQUIRE_EQ(ccv_nnc_8i_rowwise_x_is_ftq_vr(code), code >= CCV_NNC_QX_8I_ROWWISE_FTQ_VR_N16 && code <= CCV_NNC_QX_8I_ROWWISE_FTQ_VR_N88, "code %d is open exactly for nm 16 ... 88", code);
 	REQUIRE(!ccv_nnc_8i_rowwise_x_is_ftq_vr(CCV_NNC_QX_8I_ROWWISE_FTQ_VR_BLOCK_FIRST) && !ccv_nnc_8i_rowwise_x_is_ftq_vr(CCV_NNC_QX_8I_ROWWISE_FTQ_VR_N88 + 1) && !ccv_nnc_8i_rowwise_x_is_ftq(CCV_NNC_QX_8I_ROWWISE_FTQ_VR_N20) && !ccv_nnc_8i_rowwise_x_is_ftq(CCV_NNC_QX_8I_ROWWISE_FTQ_VR_N88), "only the open variable-rate codes");
-	// 48 x 512 at nm88: scale_offset = align128(32 + 16 + 3 * 32 * 2 * 88) = 16896 + 128 = 17024.
+	// 48 x 512 at nm88: scale_offset = align128(16 + 3 * 32 * 2 * 88) = 16896 + 128 = 17024.
 	REQUIRE_EQ(ccv_nnc_8i_rowwise_x_data_size(CCV_NNC_QX_8I_ROWWISE_FTQ_VR_N88, CCV_16F, 48 * 512, 512), 17024 + 96, "nm88 blob size");
-	// 48 x 512: R = 3, C = 32, scale_offset = align128(32 + 16 + 3 * 32 * 2 * 20) = 3968.
+	// 48 x 512: R = 3, C = 32, scale_offset = align128(16 + 3 * 32 * 2 * 20) = 3968.
 	REQUIRE_EQ(ccv_nnc_8i_rowwise_x_data_size(CCV_NNC_QX_8I_ROWWISE_FTQ_VR_N20, CCV_16F, 48 * 512, 512), 3968 + 96, "blob size");
 	REQUIRE_EQ(ccv_nnc_8i_rowwise_x_data_size(CCV_NNC_QX_8I_ROWWISE_FTQ_VR_N20, CCV_32F, 48 * 512, 512), 0, "FP16 only");
 }
@@ -1660,8 +1618,6 @@ TEST_CASE("mps ftq_vr decode matches the reference on CPU, GPU int8 and fused GE
 	int8_t* const base = ftq_fold_base_new(0x7a11u);
 	const int fold_slot = ccv_nnc_codebook_register_with_flags(base, 512, CCV_NNC_CODEBOOK_FOLD);
 	REQUIRE(fold_slot >= 1, "folded table registers");
-	uint32_t fold_crc = 0;
-	ccv_nnc_codebook_get(fold_slot, 0, &fold_crc);
 	// 1, 3, 13 and 17 tile rows; 1024 x 1024 has 2^16 row segments (one block per thread folded), 4096 x 4096 2^20 (two).
 	static const int shapes[][3] = { { 16, 256, 1 }, { 48, 256, 1 }, { 208, 768, 1 }, { 272, 512, 1 }, { 1024, 1024, 0 }, { 4096, 4096, 0 } };
 	// nm72 has the tile row rates 60 ... 84 (across 64), nm88 76 ... 88.
@@ -1680,7 +1636,7 @@ TEST_CASE("mps ftq_vr decode matches the reference on CPU, GPU int8 and fused GE
 				ccv_nnc_tensor_t* const hq = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_CPU_MEMORY, rows, cols), format), 0);
 				ccv_nnc_tensor_t* const gq = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_GPU_MEMORY, rows, cols), format), 0);
 				const size_t size = ccv_nnc_tensor_data_size_without_padding(hq->info);
-				ftq_vr_fill(hq->data.u8, size, format, rows, cols, rates, folded ? 1u | (9u << 8) | (1u << 16) : ftq_builtin_table, folded ? fold_crc : 0, 0x7a00u + s * 8 + m * 2 + folded);
+				ftq_vr_fill(hq->data.u8, size, format, rows, cols, rates, 0x7a00u + s * 8 + m * 2 + folded);
 				REQUIRE_EQ(ccv_nnc_8i_rowwise_x_ftq_vr_check(hq->data.u8, size, format, rows, cols, 0), 0, "the filled blob passes the checks");
 				int8_t* const q8 = (int8_t*)ccmalloc((size_t)rows * cols);
 				ftq_vr_ref_decode(hq->data.u8, rows, cols, folded ? base : ccv_nnc_trellis_builtin_table, folded, q8);
@@ -1733,7 +1689,7 @@ TEST_CASE("ftq_vr quantize round trip at r6a rates: CPU, GPU int8 and fused GEMV
 			const size_t size = ccv_nnc_tensor_data_size_without_padding(hq->info);
 			REQUIRE_EQ(ccv_nnc_quantize_8i_rowwise_x_ftq_vr(half, CCV_16F, CCV_TENSOR_CPU_MEMORY, count, cols, format, rates, hq->data.u8, size), size, "FTQ_VR %dx%d nm%d quantizes", rows, cols, nm);
 			REQUIRE_EQ(ccv_nnc_8i_rowwise_x_ftq_vr_check(hq->data.u8, size, format, rows, cols, 0), 0, "the encoded blob passes the checks");
-			const uint32_t* const off = (const uint32_t*)(hq->data.u8 + 32);
+			const uint32_t* const off = (const uint32_t*)hq->data.u8;
 			for (i = 0; i < rows / 16; i++)
 				REQUIRE_EQ((int)(2 * (off[i + 1] - off[i]) / (cols / 16)), rates[i], "tile row %d has its rate", i);
 			int8_t* const q8 = (int8_t*)ccmalloc(count);
@@ -1759,7 +1715,7 @@ TEST_CASE("ftq_vr quantize round trip at r6a rates: CPU, GPU int8 and fused GEMV
 			const size_t static_size = ccv_nnc_8i_rowwise_x_data_size(ftq_format(nm), CCV_16F, count, cols);
 			uint8_t* const fixed = (uint8_t*)ccmalloc(static_size);
 			REQUIRE_EQ(ccv_nnc_quantize_8i_rowwise_x(half, CCV_16F, CCV_TENSOR_CPU_MEMORY, count, cols, ftq_format(nm), 0, 0, 0, 0, fixed, static_size), static_size, "static rate quantizes");
-			REQUIRE_EQ(memcmp(hq->data.u8 + 32 + 4 * (rows / 16 + 1), fixed + 32, (size_t)count / 256 * 2 * nm), 0, "one rate gives the static-rate code");
+			REQUIRE_EQ(memcmp(hq->data.u8 + 4 * (rows / 16 + 1), fixed, (size_t)count / 256 * 2 * nm), 0, "one rate gives the static-rate code");
 			REQUIRE_EQ(memcmp(hq->data.u8 + size - 2 * rows, fixed + static_size - 2 * rows, 2 * rows), 0, "and its scales");
 			ccfree(fixed);
 			ccfree(out);
@@ -1793,7 +1749,7 @@ TEST_CASE("ftq_vr quantize rejects rates outside the format")
 	static uint16_t big[112 * 256];
 	static const int levels[7] = { 8, 10, 12, 14, 16, 18, 20 }; // 7 levels
 	REQUIRE_EQ(ccv_nnc_quantize_8i_rowwise_x_ftq_vr(big, CCV_16F, CCV_TENSOR_CPU_MEMORY, 112 * 256, 256, format, levels, output, sizeof(output)), 0, "7 levels must fail");
-	// 7 levels above 64 (sum 504 within 7 * 78): the levels in the table word count too.
+	// 7 levels above 64 (sum 504 within 7 * 78): the levels above n70 count too.
 	static const int high_levels[7] = { 66, 68, 70, 72, 74, 76, 78 };
 	REQUIRE(ccv_nnc_8i_rowwise_x_data_size(ftq_vr_format(78), CCV_16F, 112 * 256, 256) <= sizeof(output), "the nm78 blob fits");
 	REQUIRE_EQ(ccv_nnc_quantize_8i_rowwise_x_ftq_vr(big, CCV_16F, CCV_TENSOR_CPU_MEMORY, 112 * 256, 256, ftq_vr_format(78), high_levels, output, sizeof(output)), 0, "7 levels above 64 must fail");
@@ -1801,15 +1757,12 @@ TEST_CASE("ftq_vr quantize rejects rates outside the format")
 		REQUIRE_EQ(output[i], 0xa5, "rejected calls leave the output untouched");
 	static const int ok[3] = { 8, 20, 32 };
 	REQUIRE_EQ(ccv_nnc_quantize_8i_rowwise_x_ftq_vr(half, CCV_16F, CCV_TENSOR_CPU_MEMORY, count, cols, format, ok, output, size), size, "8, 20, 32 quantizes");
-	// 88, 8 and 70 at nm 56 (sum 166 <= 168): n88 is bit 40, in bits 18 - 26 of the table word; n70 bit 31 of word 3.
+	// 88, 8 and 70 at nm 56 (sum 166 <= 168): n88 is bit 40 of the level mask, n70 bit 31.
 	const int format56 = ftq_vr_format(56);
 	const size_t size56 = ccv_nnc_8i_rowwise_x_data_size(format56, CCV_16F, count, cols);
 	static const int high[3] = { 88, 8, 70 };
 	REQUIRE_EQ(ccv_nnc_quantize_8i_rowwise_x_ftq_vr(half, CCV_16F, CCV_TENSOR_CPU_MEMORY, count, cols, format56, high, output, size56), size56, "88, 8, 70 quantizes");
-	uint32_t header[6];
-	memcpy(header, output + 8, sizeof(header));
-	REQUIRE_EQ(header[3], (1u << 0) | (1u << 31), "word 3 has n8 and n70");
-	REQUIRE_EQ(header[4], (9u << 8) | (1u << (18 + 8)), "the table word is the built-in table and n88 (bit 40) at bit 26");
+	REQUIRE_EQ(ccv_nnc_8i_rowwise_x_ftq_vr_level_mask(output, rows / 16, cols / 16), ((uint64_t)1 << 0) | ((uint64_t)1 << 31) | ((uint64_t)1 << 40), "the offsets give n8, n70 and n88");
 	uint64_t level_mask = 0;
 	REQUIRE_EQ(ccv_nnc_8i_rowwise_x_ftq_vr_check(output, size56, format56, rows, cols, &level_mask), 0, "88, 8, 70 passes the checks");
 	REQUIRE_EQ(level_mask, ((uint64_t)1 << 0) | ((uint64_t)1 << 31) | ((uint64_t)1 << 40), "the check returns the 41-bit level mask");
@@ -1825,38 +1778,32 @@ TEST_CASE("an ftq_vr checkpoint loads only when every rule of the format holds")
 	sqlite3* db = 0;
 	REQUIRE_EQ(sqlite3_open(":memory:", &db), SQLITE_OK, "in-memory database opens");
 	enum {
-		VALID, BAD_MAGIC, BAD_ROWS, BAD_COLS, BAD_MEAN, RATE_NOT_IN_MASK, SEVEN_LEVELS, DECREASING, OVER_BUDGET,
-		NOT_MULTIPLE_OF_C, ZERO_RATE, NONZERO_PADDING, BAD_TABLE, NONZERO_FIRST_OFFSET, CASES
+		VALID, RATE_BELOW_8, DECREASING, OVER_BUDGET, NOT_MULTIPLE_OF_C, ZERO_RATE, NONZERO_PADDING, NONZERO_LAST_PADDING,
+		NEGATIVE_SCALE, NONZERO_FIRST_OFFSET, CASES
 	};
 	static const char* const names[CASES] = {
-		"valid", "bad magic", "rows mismatch", "cols mismatch", "16 nm mismatch", "a rate not in the level mask",
-		"more than 6 levels", "decreasing offsets", "off[R] over the budget", "a delta not a multiple of C",
-		"a delta of 0 (n_r = 0)", "non-zero padding", "id 0 with a crc", "off[0] != 0",
+		"valid", "a rate below 8", "decreasing offsets", "off[R] over the budget", "a delta not a multiple of C",
+		"a delta of 0 (n_r = 0)", "non-zero padding", "non-zero last padding byte", "a negative scale", "off[0] != 0",
 	};
 	int c;
 	for (c = 0; c < CASES; c++)
 	{
 		ccv_nnc_tensor_t* const t = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_CPU_MEMORY, rows, cols), format), 0);
 		const size_t size = ccv_nnc_tensor_data_size_without_padding(t->info);
-		ftq_vr_fill(t->data.u8, size, format, rows, cols, rates, ftq_builtin_table, 0, 0x5eedu + c);
+		ftq_vr_fill(t->data.u8, size, format, rows, cols, rates, 0x5eedu + c);
 		uint8_t* const d = t->data.u8;
-		uint32_t* const header = (uint32_t*)(d + 8);
-		uint32_t* const off = (uint32_t*)(d + 32);
-		const size_t code_end = 32 + 4 * (tile_rows + 1) + 4 * (size_t)off[tile_rows];
+		uint32_t* const off = (uint32_t*)d;
+		const size_t code_end = 4 * (tile_rows + 1) + 4 * (size_t)off[tile_rows];
 		switch (c)
 		{
-			case BAD_MAGIC: d[7] = 'X'; break;
-			case BAD_ROWS: header[0] = rows + 16; break;
-			case BAD_COLS: header[1] = cols + 256; break;
-			case BAD_MEAN: header[2] = 16 * 22; break;
-			case RATE_NOT_IN_MASK: header[3] &= ~(1u << ((24 - 8) / 2)); break; // tile row 1 has n = 24
-			case SEVEN_LEVELS: header[3] |= 0x7fu; break; // 8 ... 20 and 24: 8 levels
+			case RATE_BELOW_8: off[1] = tiles * 6 / 2; break; // n_0 = 6, n_1 = 34
 			case DECREASING: off[2] = off[1] - tiles; break;
-			case OVER_BUDGET: header[3] |= 1u << ((64 - 8) / 2); off[3] = off[2] + tiles * 64 / 2; break; // n_2 = 64, 104 > 60
+			case OVER_BUDGET: off[3] = off[2] + tiles * 64 / 2; break; // n_2 = 64, 104 > 60
 			case NOT_MULTIPLE_OF_C: off[1] += tiles / 2; break; // deltas 136 and 184, multiples of C / 2 only
 			case ZERO_RATE: off[1] = 0; break; // tile row 0 has delta 0
 			case NONZERO_PADDING: d[code_end] = 1; break;
-			case BAD_TABLE: header[5] = 1; break;
+			case NONZERO_LAST_PADDING: d[size - 2 * rows - 1] = 1; break;
+			case NEGATIVE_SCALE: d[size - 1] |= 0x80; break;
 			case NONZERO_FIRST_OFFSET: off[0] = tiles; break;
 		}
 		char name[32];
@@ -1879,25 +1826,25 @@ TEST_CASE("an ftq_vr checkpoint loads only when every rule of the format holds")
 	sqlite3_close(db);
 }
 
-// A 48 x 256 static-rate (n20) or variable-rate (nm20, tile rows at 16, 24, 16) CPU tensor, filled with the built-in
-// table, and its blob size.
+// A 48 x 256 static-rate (n18: 1728 code bytes, so there is padding before the scales) or variable-rate (nm20, tile rows
+// at 16, 24, 16) CPU tensor, filled with the built-in table, and its blob size.
 static ccv_nnc_tensor_t* ftq_rule_tensor_new(const int vr, const uint32_t seed, size_t* const size)
 {
 	static const int rates[3] = { 16, 24, 16 };
 	const int rows = 48, cols = 256;
-	const int format = vr ? ftq_vr_format(20) : ftq_format(20);
+	const int format = vr ? ftq_vr_format(20) : ftq_format(18);
 	ccv_nnc_tensor_t* const t = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_CPU_MEMORY, rows, cols), format), 0);
 	*size = ccv_nnc_tensor_data_size_without_padding(t->info);
 	if (vr)
-		ftq_vr_fill(t->data.u8, *size, format, rows, cols, rates, ftq_builtin_table, 0, seed);
+		ftq_vr_fill(t->data.u8, *size, format, rows, cols, rates, seed);
 	else
-		ftq_fill(t->data.u8, *size, format, rows, cols, ftq_builtin_table, 0, seed);
+		ftq_fill(t->data.u8, *size, format, rows, cols, seed);
 	return t;
 }
 
 static int ftq_rule_check(const int vr, const uint8_t* const data, const size_t length)
 {
-	return vr ? ccv_nnc_8i_rowwise_x_ftq_vr_check(data, length, ftq_vr_format(20), 48, 256, 0) : ccv_nnc_8i_rowwise_x_ftq_load_check(data, length, ftq_format(20), 48, 256);
+	return vr ? ccv_nnc_8i_rowwise_x_ftq_vr_check(data, length, ftq_vr_format(20), 48, 256, 0) : ccv_nnc_8i_rowwise_x_ftq_load_check(data, length, ftq_format(18), 48, 256);
 }
 
 // Row scales (CCV_NNC_QX_8I_ROWWISE_FTQ_N16, FTQ_VR_N16; QuantStar ftq-spec-20261117, II and VII.5): every FP16 row
@@ -1942,8 +1889,7 @@ TEST_CASE("ftq and ftq_vr reject a non-finite row scale in the check, the cpu de
 	sqlite3_close(db);
 }
 
-// Blob length: the stored blob of an FTQ / FTQ-VR checkpoint must be exactly the size its shape and rate give
-// (QuantStar: the total length matches the header). One byte more or less fails the load and the blob checks. The CPU
+// Blob length: the stored blob of an FTQ / FTQ-VR checkpoint must be exactly the size its shape and rate give. One byte more or less fails the load and the blob checks. The CPU
 // decode takes a buffer (possibly a padded tensor) and still decodes from one of at least that size.
 TEST_CASE("ftq and ftq_vr checkpoints load only when the stored blob is exactly the size of the format")
 {
@@ -1994,10 +1940,9 @@ TEST_CASE("ftq and ftq_vr checkpoints load only when the stored blob is exactly 
 	sqlite3_close(db);
 }
 
-// The whole static-rate container is checked when a checkpoint loads, as for variable rate: header shape and schedule,
-// the table and its CRC, the zero padding after the code and the row scales. Each broken blob replaces the stored data
-// of a valid tensor and fails to load; the valid one loads.
-TEST_CASE("an ftq checkpoint loads only when its whole container holds")
+// The whole static-rate blob is checked when a checkpoint loads, as for variable rate: the zero padding after the code
+// and the row scales. Each broken blob replaces the stored data of a valid tensor and fails to load; the valid one loads.
+TEST_CASE("an ftq checkpoint loads only when its whole blob holds")
 {
 	sqlite3* db = 0;
 	REQUIRE_EQ(sqlite3_open(":memory:", &db), SQLITE_OK, "in-memory database opens");
@@ -2006,10 +1951,10 @@ TEST_CASE("an ftq checkpoint loads only when its whole container holds")
 	const ccv_nnc_8i_rowwise_x_ftq_schedule_t schedule = ccv_nnc_8i_rowwise_x_ftq_schedule(t->info.reserved, 48, 256);
 	// Byte offset and value written there; offset -1 is the valid blob.
 	const struct { const char* name; int offset; uint8_t value; } cases[] = {
-		{ "the valid blob", -1, 0 }, { "rows", 8, 47 }, { "cols", 12, 255 }, { "table", 24, 1 }, { "table crc", 28, 1 },
-		{ "padding", 32 + (int)(schedule.code_bits / 8), 1 }, { "the last padding byte", (int)schedule.scale_offset - 1, 0x80 },
+		{ "the valid blob", -1, 0 }, { "padding", (int)(schedule.code_bits / 8), 1 }, { "the last padding byte", (int)schedule.scale_offset - 1, 0x80 },
+		{ "a negative scale", (int)schedule.scale_offset + 1, 0xbc }, { "an infinite scale", (int)schedule.scale_offset + 1, 0x7c },
 	};
-	REQUIRE(32 + schedule.code_bits / 8 < schedule.scale_offset, "padding follows the code");
+	REQUIRE(schedule.code_bits / 8 < schedule.scale_offset, "padding follows the code");
 	uint8_t* const work = (uint8_t*)ccmalloc(size);
 	int c;
 	for (c = 0; c < (int)(sizeof(cases) / sizeof(cases[0])); c++)
@@ -2055,56 +2000,42 @@ TEST_CASE("an ftq checkpoint loads only when its whole container holds")
 	sqlite3_close(db);
 }
 
-// Levels above 64 (CCV_NNC_QX_8I_ROWWISE_FTQ_VR_N16): n66 ... n70 are bits 29 - 31 of word 3, n72 ... n88 bits 18 - 26
-// of the table word; bits 27 - 31 of the table word are zero. Each blob is checked, decoded on the CPU and written and
-// read back as a checkpoint (the loader reads the table word for the fold bits).
-TEST_CASE("an ftq_vr checkpoint above 64 keeps its high levels in the table word and loads only when they hold")
+// Levels above 64 (CCV_NNC_QX_8I_ROWWISE_FTQ_VR_N16): the level mask is derived from the offsets, n66 ... n88 its bits
+// 29 - 40; a tile row rate above 88 is not one. Each blob is checked, decoded on the CPU and written and read back as a
+// checkpoint.
+TEST_CASE("an ftq_vr checkpoint above 64 derives its high levels from the offsets and loads only when they hold")
 {
 	// nm80, R = 3, C = 16: the budget is 3 * 80.
 	enum { rows = 48, cols = 256, tile_rows = 3, tiles = 16 };
 	const int format = ftq_vr_format(80);
-	static const int high[tile_rows] = { 72, 88, 80 }; // bits 32, 40, 36: all in the table word
-	static const int split[tile_rows] = { 66, 70, 88 }; // bits 29, 31 in word 3, 40 in the table word
+	static const int high[tile_rows] = { 72, 88, 80 }; // bits 32, 40, 36
+	static const int split[tile_rows] = { 66, 70, 88 }; // bits 29, 31, 40
+	static const int over[tile_rows] = { 90, 70, 80 }; // n90 within the budget
 	sqlite3* db = 0;
 	REQUIRE_EQ(sqlite3_open(":memory:", &db), SQLITE_OK, "in-memory database opens");
-	enum {
-		VALID_HIGH, VALID_SPLIT, HIGH_BIT_CLEARED, LOW_BIT_CLEARED, FIELD_BIT_27, FIELD_BIT_31, SEVEN_LEVELS_HIGH, HIGH_AS_LOW, CASES
-	};
-	static const char* const names[CASES] = {
-		"n72, n88, n80", "n66, n70, n88", "n88's bit cleared", "n66's bit cleared", "table word bit 27 (n90)",
-		"table word bit 31", "7 levels with the table word", "n88 as bit 8 of word 3 only",
-	};
+	enum { VALID_HIGH, VALID_SPLIT, RATE_90, CASES };
+	static const char* const names[CASES] = { "n72, n88, n80", "n66, n70, n88", "n90, n70, n80" };
 	int c;
 	for (c = 0; c < CASES; c++)
 	{
 		ccv_nnc_tensor_t* const t = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_CPU_MEMORY, rows, cols), format), 0);
 		const size_t size = ccv_nnc_tensor_data_size_without_padding(t->info);
-		const int* const rates = (c == VALID_SPLIT || c == LOW_BIT_CLEARED) ? split : high;
-		ftq_vr_fill(t->data.u8, size, format, rows, cols, rates, ftq_builtin_table, 0, 0x88a0u + c);
+		const int* const rates = c == VALID_SPLIT ? split : c == RATE_90 ? over : high;
+		ftq_vr_fill(t->data.u8, size, format, rows, cols, rates, 0x88a0u + c);
 		uint8_t* const d = t->data.u8;
-		uint32_t* const header = (uint32_t*)(d + 8);
-		switch (c)
-		{
-			case HIGH_BIT_CLEARED: header[4] &= ~(1u << (18 + 8)); break;
-			case LOW_BIT_CLEARED: header[3] &= ~(1u << 29); break;
-			case FIELD_BIT_27: header[4] |= 1u << 27; break;
-			case FIELD_BIT_31: header[4] |= 1u << 31; break;
-			case SEVEN_LEVELS_HIGH: header[4] |= 0xfu << 19; header[3] |= 1u; break; // n72 ... n80, n88 and n8: 7 levels
-			case HIGH_AS_LOW: header[4] &= ~(1u << (18 + 8)); header[3] |= 1u << 8; break; // the level of n24 instead
-		}
 		uint64_t level_mask = 0;
-		const int valid = c == VALID_HIGH || c == VALID_SPLIT;
+		const int valid = c != RATE_90;
 		REQUIRE_EQ(ccv_nnc_8i_rowwise_x_ftq_vr_check(d, size, format, rows, cols, &level_mask), valid ? 0 : -1, "%s: check", names[c]);
 		if (c == VALID_HIGH)
 			REQUIRE_EQ(level_mask, ((uint64_t)1 << 32) | ((uint64_t)1 << 36) | ((uint64_t)1 << 40), "%s: the level mask", names[c]);
 		if (c == VALID_SPLIT)
 			REQUIRE_EQ(level_mask, ((uint64_t)1 << 29) | ((uint64_t)1 << 31) | ((uint64_t)1 << 40), "%s: the level mask", names[c]);
-		int8_t* const q8 = (int8_t*)ccmalloc((size_t)rows * cols);
-		ftq_vr_ref_decode(d, rows, cols, ccv_nnc_trellis_builtin_table, 0, q8);
 		uint16_t* const out = (uint16_t*)ccmalloc(sizeof(uint16_t) * rows * cols);
 		REQUIRE_EQ(ccv_nnc_dequantize_8i_rowwise_x(d, CCV_16F, CCV_TENSOR_CPU_MEMORY, size, cols, format, out, (size_t)rows * cols), valid ? 0 : -1, "%s: CPU decode", names[c]);
 		if (valid)
 		{
+			int8_t* const q8 = (int8_t*)ccmalloc((size_t)rows * cols);
+			ftq_vr_ref_decode(d, rows, cols, ccv_nnc_trellis_builtin_table, 0, q8);
 			float scales[rows];
 			ccv_half_precision_to_float((uint16_t*)(d + size - 2 * rows), scales, rows);
 			size_t k, mismatches = 0;
@@ -2116,70 +2047,32 @@ TEST_CASE("an ftq_vr checkpoint above 64 keeps its high levels in the table word
 				mismatches += out[k] != e;
 			}
 			REQUIRE_EQ((int)mismatches, 0, "%s: CPU decode is the reference", names[c]);
+			ccfree(q8);
 		}
 		ccfree(out);
-		ccfree(q8);
 		char name[32];
 		snprintf(name, sizeof(name), "h%d", c);
-		// The writer checks the header window as well (CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_SHIFT), so a table word with bits
-		// 27 - 31 set is not written; whatever is written loads only when valid.
-		const int written = ccv_nnc_tensor_write(t, db, name, 0);
+		REQUIRE_EQ(ccv_nnc_tensor_write(t, db, name, 0), CCV_IO_FINAL, "%s writes", names[c]);
+		ccv_nnc_tensor_t* restored = 0;
+		const int result = ccv_nnc_tensor_read(db, name, 0, 0, 0, &restored);
 		if (valid)
 		{
-			REQUIRE_EQ(written, CCV_IO_FINAL, "%s writes", names[c]);
-		} else if (c == FIELD_BIT_27 || c == FIELD_BIT_31) {
-			REQUIRE(written != CCV_IO_FINAL, "%s is not written", names[c]);
-			// Store a valid blob under the name and put the broken bytes in its place: the read rejects them, also
-			// for metadata only.
-			uint8_t* const bad = (uint8_t*)ccmalloc(size);
-			memcpy(bad, d, size);
-			ftq_vr_fill(d, size, format, rows, cols, high, ftq_builtin_table, 0, 0x88a0u);
-			REQUIRE_EQ(ccv_nnc_tensor_write(t, db, name, 0), CCV_IO_FINAL, "%s: a valid blob writes", names[c]);
-			sqlite3_stmt* update = 0;
-			REQUIRE_EQ(sqlite3_prepare_v2(db, "UPDATE tensors SET data=?1 WHERE name=?2", -1, &update, 0), SQLITE_OK, "update prepares");
-			sqlite3_bind_blob(update, 1, bad, (int)size, SQLITE_TRANSIENT);
-			sqlite3_bind_text(update, 2, name, -1, SQLITE_TRANSIENT);
-			REQUIRE_EQ(sqlite3_step(update), SQLITE_DONE, "%s is stored", names[c]);
-			sqlite3_finalize(update);
-			ccfree(bad);
-			ccv_nnc_tensor_t* restored = 0;
-			REQUIRE(ccv_nnc_tensor_read(db, name, 0, 0, 0, &restored) != CCV_IO_FINAL && !restored, "%s fails to load", names[c]);
-			REQUIRE(ccv_nnc_tensor_read(db, name, 0, CCV_NNC_TENSOR_READ_METADATA_ONLY, 0, &restored) != CCV_IO_FINAL && !restored, "%s metadata fails to load", names[c]);
-		}
-		if (written == CCV_IO_FINAL)
-		{
-			ccv_nnc_tensor_t* restored = 0;
-			const int result = ccv_nnc_tensor_read(db, name, 0, 0, 0, &restored);
-			if (valid)
-			{
-				REQUIRE_EQ(result, CCV_IO_FINAL, "%s loads", names[c]);
-				REQUIRE_EQ(restored->info.reserved, format, "%s keeps its format", names[c]);
-				REQUIRE_EQ(memcmp(restored->data.u8, d, size), 0, "%s reads back byte for byte", names[c]);
-				ccv_nnc_tensor_free(restored);
-			} else
-				REQUIRE(result != CCV_IO_FINAL, "%s fails to load", names[c]);
-		}
+			REQUIRE_EQ(result, CCV_IO_FINAL, "%s loads", names[c]);
+			REQUIRE_EQ(restored->info.reserved, format, "%s keeps its format", names[c]);
+			REQUIRE_EQ(memcmp(restored->data.u8, d, size), 0, "%s reads back byte for byte", names[c]);
+			ccv_nnc_tensor_free(restored);
+		} else
+			REQUIRE(result != CCV_IO_FINAL && !restored, "%s fails to load", names[c]);
 		ccv_nnc_tensor_free(t);
 	}
 	sqlite3_close(db);
-	// Static-rate FTQ keeps bits 18 - 31 of its table word zero: an n88 CCVFTQSR blob with bit 18 set is rejected.
-	const int sr = ftq_format(88);
-	ccv_nnc_tensor_t* const s = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_CPU_MEMORY, rows, cols), sr), 0);
-	const size_t ssize = ccv_nnc_tensor_data_size_without_padding(s->info);
-	ftq_fill(s->data.u8, ssize, sr, rows, cols, ftq_builtin_table, 0, 0x88afu);
-	uint16_t* const out = (uint16_t*)ccmalloc(sizeof(uint16_t) * rows * cols);
-	REQUIRE_EQ(ccv_nnc_dequantize_8i_rowwise_x(s->data.u8, CCV_16F, CCV_TENSOR_CPU_MEMORY, ssize, cols, sr, out, (size_t)rows * cols), 0, "the static-rate n88 blob decodes");
-	((uint32_t*)(s->data.u8 + 8))[4] |= 1u << 18;
-	REQUIRE_EQ(ccv_nnc_dequantize_8i_rowwise_x(s->data.u8, CCV_16F, CCV_TENSOR_CPU_MEMORY, ssize, cols, sr, out, (size_t)rows * cols), -1, "with table word bit 18 it is rejected");
-	ccfree(out);
-	ccv_nnc_tensor_free(s);
 }
 
-// A folded-table blob (slot with CCV_NNC_CODEBOOK_FOLD, table field 1 | 9 << 8 | 1 << 16) at rate n against the explicit
+// A folded-table blob (slot with CCV_NNC_CODEBOOK_FOLD) at rate n against the explicit
 // 2048-pair reference: CPU decode, GPU int8 codes, the fused GEMV for M = 1 .. 3 (one-hot and bit for bit with onehot,
 // else within FP16 rounding of an FP64 sum) and the GEMM for M = 4, 8 and 64 equal to the GEMM on resident 8I_ROWWISE of
 // the reference codes, with and without the ANE path. Returns the number of failed checks (each printed).
-static int ftq_fold_rate_checks(const int slot, const uint32_t crc, const int8_t* const base, const int rows, const int cols, const int n, const int onehot, const uint32_t seed)
+static int ftq_fold_rate_checks(const int slot, const int8_t* const base, const int rows, const int cols, const int n, const int onehot, const uint32_t seed)
 {
 	int failures = 0;
 	const uint64_t old_flags = ccv_nnc_flags();
@@ -2188,10 +2081,10 @@ static int ftq_fold_rate_checks(const int slot, const uint32_t crc, const int8_t
 	ccv_nnc_tensor_t* const hq = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_CPU_MEMORY, rows, cols), format), 0);
 	ccv_nnc_tensor_t* const gq = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_GPU_MEMORY, rows, cols), format), 0);
 	const size_t size = ccv_nnc_tensor_data_size_without_padding(hq->info);
-	ftq_fill(hq->data.u8, size, format, rows, cols, 1u | (9u << 8) | (1u << 16), crc, seed);
+	ftq_fill(hq->data.u8, size, format, rows, cols, seed);
 	ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(hq), TENSOR_LIST(gq), 0);
 	int8_t* const q8 = (int8_t*)ccmalloc((size_t)rows * cols);
-	ftq_ref_decode_fold(hq->data.u8 + 32, rows, cols, schedule.high_bits, schedule.drop_count, base, q8);
+	ftq_ref_decode_fold(hq->data.u8, rows, cols, schedule.tile_bits, base, q8);
 	float* const scales = (float*)ccmalloc(sizeof(float) * rows);
 	ccv_half_precision_to_float((uint16_t*)(hq->data.u8 + schedule.scale_offset), scales, rows);
 	// CPU decode.
@@ -2333,16 +2226,14 @@ TEST_CASE("ftq with a folded table is exact at every open static rate, and at th
 	int8_t* const base = ftq_fold_base_new(0x0f41u);
 	const int slot = ccv_nnc_codebook_register_with_flags(base, 512, CCV_NNC_CODEBOOK_FOLD);
 	REQUIRE(slot >= 1, "folded table registers");
-	uint32_t crc = 0;
-	ccv_nnc_codebook_get(slot, 0, &crc);
 	int n;
 	// 3 tile rows x 32 tiles, every rate n = 16, 18, .., 88, one-hot GEMV.
 	for (n = 16; n <= 88; n += 2)
-		REQUIRE_EQ(ftq_fold_rate_checks(slot, crc, base, 48, 512, n, 1, 0x4100u + n), 0, "fold 48x512 n%d", n);
+		REQUIRE_EQ(ftq_fold_rate_checks(slot, base, 48, 512, n, 1, 0x4100u + n), 0, "fold 48x512 n%d", n);
 	static const int large[] = { 16, 20, 24 };
 	int i;
 	for (i = 0; i < 3; i++)
-		REQUIRE_EQ(ftq_fold_rate_checks(slot, crc, base, 9216, 2560, large[i], 0, 0x4200u + large[i]), 0, "fold 9216x2560 n%d", large[i]);
+		REQUIRE_EQ(ftq_fold_rate_checks(slot, base, 9216, 2560, large[i], 0, 0x4200u + large[i]), 0, "fold 9216x2560 n%d", large[i]);
 	ccfree(base);
 }
 
@@ -2352,8 +2243,8 @@ TEST_CASE("an ftq checkpoint with the folded table inline loads and decodes like
 	int8_t* const base = ftq_fold_base_new(0x0f51u);
 	const int plain = ccv_nnc_codebook_register(base, 512);
 	REQUIRE(plain >= 1, "base table registers");
-	uint32_t crc = 0;
-	ccv_nnc_codebook_get(plain, 0, &crc);
+	const int folded = ccv_nnc_codebook_fold_slot(plain);
+	REQUIRE(folded >= 1, "and folds");
 	sqlite3* db = 0;
 	REQUIRE_EQ(sqlite3_open(":memory:", &db), SQLITE_OK, "in-memory database opens");
 	const int rows = 64, cols = 1024;
@@ -2362,20 +2253,19 @@ TEST_CASE("an ftq checkpoint with the folded table inline loads and decodes like
 	for (i = 0; i < 3; i++)
 	{
 		const int n = rates[i];
-		// The base table inline; the header names id 1 (not looked up) and the quadrant fold.
+		// The base table inline; the prefix flags word names the quadrant fold.
 		const int file_format = ccv_nnc_8i_rowwise_x_with_inline_codebook(ftq_format(n), 512);
 		ccv_nnc_tensor_t* const t = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_CPU_MEMORY, rows, cols), file_format), 0);
 		const size_t prefix = ccv_nnc_8i_rowwise_x_inline_codebook_size(file_format);
 		const size_t size = ccv_nnc_tensor_data_size_without_padding(t->info) - prefix;
-		memset(t->data.u8, 0, prefix);
-		REQUIRE_EQ(ccv_nnc_codebook_serialize(plain, t->data.u8, prefix), 16 + 1024, "the base table serializes");
-		ftq_fill(t->data.u8 + prefix, size, ftq_format(n), rows, cols, 1u | (9u << 8) | (1u << 16), crc, 0x5100u + n);
+		REQUIRE_EQ(ccv_nnc_codebook_serialize_inline(folded, t->data.u8, prefix), prefix, "the folded table serializes");
+		ftq_fill(t->data.u8 + prefix, size, ftq_format(n), rows, cols, 0x5100u + n);
 		char name[16];
 		snprintf(name, sizeof(name), "w_n%d", n);
 		REQUIRE_EQ(ccv_nnc_tensor_write(t, db, name, 0), CCV_IO_FINAL, "%s writes", name);
 		const ccv_nnc_8i_rowwise_x_ftq_schedule_t schedule = ccv_nnc_8i_rowwise_x_ftq_schedule(ftq_format(n), rows, cols);
 		int8_t* const q8 = (int8_t*)ccmalloc((size_t)rows * cols);
-		ftq_ref_decode_fold(t->data.u8 + prefix + 32, rows, cols, schedule.high_bits, schedule.drop_count, base, q8);
+		ftq_ref_decode_fold(t->data.u8 + prefix, rows, cols, schedule.tile_bits, base, q8);
 		float* const scales = (float*)ccmalloc(sizeof(float) * rows);
 		ccv_half_precision_to_float((uint16_t*)(t->data.u8 + prefix + schedule.scale_offset), scales, rows);
 		ccv_nnc_tensor_free(t);
@@ -2435,15 +2325,14 @@ static ccv_nnc_tensor_param_t ftq_x_params(const int type, const int rows, const
 	return params;
 }
 
-// The blob size on the tile grid: static rate n has the 32-byte header and (rows / 16) (cols / 16) tiles of 2 n bytes;
-// variable rate nm the header, the rows / 16 + 1 word offsets and at most that many tiles at 2 nm bytes; then the FP16
-// scales at the next 128 bytes.
+// The blob size on the tile grid: static rate n has (rows / 16) (cols / 16) tiles of 2 n bytes; variable rate nm the
+// rows / 16 + 1 word offsets and at most that many tiles at 2 nm bytes; then the FP16 scales at the next 128 bytes.
 static size_t ftq_k16_size(const int format, const int rows, const int cols)
 {
 	const size_t tiles = (size_t)(rows / 16) * (cols / 16);
 	const size_t code = ccv_nnc_8i_rowwise_x_is_ftq_vr(format) ?
-		32 + 4 * (size_t)(rows / 16 + 1) + tiles * 2 * ccv_nnc_8i_rowwise_x_ftq_vr_rate(format) :
-		32 + tiles * 2 * ccv_nnc_8i_rowwise_x_ftq_rate(format);
+		4 * (size_t)(rows / 16 + 1) + tiles * 2 * ccv_nnc_8i_rowwise_x_ftq_vr_rate(format) :
+		tiles * 2 * ccv_nnc_8i_rowwise_x_ftq_rate(format);
 	return ((code + 127) & ~(size_t)127) + 2 * (size_t)rows;
 }
 
@@ -2616,10 +2505,10 @@ TEST_CASE("mps ftq static rate is exact at K % 16 on int8 decode, fused gemv and
 		ccv_nnc_tensor_t* const gq = ccv_nnc_tensor_new(0, ftq_x_params(CCV_TENSOR_GPU_MEMORY, rows, cols, format), 0);
 		const size_t size = ftq_k16_size(format, rows, cols);
 		REQUIRE(ccv_nnc_tensor_data_size_without_padding(hq->info) >= size, "FTQ %dx%d n%d: the tensor holds the tile grid", rows, cols, n);
-		ftq_fill(hq->data.u8, size, format, rows, cols, ftq_builtin_table, 0, 0x16f0u + c);
+		ftq_fill(hq->data.u8, size, format, rows, cols, 0x16f0u + c);
 		const ccv_nnc_8i_rowwise_x_ftq_schedule_t schedule = ccv_nnc_8i_rowwise_x_ftq_schedule(format, rows, cols);
 		int8_t* const q8 = (int8_t*)ccmalloc((size_t)rows * cols);
-		ftq_ref_decode_matrix(hq->data.u8 + 32, rows, cols, schedule.high_bits, schedule.drop_count, ccv_nnc_trellis_builtin_table, 9, q8);
+		ftq_ref_decode_matrix(hq->data.u8, rows, cols, schedule.tile_bits, ccv_nnc_trellis_builtin_table, 9, q8);
 		char what[128];
 		snprintf(what, sizeof(what), "FTQ %dx%d n%d", rows, cols, n);
 		REQUIRE_EQ(ftq_k16_checks(hq, gq, format, q8, rows, cols, cases[c][3], cases[c][4], &cpu_skipped, what), 0, "%s decodes bit for bit", what);
@@ -2639,8 +2528,6 @@ TEST_CASE("mps ftq_vr is exact at K % 16 on int8 decode, fused gemv and gemm, wi
 	int8_t* const base = ftq_fold_base_new(0x7a16u);
 	const int fold_slot = ccv_nnc_codebook_register_with_flags(base, 512, CCV_NNC_CODEBOOK_FOLD);
 	REQUIRE(fold_slot >= 1, "folded table registers");
-	uint32_t fold_crc = 0;
-	ccv_nnc_codebook_get(fold_slot, 0, &fold_crc);
 	// (rows, cols, gemv, gemm). The folded table decodes one block a thread below 2^20 row segments, two from there
 	// (16384 x 1040: 65 tiles a row, 2^20 + 16384 segments); the built-in table always two.
 	static const int shapes[][4] = {
@@ -2663,7 +2550,7 @@ TEST_CASE("mps ftq_vr is exact at K % 16 on int8 decode, fused gemv and gemm, wi
 				ccv_nnc_tensor_t* const gq = ccv_nnc_tensor_new(0, ftq_x_params(CCV_TENSOR_GPU_MEMORY, rows, cols, format), 0);
 				const size_t size = ftq_k16_size(format, rows, cols);
 				REQUIRE(ccv_nnc_tensor_data_size_without_padding(hq->info) >= size, "FTQ_VR %dx%d nm%d: the tensor holds the tile grid", rows, cols, nm);
-				ftq_vr_fill(hq->data.u8, size, format, rows, cols, rates, folded ? 1u | (9u << 8) | (1u << 16) : ftq_builtin_table, folded ? fold_crc : 0, 0x7a16u + s * 8 + m * 2 + folded);
+				ftq_vr_fill(hq->data.u8, size, format, rows, cols, rates, 0x7a16u + s * 8 + m * 2 + folded);
 				if (ftq_k16_cpu_takes(format, rows, cols))
 				{
 					REQUIRE_EQ(ccv_nnc_8i_rowwise_x_ftq_vr_check(hq->data.u8, size, format, rows, cols, 0), 0, "the filled blob passes the checks");
@@ -2693,14 +2580,12 @@ TEST_CASE("mps ftq_vr is exact with tile rows above 64: n66 - n88 alone and mixe
 	int8_t* const base = ftq_fold_base_new(0x7a88u);
 	const int fold_slot = ccv_nnc_codebook_register_with_flags(base, 512, CCV_NNC_CODEBOOK_FOLD);
 	REQUIRE(fold_slot >= 1, "folded table registers");
-	uint32_t fold_crc = 0;
-	ccv_nnc_codebook_get(fold_slot, 0, &fold_crc);
 	// nm, pattern length, pattern.
 	static const int patterns[][8] = {
 		{ 66, 1, 66 }, { 72, 1, 72 }, { 80, 1, 80 }, { 88, 1, 88 },
 		{ 68, 2, 48, 88 }, // across 64
 		{ 72, 3, 72, 88, 56 },
-		{ 64, 6, 8, 88, 64, 70, 66, 88 }, // n8, n64 and n66, n70 (word 3) and n88 (table word)
+		{ 64, 6, 8, 88, 64, 70, 66, 88 }, // n8, n64 and n66, n70 (mask bits 0 - 31) and n88 (bit 40)
 		{ 78, 6, 66, 70, 72, 80, 84, 88 }, // six levels above 64, under budget
 		{ 20, 2, 8, 32 }, // a low mean rate next to the high ones (same kernels as before)
 	};
@@ -2728,7 +2613,7 @@ TEST_CASE("mps ftq_vr is exact with tile rows above 64: n66 - n88 alone and mixe
 				ccv_nnc_tensor_t* const gq = ccv_nnc_tensor_new(0, ftq_x_params(CCV_TENSOR_GPU_MEMORY, rows, cols, format), 0);
 				const size_t size = ftq_k16_size(format, rows, cols);
 				REQUIRE(ccv_nnc_tensor_data_size_without_padding(hq->info) >= size, "FTQ_VR %dx%d nm%d: the tensor holds the tile grid", rows, cols, nm);
-				ftq_vr_fill(hq->data.u8, size, format, rows, cols, rates, folded ? 1u | (9u << 8) | (1u << 16) : ftq_builtin_table, folded ? fold_crc : 0, 0x7a88u + p * 32 + s * 2 + folded);
+				ftq_vr_fill(hq->data.u8, size, format, rows, cols, rates, 0x7a88u + p * 32 + s * 2 + folded);
 				if (ftq_k16_cpu_takes(format, rows, cols))
 				{
 					REQUIRE_EQ(ccv_nnc_8i_rowwise_x_ftq_vr_check(hq->data.u8, size, format, rows, cols, 0), 0, "pattern %d %dx%d: the filled blob passes the checks", p, rows, cols);
@@ -2744,8 +2629,8 @@ TEST_CASE("mps ftq_vr is exact with tile rows above 64: n66 - n88 alone and mixe
 				ccv_nnc_tensor_free(gq);
 				ccv_nnc_tensor_free(hq);
 			}
-	// The pipelines are keyed by the whole 41-bit mask: {n48, n88} and then {n48, n72} (the same word 3, a different
-	// table word) at the same format and shape each get their own kernel.
+	// The pipelines are keyed by the whole 41-bit mask: {n48, n88} and then {n48, n72} (the same mask bits 0 - 31, a
+	// different bit above them) at the same format and shape each get their own kernel.
 	{
 		enum { rows = 64, cols = 512 };
 		static const int a[4] = { 48, 88, 48, 88 }, b[4] = { 48, 72, 48, 72 };
@@ -2757,8 +2642,10 @@ TEST_CASE("mps ftq_vr is exact with tile rows above 64: n66 - n88 alone and mixe
 			ccv_nnc_tensor_t* const hq = ccv_nnc_tensor_new(0, ftq_x_params(CCV_TENSOR_CPU_MEMORY, rows, cols, format), 0);
 			ccv_nnc_tensor_t* const gq = ccv_nnc_tensor_new(0, ftq_x_params(CCV_TENSOR_GPU_MEMORY, rows, cols, format), 0);
 			const size_t size = ftq_k16_size(format, rows, cols);
-			ftq_vr_fill(hq->data.u8, size, format, rows, cols, sets[i], ftq_builtin_table, 0, 0x7a8fu + i);
-			REQUIRE_EQ(((uint32_t*)(hq->data.u8 + 8))[3], 1u << 20, "word 3 is n48 only");
+			ftq_vr_fill(hq->data.u8, size, format, rows, cols, sets[i], 0x7a8fu + i);
+			const uint64_t mask = ccv_nnc_8i_rowwise_x_ftq_vr_level_mask(hq->data.u8, rows / 16, cols / 16);
+			REQUIRE_EQ((uint32_t)mask, 1u << 20, "mask bits 0 - 31 are n48 only");
+			REQUIRE_EQ(mask >> 32, (uint64_t)1 << ((sets[i][1] - 8) / 2 - 32), "the bit above is n%d", sets[i][1]);
 			int8_t* const q8 = (int8_t*)ccmalloc((size_t)rows * cols);
 			ftq_vr_ref_decode(hq->data.u8, rows, cols, ccv_nnc_trellis_builtin_table, 0, q8);
 			char what[128];
@@ -2774,9 +2661,9 @@ TEST_CASE("mps ftq_vr is exact with tile rows above 64: n66 - n88 alone and mixe
 }
 
 // Inline codebooks (CCV_NNC_QX_8I_ROWWISE_CODEBOOK_INLINE_MASK) on Metal: the same FTQ / FTQ_VR blob once naming its
-// table's registered slot and once stored with its table inline (the serialized table, zeros up to 128 + 2 P bytes,
-// then the blob) and read back from a checkpoint. Moved to the GPU, the two run every Metal path bit for bit alike. The
-// blob header keeps id 1, which is never looked up.
+// table's registered slot and once stored with its table inline (the serialized table, the flags word, zeros up to
+// 128 + 2 P bytes, then the blob) and read back from a checkpoint. Moved to the GPU, the two run every Metal path bit
+// for bit alike.
 // ccv_nnc_mps.h declares these for Objective-C only (the buffer is an id<MTLBuffer>).
 extern int ccv_nnc_mps_8i_rowwise_x_resolve_inline(void* buffer, const off_t offset, const int format);
 extern const ccv_nnc_tensor_t* ccv_nnc_mps_8i_rowwise_x_inline_view(const ccv_nnc_tensor_t* const tensor, ccv_nnc_tensor_t* const view);
@@ -2784,16 +2671,12 @@ extern const ccv_nnc_tensor_t* ccv_nnc_mps_8i_rowwise_x_inline_view(const ccv_nn
 typedef struct {
 	int slot; // The table the blob decodes with (folded for the folded table).
 	int entries;
-	uint32_t field; // The header table field: id 1, log2 P, structure.
-	uint32_t crc;
 } ftq_inline_table_t;
 
 static ftq_inline_table_t ftq_inline_table_of(const int slot)
 {
 	ftq_inline_table_t t = { .slot = slot };
-	ccv_nnc_codebook_get(slot, &t.entries, &t.crc);
-	const int folded = !!(ccv_nnc_codebook_flags(slot) & CCV_NNC_CODEBOOK_FOLD);
-	t.field = 1u | ((uint32_t)ccv_nnc_codebook_log2_entries(t.entries) << 8) | ((uint32_t)folded << 16);
+	ccv_nnc_codebook_get(slot, &t.entries, 0);
 	return t;
 }
 
@@ -2824,9 +2707,8 @@ static ccv_nnc_tensor_t* ftq_inline_tensor_new(const int type, const int rows, c
 	ccv_nnc_tensor_t* const t = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_CPU_MEMORY, rows, cols), inline_format), 0);
 	const size_t prefix = ccv_nnc_8i_rowwise_x_inline_codebook_size(inline_format);
 	assert(ccv_nnc_tensor_data_size_without_padding(t->info) == prefix + blob_size);
-	memset(t->data.u8, 0, prefix);
-	const size_t serialized = ccv_nnc_codebook_serialize(slot, t->data.u8, prefix);
-	assert(serialized == 16 + 2 * (size_t)entries);
+	const size_t serialized = ccv_nnc_codebook_serialize_inline(slot, t->data.u8, prefix);
+	assert(serialized == prefix);
 	(void)serialized;
 	memcpy(t->data.u8 + prefix, blob, blob_size);
 	if (CCV_TENSOR_GET_MEMORY(type) == CCV_TENSOR_CPU_MEMORY)
@@ -2910,8 +2792,7 @@ TEST_CASE("mps ftq and ftq_vr with an inline codebook equal the registered slot 
 		REQUIRE(tables[ti].slot >= 1, "table %d registers", ti);
 	REQUIRE(ccv_nnc_codebook_flags(tables[4].slot) == CCV_NNC_CODEBOOK_FOLD, "table 4 is folded");
 	// (rows, cols, static rate n or FTQ_VR mean nm, vr): FTQ at n20, n48 and n88 (above 4 bpw); FTQ_VR at nm20 (rates 8 -
-	// 32), nm72 and nm88 (tile row rates above 72, so level mask bits 18 - 26 of its table word are set; nm88 over 6
-	// tile rows reaches n88).
+	// 32), nm72 and nm88 (tile row rates above 72, level mask bits 32 - 40; nm88 over 6 tile rows reaches n88).
 	static const int cases[][4] = { { 64, 1024, 20, 0 }, { 272, 512, 48, 0 }, { 48, 768, 88, 0 }, { 208, 768, 20, 1 }, { 96, 512, 72, 1 }, { 96, 1024, 88, 1 } };
 	int c, compared = 0;
 	for (c = 0; c < (int)(sizeof(cases) / sizeof(cases[0])); c++)
@@ -2933,9 +2814,9 @@ TEST_CASE("mps ftq and ftq_vr with an inline codebook equal the registered slot 
 			{
 				rates = (int*)ccmalloc(sizeof(int) * (rows / 16));
 				ftq_vr_rates(rows / 16, n, rates);
-				ftq_vr_fill(hfile->data.u8, size, base, rows, cols, rates, t.field, t.crc, seed);
+				ftq_vr_fill(hfile->data.u8, size, base, rows, cols, rates, seed);
 			} else
-				ftq_fill(hfile->data.u8, size, base, rows, cols, t.field, t.crc, seed);
+				ftq_fill(hfile->data.u8, size, base, rows, cols, seed);
 			ccv_nnc_tensor_t* const hinline = ftq_inline_tensor_new(CCV_TENSOR_CPU_MEMORY, rows, cols, base, t.slot, hfile->data.u8, size);
 			const int inline_format = hinline->info.reserved;
 			sqlite3* inline_db = 0;
@@ -3042,67 +2923,60 @@ static ccv_nnc_tensor_t* ftq_inline_file_backed(const ccv_nnc_tensor_t* const t,
 	return ok ? ccv_nnc_tensor_new_from_file(params, path, 0, CCV_NNC_TENSOR_MEMORY_MAP_ON_DEMAND) : 0;
 }
 
-TEST_CASE("mps ftq and ftq_vr reject an inline codebook that the blob header does not name, never looking the header id up")
+TEST_CASE("mps ftq and ftq_vr reject an inline codebook whose prefix is broken or names a fold it cannot have")
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_GEMM_FORWARD, CCV_NNC_BACKEND_MPS));
 	enum { rows = 64, cols = 512 };
 	ftq_inline_table_t tables[5];
 	ftq_inline_tables(tables);
-	// A registered table whose process slot is the header id of the "decoy id" mutation, with its crc and P: a reader
-	// that looked the header id up would find it and accept the blob.
-	ftq_table_t decoy = ftq_table_new(9, 0, 0xdec1u);
-	REQUIRE(decoy.slot >= 1 && decoy.slot < 255, "the decoy registers");
-	// A plain 512-pair table with negative values (not a valid folded table) and a 1024-pair table.
+	// A plain 512-pair table with negative values (not a valid folded table), a 1024-pair table and a folded table.
 	const ftq_inline_table_t plain = tables[1], wide = tables[2], folded = tables[4];
 	enum {
-		GOOD, ID_0, DECOY_ID, LOG2, CRC, OTHER_CRC, STRUCTURE_2, STRUCTURE_3, FOLD_NEGATIVE, FOLD_1024, HIGH_BITS, LEGACY_MAGIC, BLOB_MAGIC, MUTATIONS,
+		GOOD, GOOD_FOLD, FLAGS_BIT_1, FLAGS_BIT_31, FOLD_NEGATIVE, FOLD_1024, UNFOLDED, PADDING, CRC, TABLE_BYTE, LEGACY_MAGIC, MUTATIONS,
 	};
 	static const char* const names[MUTATIONS] = {
-		"good", "header id 0", "header id and crc of a registered decoy", "header log2 P + 1", "header crc + 1", "header crc of another table", "structure 2", "structure 3",
-		"structure 1 on a table with negative values", "structure 1 on a 1024-pair table", "table word bit 18 (FTQ) / 27 (FTQ_VR)", "prefix magic CCVCB001", "blob magic of the other FTQ",
+		"good", "good folded", "flags bit 1", "flags bit 31", "FOLD on a table with negative values", "FOLD on a 1024-pair table",
+		"the folded table without FOLD", "a non-zero byte after the flags word", "prefix crc + 1", "a table byte changed, the crc kept",
+		"prefix magic CCVCB001",
 	};
 	int vr, mu, checked = 0;
 	for (vr = 0; vr < 2; vr++)
 		for (mu = 0; mu < MUTATIONS; mu++)
 		{
-			const ftq_inline_table_t t = mu == FOLD_NEGATIVE ? plain : mu == FOLD_1024 ? wide : mu == STRUCTURE_2 || mu == STRUCTURE_3 ? folded : (mu & 1) ? folded : plain;
+			const ftq_inline_table_t t = mu == FOLD_1024 ? wide : (mu == GOOD_FOLD || mu == UNFOLDED) ? folded : plain;
 			const int base = vr ? ftq_vr_format(20) : ftq_format(20);
 			ccv_nnc_tensor_t* const blob = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_CPU_MEMORY, rows, cols), base), 0);
 			const size_t size = ccv_nnc_tensor_data_size_without_padding(blob->info);
-			uint32_t field = t.field, crc = t.crc;
-			switch (mu)
-			{
-				case ID_0: field &= ~0xffu; break;
-				case DECOY_ID: field = (uint32_t)decoy.slot | (9u << 8); crc = decoy.crc; break;
-				case LOG2: field += 1u << 8; break;
-				case CRC: crc += 1; break;
-				case OTHER_CRC: crc = t.slot == plain.slot ? folded.crc : plain.crc; break;
-				case STRUCTURE_2: field = (field & ~(3u << 16)) | (2u << 16); break;
-				case STRUCTURE_3: field |= 3u << 16; break;
-				case FOLD_NEGATIVE: case FOLD_1024: field |= 1u << 16; break;
-				case HIGH_BITS: field |= 1u << (vr ? 27 : 18); break; // FTQ_VR keeps level mask bits in 18 - 26.
-			}
 			int rates[rows / 16];
 			if (vr)
 			{
 				ftq_vr_rates(rows / 16, 20, rates);
-				ftq_vr_fill(blob->data.u8, size, base, rows, cols, rates, field, crc, 0x1a1e00u + mu);
+				ftq_vr_fill(blob->data.u8, size, base, rows, cols, rates, 0x1a1e00u + mu);
 			} else
-				ftq_fill(blob->data.u8, size, base, rows, cols, field, crc, 0x1a1e00u + mu);
-			if (mu == BLOB_MAGIC)
-				memcpy(blob->data.u8, vr ? "CCVFTQSR" : "CCVFTQVR", 8);
+				ftq_fill(blob->data.u8, size, base, rows, cols, 0x1a1e00u + mu);
 			ccv_nnc_tensor_t* const hq = ftq_inline_tensor_new(CCV_TENSOR_CPU_MEMORY, rows, cols, base, t.slot, blob->data.u8, size);
-			if (mu == LEGACY_MAGIC)
-				memcpy(hq->data.u8, "CCVCB001", 8);
+			uint8_t* const flags = hq->data.u8 + 16 + 2 * t.entries;
+			switch (mu)
+			{
+				case FLAGS_BIT_1: flags[0] |= 2; break;
+				case FLAGS_BIT_31: flags[3] |= 0x80; break;
+				case FOLD_NEGATIVE: case FOLD_1024: flags[0] |= CCV_NNC_CODEBOOK_FOLD; break;
+				case UNFOLDED: flags[0] = 0; break;
+				case PADDING: flags[4] = 1; break;
+				case CRC: hq->data.u8[12] ^= 1; break;
+				case TABLE_BYTE: hq->data.u8[16] ^= 1; break;
+				case LEGACY_MAGIC: memcpy(hq->data.u8, "CCVCB001", 8); break;
+			}
 			const int format = hq->info.reserved;
 			const size_t data_size = ccv_nnc_tensor_data_size_without_padding(hq->info);
 			char what[128];
 			snprintf(what, sizeof(what), "%s inline %s", vr ? "FTQ_VR" : "FTQ", names[mu]);
-			const int good = mu == GOOD;
+			// The folded pairs without FOLD are a valid plain table of another slot.
+			const int good = mu == GOOD || mu == GOOD_FOLD || mu == UNFOLDED;
 			ccv_nnc_tensor_t* const gq = ftq_inline_to_gpu(hq);
 			// The resolver that the int8 decode takes (it asserts on -1), the view every command takes, the CPU decode.
 			const int resolved = ccv_nnc_mps_8i_rowwise_x_resolve_inline(gq->data.u8, 0, format);
-			REQUIRE(good ? resolved >= 0 && ccv_nnc_codebook_slot_of(resolved) == t.slot : resolved == -1, "%s: the buffer %s", what, good ? "resolves to the table's slot" : "does not resolve");
+			REQUIRE(good ? resolved >= 0 && (mu == UNFOLDED ? ccv_nnc_codebook_flags(ccv_nnc_codebook_slot_of(resolved)) == 0 : ccv_nnc_codebook_slot_of(resolved) == t.slot) : resolved == -1, "%s: the buffer %s", what, good ? "resolves to the table's slot" : "does not resolve");
 			ccv_nnc_tensor_t view;
 			REQUIRE((ccv_nnc_mps_8i_rowwise_x_inline_view(gq, &view) != 0) == good, "%s: the view %s", what, good ? "exists" : "is NULL");
 			uint16_t* const cpu = (uint16_t*)ccmalloc(sizeof(uint16_t) * rows * cols);
@@ -3128,21 +3002,14 @@ TEST_CASE("mps ftq and ftq_vr reject an inline codebook that the blob header doe
 			unlink(path);
 			ccfree(out_file_backed);
 			ccfree(out);
-			// A checkpoint: the read fails unless the blob is good. The writer checks the blob header's window bits too
-			// (CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_SHIFT), so a table word with bit 18 (FTQ) or 27 (FTQ_VR) is not written.
+			// A checkpoint: the read fails unless the prefix is good.
 			sqlite3* db = 0;
 			REQUIRE_EQ(sqlite3_open(":memory:", &db), SQLITE_OK, "in-memory database opens");
-			const int written = ccv_nnc_tensor_write(hq, db, "w", 0);
-			if (mu == HIGH_BITS)
-			{
-				REQUIRE(written != CCV_IO_FINAL, "%s is not written", what);
-			} else {
-				REQUIRE_EQ(written, CCV_IO_FINAL, "%s writes", what);
-				ccv_nnc_tensor_t* restored = 0;
-				REQUIRE_EQ(ccv_nnc_tensor_read(db, "w", 0, 0, 0, &restored), good ? CCV_IO_FINAL : CCV_IO_ERROR, "%s: the read %s", what, good ? "succeeds" : "fails");
-				if (restored)
-					ccv_nnc_tensor_free(restored);
-			}
+			REQUIRE_EQ(ccv_nnc_tensor_write(hq, db, "w", 0), CCV_IO_FINAL, "%s writes", what);
+			ccv_nnc_tensor_t* restored = 0;
+			REQUIRE_EQ(ccv_nnc_tensor_read(db, "w", 0, 0, 0, &restored), good ? CCV_IO_FINAL : CCV_IO_ERROR, "%s: the read %s", what, good ? "succeeds" : "fails");
+			if (restored)
+				ccv_nnc_tensor_free(restored);
 			sqlite3_close(db);
 			checked++;
 			ccv_nnc_tensor_free(gq);
@@ -3154,7 +3021,7 @@ TEST_CASE("mps ftq and ftq_vr reject an inline codebook that the blob header doe
 	{
 		ccv_nnc_tensor_t* const blob = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_CPU_MEMORY, rows, cols), ftq_format(20)), 0);
 		const size_t size = ccv_nnc_tensor_data_size_without_padding(blob->info);
-		ftq_fill(blob->data.u8, size, ftq_format(20), rows, cols, plain.field, plain.crc, 0x1a1effu);
+		ftq_fill(blob->data.u8, size, ftq_format(20), rows, cols, 0x1a1effu);
 		ccv_nnc_tensor_t* const gq = ftq_inline_tensor_new(CCV_TENSOR_GPU_MEMORY, rows, cols, ftq_format(20), plain.slot, blob->data.u8, size);
 		if (ccv_nnc_cmd_ok(CCV_NNC_INDEX_SELECT_FORWARD, CCV_NNC_BACKEND_MPS))
 		{
@@ -3181,7 +3048,6 @@ TEST_CASE("mps ftq and ftq_vr reject an inline codebook that the blob header doe
 		ccv_nnc_tensor_free(gq);
 		ccv_nnc_tensor_free(blob);
 	}
-	ccfree(decoy.pairs);
 }
 
 #endif

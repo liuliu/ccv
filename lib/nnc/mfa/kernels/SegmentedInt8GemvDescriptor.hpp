@@ -23,8 +23,8 @@ uint32_t segmentedInt8GemvSIMDGroupsPerThreadgroup(const uint32_t format);
 uint32_t segmentedTMCQRate(const uint32_t format);
 
 // The static-rate FTQ rate n of a CCV_NNC_QX_8I_ROWWISE_FTQ_N* format (with an external codebook's log2 in bits 16 - 23
-// and, for a quadrant-folded table, bit 24), or 0 for any other format. The weight is one CCVFTQSR blob of
-// expertCount N x K experts: the 32-byte header, every expert's tiles in order, then one FP16 scale per row.
+// and, for a quadrant-folded table, bit 24), or 0 for any other format. The weight is one static-rate FTQ blob of
+// expertCount N x K experts: every expert's tiles in order, then one FP16 scale per row.
 uint32_t segmentedFTQRate(const uint32_t format);
 
 // Rows a threadgroup of the segmented GEMV covers. TMCQ tiles span 16 rows, so each of its SIMD

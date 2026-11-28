@@ -287,15 +287,14 @@ static inline int ccv_nnc_8i_rowwise_x_kernel_format(const int format)
 	return format & ~(CCV_NNC_QX_8I_ROWWISE_CODEBOOK_SLOT_MASK | CCV_NNC_QX_8I_ROWWISE_CODEBOOK_INLINE_MASK);
 }
 
-/* Static-rate FTQ (CCV_NNC_QX_8I_ROWWISE_FTQ_N16 .. N88, the open codes of its block): whole CCVFTQSR blobs with FP16
- * scales. */
+/* Static-rate FTQ (CCV_NNC_QX_8I_ROWWISE_FTQ_N16 .. N88, the open codes of its block): code and FP16 scales. */
 static inline int ccv_nnc_8i_rowwise_x_is_ftq(const int format)
 {
 	const int codec = format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK;
 	return codec >= CCV_NNC_QX_8I_ROWWISE_FTQ_N16 && codec <= CCV_NNC_QX_8I_ROWWISE_FTQ_N88;
 }
 
-/* Variable-rate FTQ (CCV_NNC_QX_8I_ROWWISE_FTQ_VR_N16 .. N88, the open codes of its block): whole CCVFTQVR blobs with
+/* Variable-rate FTQ (CCV_NNC_QX_8I_ROWWISE_FTQ_VR_N16 .. N88, the open codes of its block): tile row offsets, code and
  * FP16 scales. */
 static inline int ccv_nnc_8i_rowwise_x_is_ftq_vr(const int format)
 {
@@ -307,22 +306,6 @@ static inline int ccv_nnc_8i_rowwise_x_is_ftq_vr(const int format)
 static inline int ccv_nnc_8i_rowwise_x_ftq_window(const int format)
 {
 	return (format & CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_MASK) >> CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_SHIFT;
-}
-
-/* Table field `field` of an FTQ blob header without the high bits of a CCVFTQVR level mask: for variable-rate FTQ
- * (format) bits 18 - 26 are level mask bits 32 - 40 (n 72 ... 88, see CCV_NNC_QX_8I_ROWWISE_FTQ_VR_N16) and are
- * cleared; a static-rate field is returned as is. */
-static inline unsigned int ccv_nnc_8i_rowwise_x_ftq_table_field(const unsigned int field, const int format)
-{
-	return ccv_nnc_8i_rowwise_x_is_ftq_vr(format) ? field & ~0x7fc0000u : field;
-}
-
-/* Whether table field `field` of an FTQ blob header (CCVFTQSR or CCVFTQVR) does not name the state window of format,
- * or has a bit of 18 - 29 set other than CCVFTQVR level mask bits (18 - 26): bits 30 - 31 hold the window (see
- * CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_SHIFT). */
-static inline int ccv_nnc_8i_rowwise_x_ftq_header_window_mismatch(const unsigned int field, const int format)
-{
-	return (ccv_nnc_8i_rowwise_x_ftq_table_field(field, format) & 0x3ffc0000u) != 0 || (int)(field >> 30) != ccv_nnc_8i_rowwise_x_ftq_window(format);
 }
 
 /* Static- or variable-rate FTQ. */
@@ -338,12 +321,23 @@ static inline int ccv_nnc_8i_rowwise_x_is_ftq_unopened(const int format)
 	return codec >= CCV_NNC_QX_8I_ROWWISE_FTQ_BLOCK_FIRST && codec <= CCV_NNC_QX_8I_ROWWISE_FTQ_VR_BLOCK_LAST && !ccv_nnc_8i_rowwise_x_is_ftq_any(format);
 }
 
+/* Whether an FTQ / FTQ-VR format names only its codec, codebook slot, inline codebook and state window (1 for every
+ * other codec). The blob has no header, so the format is all there is to check it against: any other bit (the
+ * Hadamard bit 8, 9 - 15 and 28 - 31) makes it invalid, for reads, decodes, loads and the Metal paths alike. */
+static inline int ccv_nnc_8i_rowwise_x_ftq_bits_are_valid(const int format)
+{
+	return !ccv_nnc_8i_rowwise_x_is_ftq_any(format) ||
+		!((unsigned int)format & ~(unsigned int)(CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK | CCV_NNC_QX_8I_ROWWISE_CODEBOOK_SLOT_MASK | CCV_NNC_QX_8I_ROWWISE_CODEBOOK_INLINE_MASK | CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_MASK));
+}
+
 /* Whether the codec may name the codebook of format: TMCQ and FTQ any a slot (0 is the built-in table) or an inline
  * codebook, which always comes with slot 255 and slot 255 only with it; every other codec neither. A code of the FTQ
  * blocks that is not open is not valid at all, so reads, decodes and loads reject it. */
 static inline int ccv_nnc_8i_rowwise_x_codebook_is_valid(const int format)
 {
 	if (ccv_nnc_8i_rowwise_x_is_ftq_unopened(format))
+		return 0;
+	if (!ccv_nnc_8i_rowwise_x_ftq_bits_are_valid(format))
 		return 0;
 	// Only FTQ and FTQ-VR have a state window other than 16 bits.
 	if (ccv_nnc_8i_rowwise_x_ftq_window(format) && !ccv_nnc_8i_rowwise_x_is_ftq_any(format))
@@ -417,7 +411,7 @@ static inline int ccv_nnc_8i_rowwise_x_group_bits(const int format)
 {
 	if (ccv_nnc_8i_rowwise_x_is_tmcq(format))
 		return 16 * ccv_nnc_8i_rowwise_x_tmcq_rate(format);
-	// 16 n bits per tile, after the 32-byte FTQ header (ccv_nnc_8i_rowwise_x_payload_header).
+	// 16 n bits per tile.
 	if (ccv_nnc_8i_rowwise_x_is_ftq(format))
 		return 16 * ccv_nnc_8i_rowwise_x_ftq_rate(format);
 	// The budget of variable-rate FTQ: 16 nm bits per tile on average.
@@ -452,14 +446,11 @@ static inline int ccv_nnc_8i_rowwise_x_group_bits(const int format)
 	}
 }
 
-/* Bytes in front of the packed payload: the 32-byte CCVFTQSR header for FTQ (its scales start at align128(32 +
- * payload)), the 32-byte CCVFTQVR header and the R + 1 word tile row offsets for variable-rate FTQ, 0 for every
- * other format. */
+/* Bytes in front of the packed payload: the R + 1 uint32 tile row offsets of variable-rate FTQ (R = row_count / 16),
+ * 0 for every other format. */
 static inline size_t ccv_nnc_8i_rowwise_x_payload_header(const int format, const size_t row_count)
 {
-	if (ccv_nnc_8i_rowwise_x_is_ftq_vr(format))
-		return 32 + 4 * (row_count / 16 + 1);
-	return ccv_nnc_8i_rowwise_x_is_ftq(format) ? 32 : 0;
+	return ccv_nnc_8i_rowwise_x_is_ftq_vr(format) ? 4 * (row_count / 16 + 1) : 0;
 }
 
 /* Bits of the packed payload of a row_count x row_length tensor, without ccv_nnc_8i_rowwise_x_payload_header. A

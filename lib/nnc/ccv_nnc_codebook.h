@@ -14,9 +14,11 @@
  * follow), then the 2 P int8 values, little-endian.
  *
  * Inline codebook (bits 24 - 25 of reserved, CCV_NNC_CODEBOOK_INLINE_SHIFT, with slot CCV_NNC_CODEBOOK_INLINE_SLOT):
- * the tensor data starts with the serialized table and zeros up to 128 + 2 P bytes, and the rest is the tensor
+ * the tensor data starts with a 128 + 2 P byte prefix, the serialized table, a uint32 flags word at 16 + 2 P (the
+ * table's codebook flags, CCV_NNC_CODEBOOK_FOLD or 0; no other bit is set) and zeros, and the rest is the tensor
  * without it. No table is registered in the inline slot. Kernels still take a slot: a backend registers the inline
- * table (ccv_nnc_codebook_resolve_inline) and hands the kernel the data after it with the returned reserved field. */
+ * table with its flags (ccv_nnc_codebook_resolve_inline) and hands the kernel the data after it with the returned
+ * reserved field. */
 #ifndef GUARD_ccv_nnc_codebook_h
 #define GUARD_ccv_nnc_codebook_h
 
@@ -95,17 +97,20 @@ int ccv_nnc_codebook_register_serialized(const void* const data, const size_t si
  * Returns the number of bytes written, or 0 if the slot is unknown or size is too small. */
 size_t ccv_nnc_codebook_serialize(const int slot, void* const data, const size_t size);
 
-/* The reserved field of the data after the inline codebook of a TMCQ or FTQ tensor whose data starts at data (CPU
- * memory, at least 128 + 2 P bytes): the inline bits cleared and the slot of the registered table in bits 16 - 23. reserved
- * unchanged if it has no inline codebook; -1 if the slot is not CCV_NNC_CODEBOOK_INLINE_SLOT, or the magic, entry
- * count (must be the P of reserved), crc32, zero padding or values are invalid, or the registry is full. A table
- * registered before is found by its content without computing its crc32, so this is cheap to call per command. */
-int ccv_nnc_codebook_resolve_inline(const void* const data, const int reserved);
+/* Writes the inline codebook prefix of slot into data (128 + 2 * entries bytes, size checked): the serialized table,
+ * the slot's flags word and zeros. Returns the number of bytes written, or 0 if the slot is unknown or size is too
+ * small. */
+size_t ccv_nnc_codebook_serialize_inline(const int slot, void* const data, const size_t size);
 
-/* As ccv_nnc_codebook_resolve_inline, registering the table with flags (0 or CCV_NNC_CODEBOOK_FOLD; a folded table
- * must have 512 non-negative pairs). FTQ names its table structure in its blob header, see
- * ccv_nnc_8i_rowwise_x_resolve_inline. */
-int ccv_nnc_codebook_resolve_inline_with_flags(const void* const data, const int reserved, const int flags);
+/* The reserved field of the data after the inline codebook of a TMCQ or FTQ tensor whose data starts at data (CPU
+ * memory, at least 128 + 2 P bytes): the inline bits cleared and the slot of the table, registered with the prefix's
+ * flags word, in bits 16 - 23. reserved unchanged if it has no inline codebook; -1 if the slot is not
+ * CCV_NNC_CODEBOOK_INLINE_SLOT, or the magic, entry count (must be the P of reserved), crc32, flags (a bit other than
+ * CCV_NNC_CODEBOOK_FOLD, or a folded table that is not 512 non-negative pairs), zero padding or values are invalid, or
+ * the registry is full. Which codec may take a folded table is not checked here (ccv_nnc_8i_rowwise_x_resolve_inline).
+ * A table registered before is found by its content without computing its crc32, so this is cheap to call per
+ * command. */
+int ccv_nnc_codebook_resolve_inline(const void* const data, const int reserved);
 
 #ifdef __cplusplus
 }

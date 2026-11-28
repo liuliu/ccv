@@ -14,9 +14,8 @@
 #include <unistd.h>
 
 // Static-rate FTQ (CCV_NNC_QX_8I_ROWWISE_FTQ_N16) on the routed MoE paths of the Metal backend. An [E, N, K] FTQ weight
-// is one CCVFTQSR blob of E N rows: the 32-byte header, expert e's (N / 16) (K / 16) tiles of 16 n bits from byte
-// 32 + e (N / 16) (K / 16) 2n, and one FP16 scale per row from the blob's scale offset, whatever the base datatype (FP16
-// or FP32). Every reference decodes the blob, or 16-row slices of it, with the CPU codec as an FP16 tensor whose scales
+// is one blob of E N rows: expert e's (N / 16) (K / 16) tiles of 16 n bits from byte e (N / 16) (K / 16) 2n, and one
+// FP16 scale per row from the blob's scale offset, whatever the base datatype (FP16 or FP32). Every reference decodes the blob, or 16-row slices of it, with the CPU codec as an FP16 tensor whose scales
 // are 1 (so the FP16 outputs are the int8 codes), and takes the FP16 row scales from the blob. Any bit string is a valid
 // code, so codes are random bytes.
 // Paths: the selected-expert int8 decode (bit for bit), segmented GEMM through the fused FTQ GEMV (one row per bin) and
@@ -47,16 +46,14 @@ static int ftq_format(const int n)
 	return CCV_NNC_QX_8I_ROWWISE_FTQ_BLOCK_FIRST + (n - 8) / 2;
 }
 
-// The pair table of a blob: the codebook slot (0: the built-in table) and the header's table field and crc32.
+// The pair table of a blob: the codebook slot (0: the built-in table).
 typedef struct {
 	int slot;
-	uint32_t table;
-	uint32_t crc;
 } ftq_table_t;
 
-static const ftq_table_t ftq_builtin = { 0, 9u << 8, 0 };
+static const ftq_table_t ftq_builtin = { 0 };
 
-// A random 1024-pair table (header id 1, log2 10).
+// A random 1024-pair table.
 static ftq_table_t ftq_external_table(void)
 {
 	static ftq_table_t t;
@@ -68,13 +65,11 @@ static ftq_table_t ftq_external_table(void)
 	for (i = 0; i < 2048; i++)
 		pairs[i] = (int8_t)((int)(rng_next(&seed) % 255) - 127);
 	t.slot = ccv_nnc_codebook_register(pairs, 1024);
-	ccv_nnc_codebook_get(t.slot, 0, &t.crc);
-	t.table = 1u | (10u << 8);
 	ccfree(pairs);
 	return t;
 }
 
-// An external table of 2048 pairs (header id 1, log2 11), whose threadgroup copy takes more than one pass of 256
+// An external table of 2048 pairs, whose threadgroup copy takes more than one pass of 256
 // threads (the 1024-pair table takes exactly one).
 static ftq_table_t ftq_external11_table(void)
 {
@@ -87,13 +82,11 @@ static ftq_table_t ftq_external11_table(void)
 	for (i = 0; i < 4096; i++)
 		pairs[i] = (int8_t)((int)(rng_next(&seed) % 255) - 127);
 	t.slot = ccv_nnc_codebook_register(pairs, 2048);
-	ccv_nnc_codebook_get(t.slot, 0, &t.crc);
-	t.table = 1u | (11u << 8);
 	ccfree(pairs);
 	return t;
 }
 
-// A quadrant-folded table of 512 non-negative base pairs (header id 1, log2 9, structure 1).
+// A quadrant-folded table of 512 non-negative base pairs (CCV_NNC_CODEBOOK_FOLD).
 static ftq_table_t ftq_folded_table(void)
 {
 	static ftq_table_t t;
@@ -105,8 +98,6 @@ static ftq_table_t ftq_folded_table(void)
 	for (i = 0; i < 1024; i++)
 		base[i] = (int8_t)(rng_next(&seed) % 128);
 	t.slot = ccv_nnc_codebook_register_with_flags(base, 512, CCV_NNC_CODEBOOK_FOLD);
-	ccv_nnc_codebook_get(t.slot, 0, &t.crc);
-	t.table = 1u | (9u << 8) | (1u << 16);
 	ccfree(base);
 	return t;
 }
@@ -122,23 +113,20 @@ static ccv_nnc_tensor_param_t ftq_param(const int type, const int datatype, cons
 	return ccv_nnc_tensor_8i_rowwise_x(params, format);
 }
 
-// A CCVFTQSR blob of rows x cols: header, random code, random FP16 scales in [1e-4, 0.02).
-static void ftq_fill(uint8_t* const data, const size_t size, const int format, const int rows, const int cols, const ftq_table_t* const table, uint32_t seed)
+// A static-rate FTQ blob of rows x cols: random code from byte 0, zero padding, random FP16 scales in [1e-4, 0.02).
+static void ftq_fill(uint8_t* const data, const size_t size, const int format, const int rows, const int cols, uint32_t seed)
 {
 	const ccv_nnc_8i_rowwise_x_ftq_schedule_t schedule = ccv_nnc_8i_rowwise_x_ftq_schedule(format, rows, cols);
 	memset(data, 0, size);
-	memcpy(data, "CCVFTQSR", 8);
-	const uint32_t header[6] = { (uint32_t)rows, (uint32_t)cols, schedule.high_bits, (uint32_t)schedule.drop_count, table->table, table->crc };
-	memcpy(data + 8, header, sizeof(header));
 	const size_t code_bytes = schedule.code_bits / 8;
 	size_t i;
 	for (i = 0; i + 4 <= code_bytes; i += 4)
 	{
 		const uint32_t v = rng_next(&seed);
-		memcpy(data + 32 + i, &v, 4);
+		memcpy(data + i, &v, 4);
 	}
 	for (; i < code_bytes; i++)
-		data[32 + i] = (uint8_t)(rng_next(&seed) >> 24);
+		data[i] = (uint8_t)(rng_next(&seed) >> 24);
 	float* const scales = (float*)ccmalloc(sizeof(float) * rows);
 	int r;
 	for (r = 0; r < rows; r++)
@@ -152,15 +140,15 @@ static ccv_nnc_tensor_t* ftq_weight_new(const int datatype, const int e, const i
 {
 	const int format = ccv_nnc_codebook_with_slot(ftq_format(n), table->slot);
 	ccv_nnc_tensor_t* const hq = ccv_nnc_tensor_new(0, ftq_param(CCV_TENSOR_CPU_MEMORY, datatype, e, n_rows, k, format), 0);
-	ftq_fill(hq->data.u8, ccv_nnc_tensor_data_size_without_padding(hq->info), format, e * n_rows, k, table, seed);
+	ftq_fill(hq->data.u8, ccv_nnc_tensor_data_size_without_padding(hq->info), format, e * n_rows, k, seed);
 	ccv_nnc_tensor_t* const gq = ccv_nnc_tensor_new(0, ftq_param(CCV_TENSOR_GPU_MEMORY | 000, datatype, e, n_rows, k, format), 0);
 	ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(hq), TENSOR_LIST(gq), 0);
 	*host = hq;
 	return gq;
 }
 
-// The int8 codes of the first `rows` rows of an FTQ blob from the CPU codec: the blob (rows must be the header's, a
-// whole tile row multiple) decoded as FP16 with every scale 1.
+// The int8 codes of the first `rows` rows of an FTQ blob from the CPU codec: the blob (a whole tile row multiple of rows)
+// decoded as FP16 with every scale 1.
 static void ftq_cpu_codes(const uint8_t* const blob, const int format, const int rows, const int cols, int8_t* const q8)
 {
 	const ccv_nnc_8i_rowwise_x_ftq_schedule_t schedule = ccv_nnc_8i_rowwise_x_ftq_schedule(format, rows, cols);
@@ -186,7 +174,7 @@ static void ftq_cpu_codes(const uint8_t* const blob, const int format, const int
 }
 
 // Decoded weights of an [e, n, k] FTQ blob, by 16-row tile rows on demand: tile row tr of expert x is the CPU decode of a
-// 16 x k blob with the same header (rows 16) holding that tile row's code (tile rows are contiguous in the code).
+// 16 x k blob holding that tile row's code (tile rows are contiguous in the code).
 typedef struct {
 	const uint8_t* blob;
 	int format;
@@ -229,10 +217,7 @@ static const int8_t* ftq_ref_row(ftq_ref_t* const ref, const int x, const int ro
 		const size_t tile_row_bytes = (size_t)(ref->k / 16) * 2 * ref->n;
 		const ccv_nnc_8i_rowwise_x_ftq_schedule_t schedule = ccv_nnc_8i_rowwise_x_ftq_schedule(ref->format, 16, ref->k);
 		uint8_t* const slice = (uint8_t*)cccalloc(schedule.scale_offset, 1);
-		memcpy(slice, ref->blob, 32);
-		const uint32_t rows = 16;
-		memcpy(slice + 8, &rows, 4);
-		memcpy(slice + 32, ref->blob + 32 + tr * tile_row_bytes, tile_row_bytes);
+		memcpy(slice, ref->blob + tr * tile_row_bytes, tile_row_bytes);
 		ref->tile_rows[tr] = (int8_t*)ccmalloc((size_t)16 * ref->k);
 		ftq_cpu_codes(slice, ref->format, 16, ref->k, ref->tile_rows[tr]);
 		ccfree(slice);
@@ -1944,7 +1929,7 @@ static int streaming_case(const int datatype, ccv_nnc_tensor_t* const* const sou
 }
 
 // The inline form (ccv_nnc_codebook.h) of a slot-form FTQ weight on the CPU: the serialized table of its slot (1 or
-// more), zeros up to 128 + 2 P bytes, then the same bytes.
+// more), its flags word, zeros up to 128 + 2 P bytes, then the same bytes.
 static ccv_nnc_tensor_t* ftq_inline_host_new(const ccv_nnc_tensor_t* const host)
 {
 	const int slot = ccv_nnc_codebook_slot_of(host->info.reserved);
@@ -1956,9 +1941,8 @@ static ccv_nnc_tensor_t* ftq_inline_host_new(const ccv_nnc_tensor_t* const host)
 	const size_t prefix = ccv_nnc_8i_rowwise_x_inline_codebook_size(params.reserved);
 	const size_t size = ccv_nnc_tensor_data_size_without_padding(host->info);
 	assert(ccv_nnc_tensor_data_size_without_padding(params) == prefix + size);
-	memset(t->data.u8, 0, prefix);
-	const size_t serialized = ccv_nnc_codebook_serialize(slot, t->data.u8, prefix);
-	assert(serialized == 16 + 2 * (size_t)entries);
+	const size_t serialized = ccv_nnc_codebook_serialize_inline(slot, t->data.u8, prefix);
+	assert(serialized == prefix);
 	(void)serialized;
 	memcpy(t->data.u8 + prefix, host->data.u8, size);
 	return t;
@@ -2050,7 +2034,7 @@ TEST_CASE("mps moe weights streaming stages ftq banks, fp16 and fp32, built-in a
 	streaming_ftq_case(CCV_32F, &folded, high_rates, 0, __case_result__);
 }
 
-// The built-in table's content registered as a table of its own (header id 1, as the delivered files name it).
+// The built-in table's content registered as a table of its own.
 static ftq_table_t ftq_builtin_content_table(void)
 {
 	static ftq_table_t t;
@@ -2059,12 +2043,10 @@ static ftq_table_t ftq_builtin_content_table(void)
 	int entries = 0;
 	const int8_t* const pairs = ccv_nnc_codebook_get(0, &entries, 0);
 	t.slot = ccv_nnc_codebook_register(pairs, entries);
-	ccv_nnc_codebook_get(t.slot, 0, &t.crc);
-	t.table = 1u | (9u << 8);
 	return t;
 }
 
-// A random 512-pair table (header id 1, log2 9).
+// A random 512-pair table.
 static ftq_table_t ftq_external9_table(void)
 {
 	static ftq_table_t t;
@@ -2076,15 +2058,13 @@ static ftq_table_t ftq_external9_table(void)
 	for (i = 0; i < 1024; i++)
 		pairs[i] = (int8_t)((int)(rng_next(&seed) % 255) - 127);
 	t.slot = ccv_nnc_codebook_register(pairs, 512);
-	ccv_nnc_codebook_get(t.slot, 0, &t.crc);
-	t.table = 1u | (9u << 8);
 	return t;
 }
 
 TEST_CASE("mps moe weights streaming stages ftq banks from sources with an inline codebook like the same weights naming the table")
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_MOE_WEIGHTS_STREAMING_FORWARD, CCV_NNC_BACKEND_MPS));
-	// The table and the FTQ headers are read from the file in front of the experts; the streamed outputs equal the
+	// The table is read from the file in front of the experts; the streamed outputs equal the
 	// resident references that name the table's slot, bit for bit (max difference 0), through decode and prefill.
 	const ftq_table_t builtin_content = ftq_builtin_content_table(), external9 = ftq_external9_table(), external = ftq_external_table(), folded = ftq_folded_table();
 	REQUIRE(builtin_content.slot >= 1 && external9.slot >= 1 && external.slot >= 1 && folded.slot >= 1, "the tables register");
@@ -2116,7 +2096,7 @@ static int inline_segmented_mismatches(const int datatype, const routing_t* cons
 	return mismatches;
 }
 
-TEST_CASE("mps ftq segmented gemm and swiglu with an inline codebook equal the same weights naming the table bit for bit, and reject a header that does not name it")
+TEST_CASE("mps ftq segmented gemm and swiglu with an inline codebook equal the same weights naming the table bit for bit, and reject a broken prefix")
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_SWIGLU_FORWARD, CCV_NNC_BACKEND_MPS) && ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_GEMM_FORWARD, CCV_NNC_BACKEND_MPS));
 	const int na = ccv_nnc_mfa_has_neural_accelerators(ccv_nnc_default_mfa_context());
@@ -2164,18 +2144,14 @@ TEST_CASE("mps ftq segmented gemm and swiglu with an inline codebook equal the s
 							}
 					if (t == 1 && ki == 0 && ri == 0)
 					{
-						// The header crc of another table: the inline weight is rejected by both commands, routed gate or up.
-						uint32_t crc;
-						const size_t prefix = ccv_nnc_8i_rowwise_x_inline_codebook_size(gate_inline_host->info.reserved);
-						memcpy(&crc, gate_inline_host->data.u8 + prefix + 28, 4);
-						crc ^= 1;
-						memcpy(gate_inline_host->data.u8 + prefix + 28, &crc, 4);
+						// A prefix crc that is not the table's: the inline weight is rejected by both commands, routed gate or up.
+						gate_inline_host->data.u8[12] ^= 1;
 						ccv_nnc_tensor_t* const bad = gpu_copy_of(gate_inline_host);
 						float* const a = activations_new(datatype, gemv.rows, k, seed);
 						float* const route = route_weights_new(datatype, gemv.rows);
-						REQUIRE_EQ(run_segmented_gemm(datatype, &gemv, a, k, n_rows, bad, 0, 0, 0), CCV_NNC_EXEC_INVALID, "a bad inline header fails the segmented GEMM %s", dtype_name(datatype));
-						REQUIRE_EQ(run_segmented_swiglu(datatype, &gemv, a, gemv.rows, route, k, n_rows, bad, up_inline, 0, 0), CCV_NNC_EXEC_INVALID, "a bad inline gate header fails the segmented SwiGLU %s", dtype_name(datatype));
-						REQUIRE_EQ(run_segmented_swiglu(datatype, &gemv, a, gemv.rows, route, k, n_rows, gate_inline, bad, 0, 0), CCV_NNC_EXEC_INVALID, "a bad inline up header fails the segmented SwiGLU %s", dtype_name(datatype));
+						REQUIRE_EQ(run_segmented_gemm(datatype, &gemv, a, k, n_rows, bad, 0, 0, 0), CCV_NNC_EXEC_INVALID, "a bad inline prefix fails the segmented GEMM %s", dtype_name(datatype));
+						REQUIRE_EQ(run_segmented_swiglu(datatype, &gemv, a, gemv.rows, route, k, n_rows, bad, up_inline, 0, 0), CCV_NNC_EXEC_INVALID, "a bad inline gate prefix fails the segmented SwiGLU %s", dtype_name(datatype));
+						REQUIRE_EQ(run_segmented_swiglu(datatype, &gemv, a, gemv.rows, route, k, n_rows, gate_inline, bad, 0, 0), CCV_NNC_EXEC_INVALID, "a bad inline up prefix fails the segmented SwiGLU %s", dtype_name(datatype));
 						ccfree(route);
 						ccfree(a);
 						ccv_nnc_tensor_free(bad);
@@ -2219,7 +2195,7 @@ TEST_CASE("mps segmented gemm takes an ftq shared expert with an inline codebook
 		const int format = ccv_nnc_codebook_with_slot(ftq_format(34), shared_tables[t]->slot);
 		ccv_nnc_tensor_param_t sp = CPU_TENSOR_NHWC(16F, shared_rows, k);
 		ccv_nnc_tensor_t* const shared_host = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(sp, format), 0);
-		ftq_fill(shared_host->data.u8, ccv_nnc_tensor_data_size_without_padding(shared_host->info), format, shared_rows, k, shared_tables[t], 0x1a5e0u + t);
+		ftq_fill(shared_host->data.u8, ccv_nnc_tensor_data_size_without_padding(shared_host->info), format, shared_rows, k, 0x1a5e0u + t);
 		ccv_nnc_tensor_t* const shared_inline_host = ftq_inline_host_new(shared_host);
 		ccv_nnc_tensor_t* const shared_w = gpu_copy_of(shared_host);
 		ccv_nnc_tensor_t* const shared_inline = gpu_copy_of(shared_inline_host);
@@ -2298,7 +2274,7 @@ static int streaming_only(ccv_nnc_tensor_t* const* const sources, const int* con
 	return status;
 }
 
-TEST_CASE("mps moe weights streaming rejects an inline ftq source whose header does not name the table, and ftq_vr in either form")
+TEST_CASE("mps moe weights streaming rejects an inline ftq source with a broken prefix, and ftq_vr in either form")
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_MOE_WEIGHTS_STREAMING_FORWARD, CCV_NNC_BACKEND_MPS));
 	const int experts = 32, n_rows = 256, k = 512;
@@ -2306,8 +2282,8 @@ TEST_CASE("mps moe weights streaming rejects an inline ftq source whose header d
 	static const int indices[] = { 3, 17, 31, 0 };
 	static const int counts[] = { 1, 0, 0, 0 };
 	int c;
-	// 0: the down projection's header crc + 1; 1: the gate's header id 0; 2: FTQ_VR gate / up / down (no fixed expert
-	// stride), slot form; 3: the same inline.
+	// 0: the down projection's prefix crc + 1; 1: the gate's prefix flags word naming a fold of a table with negative
+	// values; 2: FTQ_VR gate / up / down (no fixed expert stride), slot form; 3: the same inline.
 	for (c = 0; c < 4; c++)
 	{
 		char paths[3][64] = {
@@ -2331,11 +2307,8 @@ TEST_CASE("mps moe weights streaming rejects an inline ftq source whose header d
 				const size_t size = ccv_nnc_tensor_data_size_without_padding(hosts[i]->info);
 				uint8_t* const data = hosts[i]->data.u8;
 				memset(data, 0, size);
-				memcpy(data, "CCVFTQVR", 8);
 				const int tile_rows = experts * rows / 16, tiles = cols / 16;
-				const uint32_t header[6] = { (uint32_t)(experts * rows), (uint32_t)cols, 16u * 34, 1u << ((34 - 8) / 2), external9.table, external9.crc };
-				memcpy(data + 8, header, sizeof(header));
-				uint32_t* const off = (uint32_t*)(data + 32);
+				uint32_t* const off = (uint32_t*)data;
 				int r;
 				for (r = 0; r <= tile_rows; r++)
 					off[r] = (uint32_t)(r * tiles * 34 / 2);
@@ -2355,11 +2328,10 @@ TEST_CASE("mps moe weights streaming rejects an inline ftq source whose header d
 			ccv_nnc_tensor_t* const inline_host = c != 2 ? ftq_inline_host_new(hosts[i]) : 0;
 			if (inline_host && ((c == 0 && i == 2) || (c == 1 && i == 0)))
 			{
-				const size_t prefix = ccv_nnc_8i_rowwise_x_inline_codebook_size(inline_host->info.reserved);
-				uint32_t word;
-				memcpy(&word, inline_host->data.u8 + prefix + (c == 0 ? 28 : 24), 4);
-				word = c == 0 ? word + 1 : word & ~0xffu;
-				memcpy(inline_host->data.u8 + prefix + (c == 0 ? 28 : 24), &word, 4);
+				if (c == 0)
+					inline_host->data.u8[12] ^= 1;
+				else
+					inline_host->data.u8[16 + 1024] |= CCV_NNC_CODEBOOK_FOLD;
 			}
 			const ccv_nnc_tensor_t* const streamed_host = inline_host ? inline_host : hosts[i];
 			REQUIRE(write_file(streamed_host, paths[i]), "each projection is written to a temporary file");

@@ -1189,8 +1189,8 @@ kernel void segmented_int8_gemv(
 // Static-rate FTQ, one activation row per route, as the TMCQ kernel above: one threadgroup per 16-row tile row of the
 // routed expert, its 2 S half SIMD groups streaming over the tile columns and lane r = tiisg & 15 taking row r of
 // each tile, with the same windows, half2 table copy and lookups as the dense FTQ GEMV (ccv_nnc_mfa_ftq_w1_source).
-// The weight is one CCVFTQSR blob of expert_count experts: expert e's tiles start weight_expert_stride bytes apart
-// after the 32-byte header, and its FP16 row scales are e * nrows into the blob's scales (buffer 3), whatever the
+// The weight is one static-rate FTQ blob of expert_count experts: expert e's tiles start weight_expert_stride bytes
+// apart from byte 0, and its FP16 row scales are e * nrows into the blob's scales (buffer 3), whatever the
 // activation type. An external table (log2Entries / externalTable / fold) arrives half2 at buffer(11).
 static void append_ftq_m1_kernel(std::string& shader, const uint32_t rate, const uint32_t log2Entries, const bool externalTable, const bool fold)
 {
@@ -1266,7 +1266,7 @@ kernel void segmented_int8_gemv(
   const uint stream = sgitg * 2u + (tiisg >> 4);
   // An expert is nrows / 16 whole tile rows, so weight_expert_stride is a whole number of words.
 )";
-  shader += "  device const uint* row_code = (device const uint*)(src0 + 32 + (ulong)expert * weight_expert_stride) + (ulong)tile_row * tiles_per_row * " + std::to_string(rate / 2) + "u;\n";
+  shader += "  device const uint* row_code = (device const uint*)(src0 + (ulong)expert * weight_expert_stride) + (ulong)tile_row * tiles_per_row * " + std::to_string(rate / 2) + "u;\n";
   shader += R"(
   src1 += broadcast_input ? 0 : (ulong)route * ncols;
   device const real4* y4 = (device const real4*)src1;

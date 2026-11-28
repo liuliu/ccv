@@ -737,7 +737,7 @@ inline void decode_group(device const uchar* source, const ulong group_index, th
 	return shader;
 }
 
-// FTQ (CCVFTQSR blobs, see CCV_NNC_QX_8I_ROWWISE_FTQ_N16).
+// FTQ (see CCV_NNC_QX_8I_ROWWISE_FTQ_N16).
 static bool is_ftq(const uint32_t format)
 {
 	const uint32_t codec = format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK;
@@ -746,7 +746,7 @@ static bool is_ftq(const uint32_t format)
 
 // FTQ int8 decode (see CCV_NNC_QX_8I_ROWWISE_FTQ_N16): one thread per row segment, the 8 pairs of one output row
 // inside one tile, in blocks of 2 tiles x 16 rows (tile_pair_row_column). Tile g has 16 n bits from word g n / 2 of
-// the code, which follows the 32-byte header. A row segment's windows start at bit r n + floor(n / 8) - 16 of the
+// the code, which starts the blob. A row segment's windows start at bit r n + floor(n / 8) - 16 of the
 // tile: the thread reads three (n <= 48) or four (n > 48, the windows span 7 n / 8 + 16 > 64 bits) of the tile's
 // n / 2 words taken mod n / 2 and funnels them once, fixed per row r: row 0 starts before its tile and wraps to the
 // tile end (a tail-biting loop, indexed like TMCQ's words), and row 15's unused high bits wrap to the tile start, so
@@ -833,7 +833,7 @@ kernel void dequantize_8i_rowwise_x(
     return;
   if (x < total_groups * 16u) {
     const uint2 rc = tile_pair_row_column(x, row_length >> 4);
-    ftq_store_segment(source + 32, destination, rc.x, rc.y, tmcq_table);
+    ftq_store_segment(source, destination, rc.x, rc.y, tmcq_table);
   }
   if (x < scale_bytes)
     output_scales[x] = input_scales[x];
@@ -860,7 +860,7 @@ kernel void dequantize_8i_rowwise_x_selected(
   // tile on a word.
   if (x < groups_per_expert * 16u) {
     const uint2 rc = tile_pair_row_column(x, row_length >> 4);
-    device const uchar* expert_code = source + 32 + (ulong)expert * groups_per_expert * (ftq_n * 2u);
+    device const uchar* expert_code = source + (ulong)expert * groups_per_expert * (ftq_n * 2u);
     device uchar* expert_destination = destination + (ulong)expert * rows_per_expert * row_length;
     ftq_store_segment(expert_code, expert_destination, rc.x, rc.y, tmcq_table);
   }
@@ -902,7 +902,7 @@ kernel void dequantize_8i_rowwise_x_selected_plan(
 	return shader;
 }
 
-// Variable-rate FTQ (CCVFTQVR blobs, see CCV_NNC_QX_8I_ROWWISE_FTQ_VR_N16).
+// Variable-rate FTQ (see CCV_NNC_QX_8I_ROWWISE_FTQ_VR_N16).
 static bool is_ftq_vr(const uint32_t format)
 {
 	const uint32_t codec = format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK;
@@ -952,11 +952,12 @@ static std::string ftq_segment_decode_source(const uint32_t n)
 }
 
 // Variable-rate FTQ int8 decode. Tile row tr spans words prefix[tr] .. prefix[tr + 1] of the code, which follows the
-// header and the R + 1 word prefix; n_r = 2 (prefix[tr + 1] - prefix[tr]) / tiles_per_row is uniform in a tile row.
-// The prefix is bound again as a constant buffer at buffer(6). A thread decodes T blocks of 2 tiles x 16 rows of one
+// R + 1 word prefix at the start of the blob; n_r = 2 (prefix[tr + 1] - prefix[tr]) / tiles_per_row is uniform in a
+// tile row. The prefix is bound again as a constant buffer at buffer(6). A thread decodes T blocks of 2 tiles x 16 rows of one
 // tile row (ftq_vr_blocks_per_thread: 2, or 1 for a folded table on fewer than 2^20 row segments), strided so a SIMD
 // group reads adjacent code words; one switch over n_r per thread picks the per-rate body of the static-rate decode
-// for every level of `level_mask` (bit i is n = 8 + 2 i). `index_shift` and `fold` are as for static-rate FTQ.
+// for every level of `level_mask` (bit i is n = 8 + 2 i, derived from the prefix on the host). `index_shift` and
+// `fold` are as for static-rate FTQ.
 // `generic` (ftq_vr_generic_blocks: tiles_per_row % (2 T) != 0) strides G = ceil(floor(tiles_per_row / 2) / T) blocks,
 // skips the block indices past the row, and gives the last tile of an odd row to 16 threads of its own, one row each
 // (ftq_vr_threads_per_tile_row threads per tile row); without it the source is the original one.
@@ -1013,7 +1014,7 @@ kernel void dequantize_8i_rowwise_x(
     const uint r = row & 15u;
     const uint block_stride = tiles_per_row / (2u * T);
 )";
-	shader += R"(    device const uint* code = reinterpret_cast<device const uint*>(source + 32) + (total_groups / tiles_per_row + 1u);
+	shader += R"(    device const uint* code = reinterpret_cast<device const uint*>(source) + (total_groups / tiles_per_row + 1u);
     const uint off0 = ftq_vr_prefix[tile_row];
     const uint VW = (ftq_vr_prefix[tile_row + 1u] - off0) / tiles_per_row;
     device const uint* row_code = code + off0;

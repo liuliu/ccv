@@ -83,6 +83,10 @@ static int _ccv_nnc_swiglu_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hi
 	const int up_rowwise = up_subtype == CCV_NNC_QX_8I_ROWWISE || up_subtype == CCV_NNC_QX_8I_ROWWISE_X;
 	const uint32_t gate_format = gate_subtype == CCV_NNC_QX_8I_ROWWISE_X ? (uint32_t)ccv_nnc_8i_rowwise_x_kernel_format(gate_w->info.reserved) : 0;
 	const uint32_t up_format = up_subtype == CCV_NNC_QX_8I_ROWWISE_X ? (uint32_t)ccv_nnc_8i_rowwise_x_kernel_format(up_w->info.reserved) : 0;
+	// An FTQ format with a bit it does not define is not a weight any path here reads.
+	if ((gate_subtype == CCV_NNC_QX_8I_ROWWISE_X && !ccv_nnc_8i_rowwise_x_ftq_bits_are_valid(gate_w->info.reserved)) ||
+		(up_subtype == CCV_NNC_QX_8I_ROWWISE_X && !ccv_nnc_8i_rowwise_x_ftq_bits_are_valid(up_w->info.reserved)))
+		return CCV_NNC_EXEC_INVALID;
 	// TMCQ kernels take the codebook format; it equals gate_format for the built-in table.
 	uint32_t gate_codebook_format = gate_format;
 	mtl_buffer_t* codebook;

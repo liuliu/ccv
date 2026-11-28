@@ -162,21 +162,6 @@ static int _ccv_nnc_tensor_stored_codebook_slot(const int reserved)
 	return ccv_nnc_8i_rowwise_x_codebook_slot(reserved) ? -1 : 0;
 }
 
-// Whether a raw FTQ payload (inline codebook, if any, then the blob) of format `reserved` has a header whose state
-// window is not the format's. A payload too short for a header, or without the FTQ magic, only fails a wide window.
-static int _ccv_nnc_tensor_ftq_payload_window_mismatch(const void* const payload, const size_t payload_size, const int reserved)
-{
-	const size_t inline_size = ccv_nnc_8i_rowwise_x_inline_codebook_size(reserved);
-	if (!payload || payload_size < inline_size + 32)
-		return ccv_nnc_8i_rowwise_x_ftq_window(reserved) != 0;
-	const uint8_t* const head = (const uint8_t*)payload + inline_size;
-	if (memcmp(head, ccv_nnc_8i_rowwise_x_is_ftq_vr(reserved) ? "CCVFTQVR" : "CCVFTQSR", 8) != 0)
-		return ccv_nnc_8i_rowwise_x_ftq_window(reserved) != 0;
-	uint32_t field;
-	memcpy(&field, head + 24, 4);
-	return ccv_nnc_8i_rowwise_x_ftq_header_window_mismatch(field, reserved);
-}
-
 int ccv_nnc_tensor_write(const ccv_nnc_tensor_t* const tensor, void* const handle, const char* const name, const ccv_nnc_tensor_io_option_t* const options)
 {
 	assert(CCV_IS_TENSOR_CONTIGUOUS(tensor));
@@ -291,12 +276,11 @@ int ccv_nnc_tensor_write(const ccv_nnc_tensor_t* const tensor, void* const handl
 			payload = tensor->data.u8;
 	}
 #endif
-	// A raw FTQ blob names its state window in its header, which must be the format's: a reader checks the two
-	// against each other, and a 16-bit reader would decode a wide blob as another one. Data encoded by an identifier
-	// codec has no header a reader can check, so a wide window is only stored raw (ccv_nnc_tensor_read rejects it).
+	// An FTQ weight with a wide state window (CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_SHIFT) is only stored raw, where a reader
+	// checks the blob; data encoded by an identifier codec is not (ccv_nnc_tensor_read rejects it).
 	const int ftq_payload = CCV_GET_DATA_TYPE(params.datatype) == CCV_QX && (params.datatype & 0xf00) == CCV_NNC_QX_8I_ROWWISE_X &&
 		ccv_nnc_8i_rowwise_x_is_ftq_any(params.reserved);
-	if (ftq_payload && (identifier ? ccv_nnc_8i_rowwise_x_ftq_window(params.reserved) != 0 : _ccv_nnc_tensor_ftq_payload_window_mismatch(payload, payload_size, params.reserved)))
+	if (ftq_payload && identifier && ccv_nnc_8i_rowwise_x_ftq_window(params.reserved) != 0)
 	{
 		sqlite3_finalize(tensor_insert_stmt);
 		if (workspace)
@@ -363,9 +347,9 @@ int ccv_nnc_tensor_write(const ccv_nnc_tensor_t* const tensor, void* const handl
 	const int chunk_size = _ccv_nnc_tensor_io_blob_chunk_size(conn);
 	assert(chunk_size > 0);
 	const size_t first_size = ccv_min(payload_size, (size_t)chunk_size);
-	// A reader checks a raw FTQ blob's header (and its inline codebook) from the first part alone, so a part too
-	// short for both is not written.
-	if (ftq_payload && !identifier && first_size < ccv_nnc_8i_rowwise_x_inline_codebook_size(params.reserved) + 32)
+	// A reader resolves a raw FTQ weight's inline codebook from the first part alone, so a part too short for it is not
+	// written.
+	if (ftq_payload && !identifier && first_size < ccv_nnc_8i_rowwise_x_inline_codebook_size(params.reserved))
 		bind_result = SQLITE_TOOBIG;
 	else
 		bind_result = first_size < payload_size ? sqlite3_bind_blob(tensor_insert_stmt, 6, payload, (int)first_size, SQLITE_STATIC) : SQLITE_TOOBIG;
@@ -458,6 +442,8 @@ int ccv_nnc_tensor_read(void* const handle, const char* const name, const ccv_nn
 	// For a weight with an inline codebook, its codebook bits (slot 255 and P): a row-wise-x read into caller params or
 	// an existing tensor must name the same, since the table is part of the data and sets its size.
 	int stored_inline_bits = 0;
+	// For a weight with an inline codebook, its stored reserved field (the codec decides whether a folded table is valid).
+	int stored_inline_reserved = 0;
 	// For a row-wise-x weight, its FTQ state window (0 for every other codec): params or an existing tensor must name
 	// the same, since the blob is decoded with it. -1: not such a weight.
 	int stored_window = -1;
@@ -475,89 +461,58 @@ int ccv_nnc_tensor_read(void* const handle, const char* const name, const ccv_nn
 			}
 			stored_window = ccv_nnc_8i_rowwise_x_ftq_window(stored_reserved);
 			if (ccv_nnc_8i_rowwise_x_inline_codebook_entries(stored_reserved))
+			{
 				stored_inline_bits = stored_reserved & (CCV_NNC_CODEBOOK_INLINE_MASK | CCV_NNC_CODEBOOK_SLOT_MASK);
-			// An FTQ blob says in its header (table bits 16 - 17) whether its table is quadrant folded; the kernels
-			// take that from the slot, so a folded table maps to the slot registered with CCV_NNC_CODEBOOK_FOLD. The
-			// header sits at the start of the stored data (the first part of a split tensor); data encoded by an
-			// identifier codec is not looked into here and is rejected if it names a codebook.
-			// With an inline codebook the blob follows the codebook: the table is resolved from the data (registered
-			// folded when the header says so, ccv_nnc_8i_rowwise_x_resolve_inline) for the checks, and the tensor keeps
-			// the inline slot like TMCQ, its kernels resolving the table again from the data they are handed.
+				stored_inline_reserved = stored_reserved;
+			}
+			// An FTQ blob has no header: its shape, rate, window and table are the stored dimensions, format and codebook.
+			// With an inline codebook the blob follows the codebook prefix, whose flags word says whether the table is
+			// quadrant folded: the table is resolved from the first part of the data (registered with those flags,
+			// ccv_nnc_8i_rowwise_x_resolve_inline) for the checks, and the tensor keeps the inline slot like TMCQ, its
+			// kernels resolving the table again from the data they are handed. A raw blob is checked whole once it is
+			// read; data encoded by an identifier codec is not the blob and is not looked into here, so it may not have
+			// an inline codebook, a wide state window or a variable rate.
 			if (ccv_nnc_8i_rowwise_x_is_ftq_any(stored_reserved))
 			{
 				const int vr = ccv_nnc_8i_rowwise_x_is_ftq_vr(stored_reserved);
 				const int stored_identifier = (int)((sqlite3_column_int64(tensor_select_stmt, 1) >> 32) & 0xffffffff);
-				const uint8_t* head = (const uint8_t*)sqlite3_column_blob(tensor_select_stmt, 0);
-				int head_bytes = sqlite3_column_bytes(tensor_select_stmt, 0);
+				const uint8_t* const head = (const uint8_t*)sqlite3_column_blob(tensor_select_stmt, 0);
+				const int head_bytes = sqlite3_column_bytes(tensor_select_stmt, 0);
 				int check_slot = codebook_slot;
 				ftq_inline_size = ccv_nnc_8i_rowwise_x_inline_codebook_size(stored_reserved);
 				if (ftq_inline_size)
 				{
-					// Only a raw blob carries an inline codebook; the codebook and the blob header are in the first part.
-					// A header naming another state window fails before its table is registered.
-					uint32_t inline_field = 0;
-					if (stored_identifier == 0 && head && (size_t)head_bytes >= ftq_inline_size + 32)
-						memcpy(&inline_field, head + ftq_inline_size + 24, 4);
-					const int resolved = stored_identifier == 0 && head && (size_t)head_bytes >= ftq_inline_size + 32 && !ccv_nnc_8i_rowwise_x_ftq_header_window_mismatch(inline_field, stored_reserved) ? ccv_nnc_8i_rowwise_x_resolve_inline(head, head_bytes, stored_reserved) : -1;
+					const int resolved = stored_identifier == 0 && head && (size_t)head_bytes >= ftq_inline_size ? ccv_nnc_8i_rowwise_x_resolve_inline(head, head_bytes, stored_reserved) : -1;
 					if (resolved < 0)
 					{
 						sqlite3_finalize(tensor_select_stmt);
 						return CCV_IO_ERROR;
 					}
 					check_slot = ccv_nnc_codebook_slot_of(resolved);
-					head += ftq_inline_size;
-					head_bytes -= (int)ftq_inline_size;
 				}
-				// Data encoded by an identifier codec is not the blob, so has no header to check a wide state window
-				// against.
-				if (stored_identifier != 0 && stored_window != 0)
+				// Data of an identifier codec is only ever its decoder's to read: without one the encoded bytes would be
+				// copied into the weight unchecked.
+				if (stored_identifier != 0 && (stored_window != 0 || vr || !options || !options->decode))
 				{
 					sqlite3_finalize(tensor_select_stmt);
 					return CCV_IO_ERROR;
 				}
-				uint32_t table_field = 0;
-				if (vr)
-				{
-					// Variable-rate FTQ is only stored raw, so its whole blob can be checked below.
-					if (stored_identifier != 0 || !head || head_bytes < 32 || memcmp(head, "CCVFTQVR", 8) != 0)
-					{
-						sqlite3_finalize(tensor_select_stmt);
-						return CCV_IO_ERROR;
-					}
-					memcpy(&table_field, head + 24, 4);
-				} else if (head && head_bytes >= 32 && memcmp(head, "CCVFTQSR", 8) == 0) {
-					// Every tile has 16 n bits and nothing is dropped (see CCV_NNC_QX_8I_ROWWISE_FTQ_N16).
-					uint32_t high_drop[2];
-					memcpy(high_drop, head + 16, sizeof(high_drop));
-					if (high_drop[0] != 16u * (uint32_t)ccv_nnc_8i_rowwise_x_ftq_rate(stored_reserved) || high_drop[1] != 0)
-					{
-						sqlite3_finalize(tensor_select_stmt);
-						return CCV_IO_ERROR;
-					}
-					memcpy(&table_field, head + 24, 4);
-				} else if (stored_identifier == 0 || codebook_slot != 0) {
-					sqlite3_finalize(tensor_select_stmt);
-					return CCV_IO_ERROR;
-				}
-				// The header names the format's state window (also for a metadata-only read, which checks no more).
-				if (stored_identifier == 0 && ccv_nnc_8i_rowwise_x_ftq_header_window_mismatch(table_field, stored_reserved))
-				{
-					sqlite3_finalize(tensor_select_stmt);
-					return CCV_IO_ERROR;
-				}
-				// An inline table is registered with the header's structure already. Without one the table is the
-				// built-in one, which is never folded.
-				if (((table_field >> 16) & 3) && !ftq_inline_size)
-				{
-					sqlite3_finalize(tensor_select_stmt);
-					return CCV_IO_ERROR;
-				}
-				// The checks take the blob without the inline codebook, so a format without the inline bits.
+				// The checks take the blob without the inline codebook, so a format without the inline bits. The stored
+				// format names no other bit (ccv_nnc_8i_rowwise_x_codebook_is_valid above), so this is never negative;
+				// a raw blob is never read without its checks.
 				const int check_format = ccv_nnc_codebook_with_slot(stored_reserved & ~CCV_NNC_QX_8I_ROWWISE_CODEBOOK_INLINE_MASK, check_slot);
-				if (vr)
-					ftq_vr_format = check_format;
-				else if (stored_identifier == 0 && head && head_bytes >= 32)
-					ftq_sr_format = check_format;
+				if (stored_identifier == 0 && check_format < 0)
+				{
+					sqlite3_finalize(tensor_select_stmt);
+					return CCV_IO_ERROR;
+				}
+				if (stored_identifier == 0)
+				{
+					if (vr)
+						ftq_vr_format = check_format;
+					else
+						ftq_sr_format = check_format;
+				}
 			}
 		}
 	}
@@ -635,9 +590,9 @@ int ccv_nnc_tensor_read(void* const handle, const char* const name, const ccv_nn
 	// An inline codebook stored as is (no decoder takes these bytes) is checked here, once, on the host: magic, P,
 	// crc32, zero padding and values. Backends that cannot read the table on the host per command (CUDA) rely on it;
 	// a decoder that takes the bytes checks its output itself (ccv_nnc_codebook_resolve_inline). An FTQ inline codebook
-	// was resolved with its blob header above.
+	// was resolved above. A folded table is rejected here for the codecs other than FTQ.
 	if (stored_inline_bits && !ftq_inline_size && (!identifier || !options || !options->decode) &&
-		(data_bytes < ccv_nnc_8i_rowwise_x_inline_codebook_size(stored_inline_bits) || ccv_nnc_codebook_resolve_inline(data, stored_inline_bits) < 0))
+		(data_bytes < ccv_nnc_8i_rowwise_x_inline_codebook_size(stored_inline_bits) || ccv_nnc_8i_rowwise_x_resolve_inline(data, data_bytes, stored_inline_reserved) < 0))
 	{
 		if (split_workspace)
 			ccfree(split_workspace);
@@ -657,7 +612,7 @@ int ccv_nnc_tensor_read(void* const handle, const char* const name, const ccv_nn
 	if (ftq_vr_format >= 0 || ftq_sr_format >= 0)
 	{
 		// Variable-rate FTQ: every rule of CCV_NNC_QX_8I_ROWWISE_FTQ_VR_N16 on the stored blob, against the stored shape
-		// and format. Static-rate FTQ: the whole CCVFTQSR container (ccv_nnc_8i_rowwise_x_ftq_load_check). The
+		// and format. Static-rate FTQ: the whole blob (ccv_nnc_8i_rowwise_x_ftq_load_check). The
 		// stored data (all parts of a split tensor) is the whole blob, so both take its length as exactly the blob's.
 		// An inline codebook before the blob was checked when it was resolved.
 		const void* const blob = (const uint8_t*)data + ftq_inline_size;

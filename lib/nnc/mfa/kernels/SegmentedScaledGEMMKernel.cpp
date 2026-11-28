@@ -249,7 +249,7 @@ std::string SegmentedScaledGEMMKernel::createSource() const noexcept
     // the average row size K / 16 tiles x 2n bytes / 16 rows = K n / 128 bytes, a whole number since the fused
     // path takes K % 64 == 0 (fusesPackedFormat): K / 64 * n / 2. Only addressing inside a SIMD group's rows is by
     // tile.
-    // FTQ's tiles follow its 32-byte header, and its row scales are FP16 whatever the io type.
+    // FTQ's row scales are FP16 whatever the io type.
     packedRowBytes = "(K / 64u * " + std::to_string(tileRate / 2) + "u)";
     source.SetValue("TMCQ_RATE", std::to_string(tileRate));
   } else if (format) {
@@ -266,7 +266,6 @@ std::string SegmentedScaledGEMMKernel::createSource() const noexcept
     source.SetValue("REGISTER_WEIGHT_ROW_OFFSET", tileRate ?
       "  // B stays at the SIMD group's first row: TMCQ / FTQ tiles are addressed in decode_weight_tiles." :
       "  B += uint(origin.y) * " + packedRowBytes + ";");
-    source.SetValue("PACKED_CODE_OFFSET", ftqRate ? "32u + " : "");
     source.SetValue("B_SCALE_TYPE", ftqRate ? "half" : ioPrecision.name());
   }
   source.SetValue("MAX_TILE_RECORDS_CONSTANT", loadM ? "" : "constant uint max_tile_records [[function_constant(6)]];\n");
@@ -785,7 +784,7 @@ inline void multiply_register(const device int8_t* A, const device uchar* B, dec
   const short rows = m_count;
   const uint global_row = record.row_offset + local_row;
   A_buf += (ulong)global_row * K;
-  B_buf += {{PACKED_CODE_OFFSET}}((ulong)record.expert * N + n_start + col) * {{PACKED_ROW_BYTES}};
+  B_buf += ((ulong)record.expert * N + n_start + col) * {{PACKED_ROW_BYTES}};
   C_buf += (ulong)global_row * N + n_start + col;
   A_scale_buf += global_row;
   B_scale_buf += (ulong)record.expert * N + n_start + col;
