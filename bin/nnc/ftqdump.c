@@ -7,9 +7,11 @@
 //   and the data is the blob (ccv_nnc_tensor_read reads and checks it).
 // - Draw Things (s4nnc): the datatype column is the base (16F / 32F, nothing above it) and the upper 32 bits of the type
 //   column are the s4nnc codec identifier: bits 0 - 27, without the codebook bits 25 - 27, are 0x8a1eaa + the ccv codec
-//   (0x8a1eca ... 0x8a1f09 static rate, 0x8a1f0a ... 0x8a1f49 variable rate). Codebook bits 7 (0x0e000000) mean an
+//   + 0x100 w for the state window w = 0 or 1 (an L = 16 + 2 w bit window, format bits 26 - 27): 0x8a1eca ... 0x8a1f09
+//   static rate and 0x8a1f0a ... 0x8a1f49 variable rate with the 16-bit window, 0x8a1fca ... 0x8a2049 the same with the
+//   18-bit one. Codebook bits 7 (0x0e000000) mean an
 //   inline codebook at the start of the data, P taken from its prefix; 1 - 6 (file-level codebooks) are rejected, and so
-//   are the Hadamard bit (0x01000000) and the bits s4nnc does not define (29 - 31). The window is 0. Bit 28 (0x10000000) means the data is a uint64 offset and a
+//   are the Hadamard bit (0x01000000), the bits s4nnc does not define (29 - 31) and any wider window (w = 2, 3). Bit 28 (0x10000000) means the data is a uint64 offset and a
 //   uint64 length into the external store: the trailer of the checkpoint if bytes 60 - 63 of its file (big endian) name
 //   one, else [external store] (default <ckpt>-tensordata). The bytes are then checked as ccv checks a raw blob.
 //   Weights of other s4nnc codecs (ezm7, fpzip, zip, q4p ... and the other 8i codecs) are not FTQ and are skipped.
@@ -56,19 +58,26 @@ static uint64_t _ftqdump_u64(const uint8_t* const p)
 #define FTQDUMP_DT_CODEC_BASE (0x8a1eaau)
 #define FTQDUMP_DT_UNDEFINED (0xe0000000u)
 
-// The ccv codec of an s4nnc identifier if it names FTQ / FTQ-VR (codebook, Hadamard and external bits aside), else -1.
+// The window stride of the s4nnc FTQ identifiers: 0x8a1eaa + codec + 0x100 w.
+#define FTQDUMP_DT_WINDOW_STRIDE (0x100u)
+
+// The ccv codec and state window (codec | w << 26, w = 0 or 1) of an s4nnc identifier if it names FTQ / FTQ-VR
+// (codebook, Hadamard and external bits aside), else -1.
 static int ftqdump_dt_codec(const uint32_t identifier)
 {
-	const uint32_t codec = identifier & 0x0fffffffu & ~FTQDUMP_DT_CODEBOOK_MASK & ~FTQDUMP_DT_HADAMARD;
-	if (codec < FTQDUMP_DT_CODEC_BASE || codec - FTQDUMP_DT_CODEC_BASE > CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK)
+	const uint32_t code = identifier & 0x0fffffffu & ~FTQDUMP_DT_CODEBOOK_MASK & ~FTQDUMP_DT_HADAMARD;
+	if (code < FTQDUMP_DT_CODEC_BASE)
 		return -1;
-	const int format = (int)(codec - FTQDUMP_DT_CODEC_BASE);
-	return ccv_nnc_8i_rowwise_x_is_ftq_any(format) ? format : -1;
+	const uint32_t window = (code - FTQDUMP_DT_CODEC_BASE) / FTQDUMP_DT_WINDOW_STRIDE;
+	const int codec = (int)((code - FTQDUMP_DT_CODEC_BASE) % FTQDUMP_DT_WINDOW_STRIDE);
+	if (window > 1 || !ccv_nnc_8i_rowwise_x_is_ftq_any(codec))
+		return -1;
+	return codec | (int)(window << CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_SHIFT);
 }
 
-// The in-memory ccv format of an s4nnc FTQ identifier whose data starts at data (size bytes), or -1: the codec, and for
-// codebook bits 7 the inline codebook bits for the P in the prefix (offset 8). File-level codebook ids 1 - 6, the
-// Hadamard bit and a bad P are rejected. The window is 0.
+// The in-memory ccv format of an s4nnc FTQ identifier whose data starts at data (size bytes), or -1: the codec and the
+// state window, and for codebook bits 7 the inline codebook bits for the P in the prefix (offset 8). File-level codebook
+// ids 1 - 6, the Hadamard bit and a bad P are rejected.
 static int ftqdump_dt_format(const uint32_t identifier, const uint8_t* const data, const size_t size)
 {
 	const int codec = ftqdump_dt_codec(identifier);
