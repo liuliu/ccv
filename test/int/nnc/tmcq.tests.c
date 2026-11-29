@@ -2062,10 +2062,10 @@ TEST_CASE("FTQ and FTQ_VR with an inline codebook read without a codebook tensor
 			REQUIRE_EQ(ccv_nnc_8i_rowwise_x_resolve_inline(restored->data.u8, prefix + size, format) & CCV_NNC_CODEBOOK_SLOT_MASK, table_slots[t] << CCV_NNC_CODEBOOK_SLOT_SHIFT, "%s resolves to the table's slot", name);
 			ccv_nnc_tensor_free(restored);
 			uint8_t* const bad = ccmalloc(prefix + size);
-			// A flags bit other than CCV_NNC_CODEBOOK_FOLD, or a non-zero byte after the flags word, fails the read
-			// and the decode.
+			// An undefined flags bit (bit 2; bit 1 is COSET64, valid with the fold), or a non-zero byte
+			// after the flags word, fails the read and the decode.
 			const size_t flags_at[2] = { 16 + 1024, 16 + 1024 + 4 };
-			const uint8_t flags_bits[2] = { 2, 1 };
+			const uint8_t flags_bits[2] = { 4, 1 };
 			int b;
 			for (b = 0; b < 2; b++)
 			{

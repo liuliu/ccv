@@ -1163,6 +1163,21 @@ std::string Dequantize8iRowwiseXKernel::createSource() const noexcept
 			const std::string anchor = "struct tmcq_codebook_ushort";
 			const size_t at = shader.find(anchor);
 			CCV_NNC_MFA_PRECONDITION(at != std::string::npos);
+			if (tmcq_codebook_coset64(format)) {
+				// COSET64: 64 KB device const ushort* fold15 table (1 16-bit load per pair) + branchless index.
+				shader.insert(at, "inline char2 ftq_fold_lookup(device const ushort* t, uint state)\n"
+					"{\n"
+					"  const uint h = state * 0x83DCD12Du;\n"
+					"  const uint mx = uint(int(h << 16) >> 31);\n"
+					"  const uint my = uint(int(h) >> 31);\n"
+					"  const char2 v = as_type<char2>(t[(h ^ ((mx & 0x06000000u) | (my & 0x98000000u))) >> 16]);\n"
+					"  return char2(mx ? -v.x : v.x, my ? -v.y : v.y);\n"
+					"}\n\n");
+				CCV_NNC_MFA_PRECONDITION(tmcq_codebook_replace(shader, "constant char2* codebook [[buffer(5)]]", "device const ushort* codebook [[buffer(5)]]") >= 1);
+				CCV_NNC_MFA_PRECONDITION(tmcq_codebook_replace(shader, "constant char2* const tmcq_ext = codebook + 2u * TMCQ_CODEBOOK_ENTRIES;",
+					"device const ushort* const tmcq_ext = codebook + " + std::to_string(CCV_NNC_MFA_COSET64_FOLD15_OFFSET / 2u) + "u;") >= 1);
+				tmcq_codebook_replace(shader, "constant char2* tmcq_ext)", "device const ushort* tmcq_ext)");
+			} else
 			shader.insert(at, "inline char2 ftq_fold_lookup(constant char2* t, uint state)\n"
 				"{\n"
 				"  const uint h = state * 0x83DCD12Du;\n"

@@ -45,7 +45,7 @@ uint32_t ccv_nnc_codebook_crc32(const void* data, const size_t size)
 
 int ccv_nnc_codebook_register_with_flags(const int8_t* const pairs, const int entries, const int flags)
 {
-	if (flags & ~CCV_NNC_CODEBOOK_FOLD)
+	if (!ccv_nnc_codebook_flags_are_valid((unsigned)flags))
 		return -1;
 	if (ccv_nnc_codebook_log2_entries(entries) < 0)
 		return -1;
@@ -205,7 +205,7 @@ int ccv_nnc_codebook_resolve_inline(const void* const data, const int reserved)
 	// The flags word after the pairs: CCV_NNC_CODEBOOK_FOLD or 0 (register_with_flags checks a folded table's P and
 	// values), then zeros.
 	const uint32_t flags = _ccv_nnc_codebook_u32(p + CCV_NNC_CODEBOOK_HEADER_SIZE + size);
-	if (flags & ~(uint32_t)CCV_NNC_CODEBOOK_FOLD)
+	if (!ccv_nnc_codebook_flags_are_valid(flags))
 		return -1;
 	size_t i;
 	for (i = CCV_NNC_CODEBOOK_HEADER_SIZE + size + 4; i < 128 + size; i++)

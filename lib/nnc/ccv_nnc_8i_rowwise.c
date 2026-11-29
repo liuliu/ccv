@@ -1464,6 +1464,21 @@ static void _ccv_nnc_8i_rowwise_ftq_decode_tile(const uint8_t* const input, cons
 		for (j = 0; j < L; j++)
 			state |= (uint32_t)bits[(first + j) % T] << j;
 		state += state >> 16;
+		if (shift < 0)
+		{
+			// COSET64 (CCV_NNC_CODEBOOK_COSET64): scale by bits 29 / 30, sign as the fold, offset by bits
+			// 25 - 26 / 27 - 28, clamp.
+			const uint32_t h = state * 0x83DCD12Du;
+			const int k = (int)((h >> 16) & 511);
+			const int a0 = table[2 * k], a1 = table[2 * k + 1];
+			const int m0 = (h >> 29) & 1 ? a0 + (a0 >> 3) : a0 - (a0 >> 3);
+			const int m1 = (h >> 30) & 1 ? a1 + (a1 >> 3) : a1 - (a1 >> 3);
+			const int q0 = ((h & 0x8000u) ? -m0 : m0) + 2 * (int)((h >> 25) & 3) - 3;
+			const int q1 = ((h & 0x80000000u) ? -m1 : m1) + 2 * (int)((h >> 27) & 3) - 3;
+			q8[2 * pj] = (int8_t)ccv_clamp(q0, -127, 127);
+			q8[2 * pj + 1] = (int8_t)ccv_clamp(q1, -127, 127);
+			continue;
+		}
 		if (shift == 0)
 		{
 			const uint32_t h = state * 0x83DCD12Du;
@@ -2988,7 +3003,8 @@ static const int8_t* _ccv_nnc_8i_rowwise_ftq_table(const int format, int* const 
 	const int8_t* const table = slot_flags >= 0 ? ccv_nnc_codebook_get(slot, &entries, 0) : 0;
 	if (!table)
 		return 0;
-	*shift = (slot_flags & CCV_NNC_CODEBOOK_FOLD) ? 0 : 32 - ccv_nnc_codebook_log2_entries(entries);
+	// -1: COSET64 on the folded base (CCV_NNC_CODEBOOK_COSET64).
+	*shift = (slot_flags & CCV_NNC_CODEBOOK_COSET64) ? -1 : (slot_flags & CCV_NNC_CODEBOOK_FOLD) ? 0 : 32 - ccv_nnc_codebook_log2_entries(entries);
 	return table;
 }
 

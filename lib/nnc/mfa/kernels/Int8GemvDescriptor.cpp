@@ -43,6 +43,20 @@ bool is_ftq_any(const uint32_t format)
   return is_ftq(format) || is_ftq_vr(format);
 }
 
+uint8_t coset_tile_config(const uint32_t format, const uint32_t mrows, const uint32_t nrows, const uint32_t ncols)
+{
+  if (!is_ftq(format) || !tmcq_codebook_coset64(format) || mrows != 1)
+    return 0;
+  const uint32_t tiles = ncols / 16;
+  // Small-grid wide-K (e.g. 1152x2304): S = 24 (48 streams, exact divisor of 144 tiles, 1 wave on 80 cores).
+  if (nrows < 2048 && (tiles % 48) == 0)
+    return 1;
+  // Mid-grid narrow-K (e.g. 2304x1152): S = 12 (24 streams, 384 threads/TG -> 2 TGs/core, 1 wave on 80 cores).
+  if (tiles <= 108 && (tiles % 24) == 0)
+    return 2;
+  return 0;
+}
+
 }
 
 bool Int8GemvDescriptor::operator==(const Int8GemvDescriptor& rhs) const {
@@ -160,8 +174,14 @@ uint32_t Int8GemvDescriptor::rowsPerThreadgroup() const noexcept {
 }
 
 uint32_t Int8GemvDescriptor::threadsPerThreadgroup() const noexcept {
-  if (is_tmcq(format) || is_ftq_any(format))
+  if (is_tmcq(format) || is_ftq_any(format)) {
+    const uint8_t cfg = coset_tile_config(format, mrows, nrows, ncols);
+    if (cfg == 1)
+      return 24 * 32;
+    if (cfg == 2)
+      return 12 * 32;
     return int8GemvTMCQSIMDGroups(mrows) * 32;
+  }
   return kInt8GemvSIMDGroupsPerThreadgroup * 32;
 }
 
@@ -213,6 +233,7 @@ std::pair<Int8GemvKernelDescriptor, PipelineValue<Int8GemvKernel>*> Int8GemvDesc
   kernelDesc.format = format;
   kernelDesc.memoryPrecision = memoryPrecision;
   kernelDesc.levelMask = levelMask;
+  kernelDesc.tileConfig = coset_tile_config(format, mrows, nrows, ncols);
 
   auto createPipeline =
   [=](MTL::Library* library) -> MTL::ComputePipelineState* {

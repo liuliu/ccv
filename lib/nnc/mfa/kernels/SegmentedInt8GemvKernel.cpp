@@ -1193,7 +1193,7 @@ kernel void segmented_int8_gemv(
 // apart from byte 0, and its FP16 row scales are e * nrows into the blob's scales (buffer 3), whatever the
 // activation type. An external table (log2Entries / externalTable / fold) arrives half2 at buffer(11).
 // window: the FTQ state window w (ftq_window); w = 0 generates the source as before.
-static void append_ftq_m1_kernel(std::string& shader, const uint32_t rate, const uint32_t log2Entries, const bool externalTable, const bool fold, const uint32_t window)
+static void append_ftq_m1_kernel(std::string& shader, const uint32_t rate, const uint32_t log2Entries, const bool externalTable, const bool fold, const uint32_t window, const bool coset64 = false)
 {
   shader += R"(
 #include <metal_stdlib>
@@ -1201,8 +1201,112 @@ using namespace metal;
 )";
   shader += ccv_nnc_mfa_tmcq_decode_source();
   shader += ccv_nnc_mfa_tmcq_w1_helpers;
-  shader += ccv_nnc_mfa_ftq_w1_source(log2Entries, fold, window);
+  {
+    std::string lookup = ccv_nnc_mfa_ftq_w1_source(log2Entries, fold, window);
+    // COSET64: the folded lookup rewritten.
+    if (coset64)
+      ftq_coset64_rewrite_w1(lookup, window);
+    shader += lookup;
+  }
   shader += "constant constexpr uint S = " + std::to_string(segmentedInt8GemvSIMDGroupsPerThreadgroup(CCV_NNC_QX_8I_ROWWISE_FTQ_N16)) + ";\n";
+  if (coset64) {
+    const std::string L = std::to_string(16 + 2 * window) + "u";
+    shader += R"(
+kernel void segmented_int8_gemv(
+  device const uchar *src0 [[buffer(0)]],
+  device const real *src1 [[buffer(1)]],
+  device real *dst [[buffer(2)]],
+  device const half *scales [[buffer(3)]],
+  device const int *indices [[buffer(5)]],
+  device const int *counts [[buffer(6)]],
+  device const uint4 *codebook [[buffer(11)]],
+  uint tgpig_position [[threadgroup_position_in_grid]],
+  uint sgitg [[simdgroup_index_in_threadgroup]],
+  uint tiisg [[thread_index_in_simdgroup]]
+) {
+  constexpr uint STREAMS = 2u * S;
+  const uint threadgroups_per_route = nrows / 16u;
+  const uint route = tgpig_position / threadgroups_per_route;
+  threadgroup int route_expert;
+  threadgroup float partials[S * 16];
+  threadgroup uint4 tmcq_tg_u4[256];
+  for (uint i = sgitg * 32u + tiisg; i < 256u; i += S * 32u)
+    tmcq_tg_u4[i] = codebook[)";
+    shader += std::to_string(CCV_NNC_MFA_COSET64_H4_512_OFFSET / 16u) + "u + i];\n";
+    shader += R"(  if (sgitg == 0 && tiisg == 0) {
+    route_expert = -1;
+    uint row_offset = 0;
+    for (uint bin = 0; bin < bin_count; bin++) {
+      const int count = counts[bin];
+      if (count <= 0)
+        continue;
+      const uint next_row_offset = row_offset + (uint)count;
+      if (route < next_row_offset) {
+        route_expert = indices[bin];
+        break;
+      }
+      row_offset = next_row_offset;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int expert = route_expert;
+  if (expert < 0 || expert >= (int)expert_count)
+    return;
+  threadgroup const half4* tmcq_h4 = reinterpret_cast<threadgroup const half4*>(tmcq_tg_u4);
+  const uint tile_row = tgpig_position - route * threadgroups_per_route;
+  const uint tiles_per_row = ncols / 16u;
+  const uint r = tiisg & 15u;
+  const uint stream = sgitg * 2u + (tiisg >> 4);
+)";
+    shader += "  constexpr uint N = " + std::to_string(rate) + "u;\n"
+      "  constexpr uint W = N / 2u;\n"
+      "  device const uint* row_code = (device const uint*)(src0 + (ulong)expert * weight_expert_stride) + (ulong)tile_row * tiles_per_row * W;\n"
+      "  src1 += broadcast_input ? 0 : (ulong)route * ncols;\n"
+      "  device const real4* y4 = (device const real4*)src1;\n";
+    if (rate >= 16)
+      shader += "  const uint lane_bit = (r == 0u ? 16u * N : r * N) + (N >> 3) - " + L + ";\n";
+    else
+      shader += "  const uint lane_raw = r * N + (N >> 3) + 16u * N - " + L + ";\n"
+        "  const uint lane_bit = lane_raw >= 16u * N ? lane_raw - 16u * N : lane_raw;\n";
+    shader += "  const uint o0 = lane_bit >> 5;\n"
+      "  const uint o1 = o0 + 1u == W ? 0u : o0 + 1u;\n"
+      "  const uint o2 = o1 + 1u == W ? 0u : o1 + 1u;\n";
+    if (rate > 48)
+      shader += "  const uint o3 = o2 + 1u == W ? 0u : o2 + 1u;\n";
+    shader += "  const uint sh = lane_bit & 31u;\n"
+      "  float acc = 0.0f;\n"
+      "  for (uint tc = stream; tc < tiles_per_row; tc += STREAMS) {\n"
+      "    device const uint* t = row_code + tc * W;\n";
+    if (rate > 48)
+      shader += "    const uint w0 = t[o0], w1 = t[o1], w2 = t[o2], w3 = t[o3];\n";
+    else
+      shader += "    const uint w0 = t[o0], w1 = t[o1], w2 = t[o2];\n";
+    shader += "    const real4 yv0 = y4[tc * 4u + 0u];\n"
+      "    const real4 yv1 = y4[tc * 4u + 1u];\n"
+      "    const real4 yv2 = y4[tc * 4u + 2u];\n"
+      "    const real4 yv3 = y4[tc * 4u + 3u];\n"
+      "    const uint f0 = uint(as_type<ulong>(uint2(w0, w1)) >> sh);\n"
+      "    const uint f1 = uint(as_type<ulong>(uint2(w1, w2)) >> sh);\n";
+    if (rate > 48)
+      shader += "    const uint f2 = uint(as_type<ulong>(uint2(w2, w3)) >> sh);\n";
+    else
+      shader += "    const uint f2 = 0u;\n";
+    shader += "    acc += ftq_dot_lane_r<N>(f0, f1, f2, yv0, yv1, yv2, yv3, tmcq_h4);\n"
+      "  }\n"
+      "  float total = acc + simd_shuffle_xor(acc, 16);\n"
+      "  if (tiisg < 16)\n"
+      "    partials[sgitg * 16u + r] = total;\n"
+      "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+      "  if (sgitg == 0 && tiisg < 16) {\n"
+      "    total = 0.0f;\n"
+      "    for (uint s = 0; s < S; s++)\n"
+      "      total += partials[s * 16u + r];\n"
+      "    const uint row = tile_row * 16u + r;\n"
+      "    dst[(ulong)route * nrows + row] = (real)(total * (float)scales[(ulong)expert * nrows + row]);\n"
+      "  }\n"
+      "}\n";
+    return;
+  }
   shader += R"(
 kernel void segmented_int8_gemv(
   device const uchar *src0 [[buffer(0)]],
@@ -1317,7 +1421,7 @@ std::string SegmentedInt8GemvKernel::createSource() const noexcept {
       CCV_NNC_MFA_PRECONDITION(!fusedBias);
       const uint32_t log2 = tmcq_codebook_log2(format);
       CCV_NNC_MFA_PRECONDITION(!tmcq_codebook_fold(format) || log2 == 9);
-      append_ftq_m1_kernel(shader, rate, log2 ? log2 : 9, log2 != 0, tmcq_codebook_fold(format), ftq_window(format));
+      append_ftq_m1_kernel(shader, rate, log2 ? log2 : 9, log2 != 0, tmcq_codebook_fold(format), ftq_window(format), tmcq_codebook_coset64(format));
       return shader;
     }
     if (const uint32_t rate = segmentedTMCQRate(format)) {

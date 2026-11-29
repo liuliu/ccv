@@ -60,6 +60,16 @@ static inline int ccv_nnc_codebook_log2_entries(const int entries)
  * 2048. With h = (state * 0x83DCD12D) mod 2^32 the pair is base pair (h >> 16) & 511, the first value negated when
  * bit 15 of h is set and the second when bit 31 is. The same content folded and not folded are different slots. */
 #define CCV_NNC_CODEBOOK_FOLD (1)
+/* CCV_NNC_CODEBOOK_COSET64: with CCV_NNC_CODEBOOK_FOLD only (flags 3, P = 512, the same
+ * non-negative base pairs), each value of base pair a = (h >> 16) & 511 is first scaled, m0 = a0 + (a0 >> 3) when bit 29
+ * of h is set, else a0 - (a0 >> 3) (m1 the same with bit 30), signed as the fold (bit 15 / bit 31), then offset by
+ * 2 ((h >> 25) & 3) - 3 (first) and 2 ((h >> 27) & 3) - 3 (second) and clamped to [-127, 127]. */
+#define CCV_NNC_CODEBOOK_COSET64 (2)
+/* Whether flags are a valid codebook flags word: 0, CCV_NNC_CODEBOOK_FOLD, or FOLD | COSET64. */
+static inline int ccv_nnc_codebook_flags_are_valid(const unsigned flags)
+{
+	return flags == 0 || flags == CCV_NNC_CODEBOOK_FOLD || flags == (CCV_NNC_CODEBOOK_FOLD | CCV_NNC_CODEBOOK_COSET64);
+}
 /* The pair count of the inline codebook named in reserved (512, 1024 or 2048), 0 if there is none. */
 static inline int ccv_nnc_codebook_inline_entries(const int reserved)
 {

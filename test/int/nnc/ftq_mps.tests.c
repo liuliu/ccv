@@ -987,6 +987,11 @@ TEST_CASE("mps ftq with external codebooks matches the reference and the built-i
 // to the explicit 2048-pair table (pair i: base pair i & 511, the first value negated by bit 9 of i, the second by bit
 // 10) and looks it up with the index i = ((h >> 16) & 511) | bit 15 of h << 9 | bit 31 of h << 10, h = state *
 // 0x83DCD12D, written independently of the codec.
+// With ftq_ref_coset64 set, the reference is COSET64 instead (CCV_NNC_CODEBOOK_COSET64): base pair
+// (h >> 16) & 511, each value v scaled to v + v / 8 (bit 29 / bit 30 of h set) or v - v / 8, negated as the fold, plus
+// 2 ((h >> 25) & 3) - 3 / 2 ((h >> 27) & 3) - 3, clamped to [-127, 127].
+static int ftq_ref_coset64 = 0;
+
 static void ftq_ref_decode_fold(const uint8_t* const code, const int rows, const int cols, const uint32_t high, const int8_t* const base, int8_t* const q8)
 {
 	int8_t expanded[4096];
@@ -1023,6 +1028,19 @@ static void ftq_ref_decode_fold(const uint8_t* const code, const int rows, const
 			const int col = (int)(t % strips) * 16 + 2 * (j % 8);
 			q8[(size_t)row * cols + col] = expanded[2 * k];
 			q8[(size_t)row * cols + col + 1] = expanded[2 * k + 1];
+			if (ftq_ref_coset64)
+			{
+				int c;
+				for (c = 0; c < 2; c++)
+				{
+					const int a = base[2 * ((h >> 16) & 511) + c];
+					int v = (h >> (29 + c)) & 1 ? a + a / 8 : a - a / 8;
+					if ((h >> (15 + 16 * c)) & 1)
+						v = -v;
+					v += 2 * (int)((h >> (25 + 2 * c)) & 3) - 3;
+					q8[(size_t)row * cols + col + c] = (int8_t)(v < -127 ? -127 : v > 127 ? 127 : v);
+				}
+			}
 		}
 	}
 	ccfree(lengths);
@@ -1289,7 +1307,7 @@ TEST_CASE("an ftq checkpoint with a folded table inline reads into the folded sl
 	const struct { const char* name; uint32_t flags; int folded; int broken; } tensors[] = {
 		{ "w_fold", CCV_NNC_CODEBOOK_FOLD, 1, 0 },
 		{ "w_plain", 0, 0, 0 },
-		{ "w_bad_flags", 3, -1, 0 },
+		{ "w_bad_flags", 2, -1, 0 },
 		{ "w_padding", CCV_NNC_CODEBOOK_FOLD, -1, 1 },
 		{ "w_negative_scale", 0, -1, 2 },
 	};
@@ -2072,11 +2090,16 @@ TEST_CASE("an ftq_vr checkpoint above 64 derives its high levels from the offset
 // 2048-pair reference: CPU decode, GPU int8 codes, the fused GEMV for M = 1 .. 3 (one-hot and bit for bit with onehot,
 // else within FP16 rounding of an FP64 sum) and the GEMM for M = 4, 8 and 64 equal to the GEMM on resident 8I_ROWWISE of
 // the reference codes, with and without the ANE path. Returns the number of failed checks (each printed).
+// With ftq_rate_checks_window = w > 0 (COSET64 tests), the blob has state window w and the reference codes are
+// the CPU decode's (ftq_ref_decode_fold reads 16-bit windows only), so the CPU check is moot and the GPU ones are
+// against the CPU.
+static int ftq_rate_checks_window = 0;
+
 static int ftq_fold_rate_checks(const int slot, const int8_t* const base, const int rows, const int cols, const int n, const int onehot, const uint32_t seed)
 {
 	int failures = 0;
 	const uint64_t old_flags = ccv_nnc_flags();
-	const int format = ftq_format(n) | (slot << CCV_NNC_CODEBOOK_SLOT_SHIFT);
+	const int format = ftq_format(n) | (ftq_rate_checks_window << CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_SHIFT) | (slot << CCV_NNC_CODEBOOK_SLOT_SHIFT);
 	const ccv_nnc_8i_rowwise_x_ftq_schedule_t schedule = ccv_nnc_8i_rowwise_x_ftq_schedule(format, rows, cols);
 	ccv_nnc_tensor_t* const hq = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_CPU_MEMORY, rows, cols), format), 0);
 	ccv_nnc_tensor_t* const gq = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_GPU_MEMORY, rows, cols), format), 0);
@@ -2084,7 +2107,27 @@ static int ftq_fold_rate_checks(const int slot, const int8_t* const base, const 
 	ftq_fill(hq->data.u8, size, format, rows, cols, seed);
 	ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(hq), TENSOR_LIST(gq), 0);
 	int8_t* const q8 = (int8_t*)ccmalloc((size_t)rows * cols);
-	ftq_ref_decode_fold(hq->data.u8, rows, cols, schedule.tile_bits, base, q8);
+	if (ftq_rate_checks_window)
+	{
+		// The CPU decode with every scale 1.
+		uint8_t* const copy = (uint8_t*)ccmalloc(size);
+		memcpy(copy, hq->data.u8, size);
+		int r;
+		for (r = 0; r < rows; r++)
+			((uint16_t*)(copy + schedule.scale_offset))[r] = 0x3c00;
+		uint16_t* const h = (uint16_t*)ccmalloc(sizeof(uint16_t) * rows * cols);
+		FTQ_VR_EXPECT(ccv_nnc_dequantize_8i_rowwise_x(copy, CCV_16F, CCV_TENSOR_CPU_MEMORY, size, cols, format, h, (size_t)rows * cols) == 0, "fold w%d %dx%d n%d CPU codes", ftq_rate_checks_window, rows, cols, n);
+		size_t p;
+		for (p = 0; p < (size_t)rows * cols; p++)
+		{
+			float v;
+			ccv_half_precision_to_float(h + p, &v, 1);
+			q8[p] = (int8_t)v;
+		}
+		ccfree(h);
+		ccfree(copy);
+	} else
+		ftq_ref_decode_fold(hq->data.u8, rows, cols, schedule.tile_bits, base, q8);
 	float* const scales = (float*)ccmalloc(sizeof(float) * rows);
 	ccv_half_precision_to_float((uint16_t*)(hq->data.u8 + schedule.scale_offset), scales, rows);
 	// CPU decode.
@@ -3405,6 +3448,100 @@ TEST_CASE("mps ftq and ftq_vr reject 20- and 22-bit state windows without assert
 		g->info.reserved = others[o];
 		ccv_nnc_tensor_free(g);
 	}
+}
+
+// COSET64 (CCV_NNC_CODEBOOK_FOLD | CCV_NNC_CODEBOOK_COSET64) at n72, n80 and n88 against the independent
+// reference: CPU decode, GPU int8 codes, the fused GEMV (one-hot, bit for bit), the GEMM equal to the GEMM on resident
+// 8I_ROWWISE of the reference codes; COSET64 needs FOLD, decodes otherwise than the fold, and Metal rejects it with a
+// state window.
+TEST_CASE("ftq with a coset64 folded table is exact at n72, n80 and n88, at n80 with an 18-bit window, and metal rejects a 20-bit window")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_GEMM_FORWARD, CCV_NNC_BACKEND_MPS));
+	int8_t* const base = ftq_fold_base_new(0x0c64u);
+	const int fold_slot = ccv_nnc_codebook_register_with_flags(base, 512, CCV_NNC_CODEBOOK_FOLD);
+	const int slot = ccv_nnc_codebook_register_with_flags(base, 512, CCV_NNC_CODEBOOK_FOLD | CCV_NNC_CODEBOOK_COSET64);
+	REQUIRE(slot >= 1 && fold_slot >= 1 && slot != fold_slot, "the same base registers folded and coset64 as two slots");
+	REQUIRE_EQ(ccv_nnc_codebook_flags(slot), CCV_NNC_CODEBOOK_FOLD | CCV_NNC_CODEBOOK_COSET64, "coset64 slot flags");
+	REQUIRE_EQ(ccv_nnc_codebook_register_with_flags(base, 512, CCV_NNC_CODEBOOK_COSET64), -1, "coset64 without the fold");
+	static const int rates[] = { 72, 80, 88 };
+	int i;
+	// The same code decodes otherwise with coset64 than with the fold, and the clamp is taken.
+	{
+		const int rows = 48, cols = 512;
+		const int format = ftq_format(72) | (slot << CCV_NNC_CODEBOOK_SLOT_SHIFT);
+		const ccv_nnc_8i_rowwise_x_ftq_schedule_t schedule = ccv_nnc_8i_rowwise_x_ftq_schedule(format, rows, cols);
+		ccv_nnc_tensor_t* const hq = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_CPU_MEMORY, rows, cols), format), 0);
+		ftq_fill(hq->data.u8, ccv_nnc_tensor_data_size_without_padding(hq->info), format, rows, cols, 0x6401u);
+		int8_t* const a = (int8_t*)ccmalloc((size_t)rows * cols);
+		int8_t* const b = (int8_t*)ccmalloc((size_t)rows * cols);
+		ftq_ref_decode_fold(hq->data.u8, rows, cols, schedule.tile_bits, base, a);
+		ftq_ref_coset64 = 1;
+		ftq_ref_decode_fold(hq->data.u8, rows, cols, schedule.tile_bits, base, b);
+		ftq_ref_coset64 = 0;
+		int differ = 0, at_limit = 0;
+		for (i = 0; i < rows * cols; i++)
+			differ += a[i] != b[i], at_limit += b[i] == 127 || b[i] == -127;
+		REQUIRE(differ > rows * cols / 2, "coset64 and the fold differ on %d of %d codes", differ, rows * cols);
+		REQUIRE(at_limit > 0, "some coset64 codes are clamped");
+		ccfree(b);
+		ccfree(a);
+		ccv_nnc_tensor_free(hq);
+	}
+	ftq_ref_coset64 = 1;
+	for (i = 0; i < 3; i++)
+		REQUIRE_EQ(ftq_fold_rate_checks(slot, base, 48, 512, rates[i], 1, 0x6400u + rates[i]), 0, "coset64 48x512 n%d", rates[i]);
+	for (i = 0; i < 3; i++)
+		REQUIRE_EQ(ftq_fold_rate_checks(slot, base, 1152, 2304, rates[i], 0, 0x6500u + rates[i]), 0, "coset64 1152x2304 n%d", rates[i]);
+	ftq_ref_coset64 = 0;
+	// The 18-bit window at n80: GPU int8, GEMV and GEMM against the CPU decode, which differs from L16's and the fold's.
+	{
+		const int rows = 48, cols = 512;
+		const int f16 = ftq_format(80) | (slot << CCV_NNC_CODEBOOK_SLOT_SHIFT);
+		const int f18 = f16 | (1 << CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_SHIFT);
+		const int f18_fold = ftq_format(80) | (1 << CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_SHIFT) | (fold_slot << CCV_NNC_CODEBOOK_SLOT_SHIFT);
+		ccv_nnc_tensor_t* const hq = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_CPU_MEMORY, rows, cols), f18), 0);
+		const size_t size = ccv_nnc_tensor_data_size_without_padding(hq->info);
+		ftq_fill(hq->data.u8, size, f18, rows, cols, 0x6403u);
+		uint16_t* o[3];
+		const int fs[3] = { f18, f16, f18_fold };
+		int j;
+		for (j = 0; j < 3; j++)
+		{
+			o[j] = (uint16_t*)ccmalloc(sizeof(uint16_t) * rows * cols);
+			REQUIRE_EQ(ccv_nnc_dequantize_8i_rowwise_x(hq->data.u8, CCV_16F, CCV_TENSOR_CPU_MEMORY, size, cols, fs[j], o[j], (size_t)rows * cols), 0, "CPU decode %d", j);
+		}
+		REQUIRE(memcmp(o[0], o[1], sizeof(uint16_t) * rows * cols) != 0, "coset64 L18 and L16 differ");
+		REQUIRE(memcmp(o[0], o[2], sizeof(uint16_t) * rows * cols) != 0, "coset64 L18 and fold L18 differ");
+		for (j = 0; j < 3; j++)
+			ccfree(o[j]);
+		ccv_nnc_tensor_free(hq);
+		ftq_rate_checks_window = 1;
+		REQUIRE_EQ(ftq_fold_rate_checks(slot, base, 48, 512, 80, 1, 0x6480u), 0, "coset64 L18 48x512 n80");
+		REQUIRE_EQ(ftq_fold_rate_checks(slot, base, 1152, 2304, 80, 0, 0x6481u), 0, "coset64 L18 1152x2304 n80");
+		ftq_rate_checks_window = 0;
+	}
+	// A 20-bit state window (w = 2) with coset64: GEMV and GEMM are rejected on Metal, without asserting.
+	{
+		const int rows = 48, cols = 512;
+		const int format = ftq_format(72) | (2 << CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_SHIFT) | (slot << CCV_NNC_CODEBOOK_SLOT_SHIFT);
+		ccv_nnc_tensor_t* const hq = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_CPU_MEMORY, rows, cols), format), 0);
+		ftq_fill(hq->data.u8, ccv_nnc_tensor_data_size_without_padding(hq->info), format, rows, cols, 0x6402u);
+		ccv_nnc_tensor_t* const gq = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_GPU_MEMORY, rows, cols), format), 0);
+		ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(hq), TENSOR_LIST(gq), 0);
+		static const int ms[] = { 1, 64 };
+		int mi;
+		for (mi = 0; mi < 2; mi++)
+		{
+			ccv_nnc_tensor_t* const ga = ccv_nnc_tensor_new(0, ftq_params(CCV_TENSOR_GPU_MEMORY, ms[mi], cols), 0);
+			ccv_nnc_tensor_t* const gb = ccv_nnc_tensor_new(0, ftq_params(CCV_TENSOR_GPU_MEMORY, ms[mi], rows), 0);
+			REQUIRE_EQ(ccv_nnc_cmd_exec(CMD_GEMM_FORWARD(NO_TRANSPOSE, TRANSPOSE(0, 1)), ccv_nnc_no_hint, 0, TENSOR_LIST(ga, gq), TENSOR_LIST(gb), 0), CCV_NNC_EXEC_INVALID, "coset64 with a 20-bit window, M=%d, is rejected", ms[mi]);
+			ccv_nnc_tensor_free(gb);
+			ccv_nnc_tensor_free(ga);
+		}
+		ccv_nnc_tensor_free(gq);
+		ccv_nnc_tensor_free(hq);
+	}
+	ccfree(base);
 }
 
 #endif

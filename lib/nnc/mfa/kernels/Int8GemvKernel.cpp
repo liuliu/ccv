@@ -1156,11 +1156,12 @@ static const char* const ftq_gemv_accumulate =
 // prefix at the start of the blob (bound again as a constant buffer at buffer(6)); n_r = 2 (prefix[tr + 1] -
 // prefix[tr]) / tiles_per_row is uniform in the threadgroup, which switches once to the static-rate loop at n_r for
 // every level of the mask (bit i is n = 8 + 2 i, derived from the prefix on the host).
-static void append_ftq_kernel(std::string& shader, const uint32_t format, const uint32_t mrows, const bool fusedBias, const uint32_t log2Entries = 9, const bool externalTable = false, const bool fold = false, const uint64_t levelMask = 0)
+static void append_ftq_kernel(std::string& shader, const uint32_t format, const uint32_t mrows, const bool fusedBias, const uint32_t log2Entries = 9, const bool externalTable = false, const bool fold = false, const uint64_t levelMask = 0, const uint8_t tileConfig = 0)
 {
   const bool vr = is_ftq_vr(format);
+  const bool coset64 = tmcq_codebook_coset64(format);
   const uint32_t n = vr ? 0 : 8 + 2 * ((format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK) - CCV_NNC_QX_8I_ROWWISE_FTQ_BLOCK_FIRST);
-  const uint32_t S = int8GemvTMCQSIMDGroups(mrows);
+  const uint32_t S = tileConfig == 1 ? 24 : (tileConfig == 2 ? 12 : int8GemvTMCQSIMDGroups(mrows));
   shader += R"(
 #include <metal_stdlib>
 using namespace metal;
@@ -1170,7 +1171,99 @@ using namespace metal;
   shader += ccv_nnc_mfa_tmcq_w1_helpers;
   // The state window (bits 26 - 27 of the format): w = 0 generates the source as before.
   const uint32_t window = ftq_window(format);
-  shader += ccv_nnc_mfa_ftq_w1_source(log2Entries, fold, window);
+  {
+    std::string lookup = ccv_nnc_mfa_ftq_w1_source(log2Entries, fold, window);
+    // COSET64: the folded lookup rewritten.
+    if (coset64)
+      ftq_coset64_rewrite_w1(lookup, window);
+    shader += lookup;
+  }
+  if (coset64 && !vr && mrows == 1) {
+    shader += R"(
+kernel void int8_gemv(
+  device const uchar *src0 [[buffer(0)]],
+  device const real *src1 [[buffer(1)]],
+  device real *dst [[buffer(2)]],
+  device const real *scales [[buffer(3)]],
+)";
+    if (fusedBias) {
+      shader += R"(
+  device const real *bias [[buffer(4)]],
+)";
+    }
+    shader += R"(
+  device const uint4 *codebook [[buffer(5)]],
+  uint tgpig [[threadgroup_position_in_grid]],
+  uint sgitg [[simdgroup_index_in_threadgroup]],
+  uint tiisg [[thread_index_in_simdgroup]]
+) {
+  constexpr uint ROWS = )";
+    shader += std::to_string(kInt8GemvTMCQRowsPerThreadgroup);
+    shader += ";\n  constexpr uint S = " + std::to_string(S) + ";\n";
+    shader += "  constexpr uint STREAMS = 2u * S;\n"
+      "  constexpr uint N = " + std::to_string(n) + "u;\n"
+      "  constexpr uint W = N / 2u;\n"
+      "  const uint rb = tgpig * ROWS;\n"
+      "  const uint r = tiisg & 15u;\n"
+      "  const uint stream = sgitg * 2u + (tiisg >> 4);\n"
+      "  const uint tiles_per_row = ncols >> 4;\n"
+      "  device const uint* code = reinterpret_cast<device const uint*>(src0);\n"
+      "  threadgroup float partials[S * 16];\n"
+      "  threadgroup uint4 tmcq_tg_u4[256];\n"
+      "  for (uint i = sgitg * 32u + tiisg; i < 256u; i += S * 32u)\n"
+      "    tmcq_tg_u4[i] = codebook[" + std::to_string(CCV_NNC_MFA_COSET64_H4_512_OFFSET / 16u) + "u + i];\n"
+      "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+      "  threadgroup const half4* tmcq_h4 = reinterpret_cast<threadgroup const half4*>(tmcq_tg_u4);\n"
+      "  device const uint* row_code = code + (ulong)(rb >> 4) * tiles_per_row * W;\n"
+      "  device const real4* y4 = (device const real4*)src1;\n";
+    const std::string L = std::to_string(16 + 2 * window) + "u";
+    if (n >= 16)
+      shader += "  const uint lane_bit = (r == 0u ? 16u * N : r * N) + (N >> 3) - " + L + ";\n";
+    else
+      shader += "  const uint lane_raw = r * N + (N >> 3) + 16u * N - " + L + ";\n"
+        "  const uint lane_bit = lane_raw >= 16u * N ? lane_raw - 16u * N : lane_raw;\n";
+    shader += "  const uint o0 = lane_bit >> 5;\n"
+      "  const uint o1 = o0 + 1u == W ? 0u : o0 + 1u;\n"
+      "  const uint o2 = o1 + 1u == W ? 0u : o1 + 1u;\n";
+    if (n > 48)
+      shader += "  const uint o3 = o2 + 1u == W ? 0u : o2 + 1u;\n";
+    shader += "  const uint sh = lane_bit & 31u;\n"
+      "  float acc = 0.0f;\n"
+      "  for (uint tc = stream; tc < tiles_per_row; tc += STREAMS) {\n"
+      "    device const uint* t = row_code + tc * W;\n";
+    if (n > 48)
+      shader += "    const uint w0 = t[o0], w1 = t[o1], w2 = t[o2], w3 = t[o3];\n";
+    else
+      shader += "    const uint w0 = t[o0], w1 = t[o1], w2 = t[o2];\n";
+    shader += "    const real4 yv0 = y4[tc * 4u + 0u];\n"
+      "    const real4 yv1 = y4[tc * 4u + 1u];\n"
+      "    const real4 yv2 = y4[tc * 4u + 2u];\n"
+      "    const real4 yv3 = y4[tc * 4u + 3u];\n"
+      "    const uint f0 = uint(as_type<ulong>(uint2(w0, w1)) >> sh);\n"
+      "    const uint f1 = uint(as_type<ulong>(uint2(w1, w2)) >> sh);\n";
+    if (n > 48)
+      shader += "    const uint f2 = uint(as_type<ulong>(uint2(w2, w3)) >> sh);\n";
+    else
+      shader += "    const uint f2 = 0u;\n";
+    shader += "    acc += ftq_dot_lane_r<N>(f0, f1, f2, yv0, yv1, yv2, yv3, tmcq_h4);\n"
+      "  }\n"
+      "  const float value = acc + simd_shuffle_xor(acc, 16);\n"
+      "  if (tiisg < 16)\n"
+      "    partials[sgitg * 16u + r] = value;\n"
+      "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+      "  const uint row = rb + r;\n"
+      "  if (sgitg == 0 && tiisg < 16 && row < nrows) {\n"
+      "    float total = 0.0f;\n"
+      "    for (uint s = 0; s < S; s++)\n"
+      "      total += partials[s * 16u + r];\n"
+      "    total *= (float)scales[row];\n";
+    if (fusedBias)
+      shader += "    total += (float)bias[row];\n";
+    shader += "    dst[row] = (real)total;\n"
+      "  }\n"
+      "}\n";
+    return;
+  }
   shader += R"(
 kernel void int8_gemv(
   device const uchar *src0 [[buffer(0)]],
@@ -1288,6 +1381,8 @@ kernel void int8_gemv(
   }
 }
 )";
+  if (coset64)
+    ftq_coset64_rewrite_w1_body(shader);
 }
 }
 
@@ -1297,6 +1392,7 @@ Int8GemvKernel::Int8GemvKernel(Int8GemvKernelDescriptor descriptor, MTL::Device*
   batched = descriptor.batched;
   format = descriptor.format;
   levelMask = descriptor.levelMask;
+  tileConfig = descriptor.tileConfig;
   memoryPrecision = descriptor.memoryPrecision;
   CCV_NNC_MFA_PRECONDITION(!batched || !fusedBias);
   CCV_NNC_MFA_PRECONDITION(mrows <= 3 || format == 0 || format == CCV_NNC_QX_8I_ROWWISE_Q5_K || format == CCV_NNC_QX_8I_ROWWISE_Q6_K);
@@ -1342,7 +1438,7 @@ std::string Int8GemvKernel::createSource() const noexcept {
     const uint32_t log2 = tmcq_codebook_log2(format);
     CCV_NNC_MFA_PRECONDITION(log2 == 0 || (log2 >= 9 && log2 <= 11));
     CCV_NNC_MFA_PRECONDITION(!tmcq_codebook_fold(format) || log2 == 9);
-    append_ftq_kernel(shader, format, mrows, fusedBias, log2 ? log2 : 9, log2 != 0, tmcq_codebook_fold(format), levelMask);
+    append_ftq_kernel(shader, format, mrows, fusedBias, log2 ? log2 : 9, log2 != 0, tmcq_codebook_fold(format), levelMask, tileConfig);
     return shader;
   }
   if (format != 0) {

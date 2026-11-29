@@ -2591,4 +2591,182 @@ TEST_CASE("mps moe weights streaming stages ftq banks with an 18-bit window like
 	streaming_ftq_window_case(CCV_16F, &folded, rates, 1, 1, __case_result__);
 }
 
+// COSET64: the folded table's base registered with CCV_NNC_CODEBOOK_FOLD | CCV_NNC_CODEBOOK_COSET64, so the
+// same bytes decode otherwise than with ftq_folded_table.
+static ftq_table_t ftq_coset64_table(void)
+{
+	static ftq_table_t t;
+	if (t.slot)
+		return t;
+	int8_t* const base = (int8_t*)ccmalloc(1024);
+	uint32_t seed = 0xf01dedu;
+	int i;
+	for (i = 0; i < 1024; i++)
+		base[i] = (int8_t)(rng_next(&seed) % 128);
+	t.slot = ccv_nnc_codebook_register_with_flags(base, 512, CCV_NNC_CODEBOOK_FOLD | CCV_NNC_CODEBOOK_COSET64);
+	ccfree(base);
+	return t;
+}
+
+// The segmented GEMV of one-hot activations (1 at column c of every routed row): every output is its row's code in
+// column c (the CPU decode) times the row scale, rounded to the io type once, bit for bit. Returns the mismatches.
+static int ftq_gemv_onehot_mismatches(const int datatype, const routing_t* const r, const int k, const int n_rows, ccv_nnc_tensor_t* const gq, ccv_nnc_tensor_t* const hq, const int c)
+{
+	float* const a = (float*)cccalloc((size_t)r->rows * k, sizeof(float));
+	float* const out = (float*)ccmalloc(sizeof(float) * r->rows * n_rows);
+	int i, j, mismatches = -1;
+	for (i = 0; i < r->rows; i++)
+		a[(size_t)i * k + c] = 1;
+	if (run_segmented_gemm(datatype, r, a, k, n_rows, gq, 0, 0, out) == CCV_NNC_EXEC_SUCCESS)
+	{
+		ftq_ref_t ref = ftq_ref_new(hq);
+		mismatches = 0;
+		for (i = 0; i < r->rows; i++)
+			for (j = 0; j < n_rows; j++)
+			{
+				const int x = r->row_expert[i];
+				float want = (float)ftq_ref_row(&ref, x, j)[c] * ftq_ref_scale(&ref, x, j);
+				io_round(datatype, &want, 1);
+				if (memcmp(&want, out + (size_t)i * n_rows + j, sizeof(float)) != 0)
+				{
+					if (mismatches < 4)
+						printf("  one-hot mismatch row %d col %d (c %d): %.9g vs %.9g\n", i, j, c, out[(size_t)i * n_rows + j], want);
+					mismatches++;
+				}
+			}
+		ftq_ref_free(&ref);
+	}
+	ccfree(out);
+	ccfree(a);
+	return mismatches;
+}
+
+TEST_CASE("mps ftq with a coset64 table matches the cpu decode at n72, n80 and n88 and at n80 with an 18-bit window on the selected decode, gemv, swiglu and fused prefill paths")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_SWIGLU_FORWARD, CCV_NNC_BACKEND_MPS) && ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_GEMM_FORWARD, CCV_NNC_BACKEND_MPS));
+	const ftq_table_t coset = ftq_coset64_table(), folded = ftq_folded_table();
+	REQUIRE(coset.slot > 0 && folded.slot > 0 && coset.slot != folded.slot, "the coset64 and folded tables register as two slots");
+	REQUIRE_EQ(ccv_nnc_codebook_flags(coset.slot), CCV_NNC_CODEBOOK_FOLD | CCV_NNC_CODEBOOK_COSET64, "coset64 slot flags");
+	// (rate, state window): L16 at n72, n80 and n88, L18 at n80.
+	static const int rates[][2] = { { 72, 0 }, { 80, 0 }, { 88, 0 }, { 80, 1 } };
+	static const int ks[] = { 1152, 2304 };
+	routing_t gemv = routing_of(4, small_gemv_indices, small_gemv_counts);
+	routing_t direct = routing_of(5, small_w8a8_indices, (const int[]){ 3, 3, 0, 2, 3 });
+	static const int prefill_counts[] = { 30, 41, 0, 25, 33 };
+	routing_t w8a8 = routing_of(5, small_w8a8_indices, prefill_counts);
+	static const int long_counts[] = { 64, 65, 0, 97, 33 };
+	routing_t prefill[2] = { routing_of(5, small_w8a8_indices, prefill_counts), routing_of(5, small_w8a8_indices, long_counts) };
+	const int na = ccv_nnc_mfa_has_neural_accelerators(ccv_nnc_default_mfa_context());
+	int ri, d, ki, ci, ro, fused = 0;
+	for (ri = 0; ri < 4; ri++)
+		for (d = 0; d < 2; d++)
+		{
+			const int n = rates[ri][0], w = rates[ri][1];
+			const int datatype = d ? CCV_32F : CCV_16F;
+			const uint32_t seed = 0xc064000u + n * 131 + d * 7 + w * 1009;
+			for (ki = 0; ki < 2; ki++)
+			{
+				const int k = ks[ki];
+				// The selected-expert int8 decode, bit for bit.
+				REQUIRE_EQ(selected_decode_window_case(datatype, k, n, w, &coset, seed + ki), 0, "coset64 selected decode %s K=%d n%d w%d", dtype_name(datatype), k, n, w);
+				ccv_nnc_tensor_t* hq;
+				ccv_nnc_tensor_t* const gq = ftq_weight_window_new(datatype, 6, 48, k, n, w, &coset, seed + 10 + ki, &hq);
+				// The same bytes decode otherwise with the fold.
+				{
+					int8_t* const a = (int8_t*)ccmalloc((size_t)6 * 48 * k);
+					int8_t* const b = (int8_t*)ccmalloc((size_t)6 * 48 * k);
+					ftq_cpu_codes(hq->data.u8, hq->info.reserved, 6 * 48, k, a);
+					ftq_cpu_codes(hq->data.u8, ccv_nnc_codebook_with_slot(hq->info.reserved, folded.slot), 6 * 48, k, b);
+					REQUIRE(memcmp(a, b, (size_t)6 * 48 * k) != 0, "coset64 and the fold decode the same bytes otherwise");
+					if (w)
+					{
+						ftq_cpu_codes(hq->data.u8, hq->info.reserved & ~CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_MASK, 6 * 48, k, b);
+						REQUIRE(memcmp(a, b, (size_t)6 * 48 * k) != 0, "coset64 L18 and L16 decode the same bytes otherwise");
+					}
+					ccfree(b);
+					ccfree(a);
+				}
+				// The segmented GEMV (one row per bin): one-hot columns over two tiles and the last, bit for bit; random
+				// activations within the reference's tolerance; the W8A8 path too.
+				static const int cs[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 30, 31, 577, 1150, 1151 };
+				for (ci = 0; ci < (int)(sizeof(cs) / sizeof(cs[0])); ci++)
+					REQUIRE_EQ(ftq_gemv_onehot_mismatches(datatype, &gemv, k, 48, gq, hq, cs[ci]), 0, "coset64 segmented GEMV one-hot %s K=%d n%d w%d column %d", dtype_name(datatype), k, n, w, cs[ci]);
+				double worst = 0;
+				REQUIRE_EQ(gemm_case(datatype, 6, 48, k, n, &coset, &gemv, 0, 0, seed, gq, hq, &worst), 0, "coset64 segmented GEMV %s K=%d n%d w%d (worst %.3g)", dtype_name(datatype), k, n, w, worst);
+				if (na || datatype == CCV_32F)
+					REQUIRE_EQ(gemm_case(datatype, 6, 48, k, n, &coset, &w8a8, 1, 0, seed + 1, gq, hq, &worst), 0, "coset64 segmented W8A8 GEMM %s K=%d n%d w%d (worst %.3g)", dtype_name(datatype), k, n, w, worst);
+				ccv_nnc_tensor_free(gq);
+				ccv_nnc_tensor_free(hq);
+				// The segmented SwiGLU GEMVs and the packed SwiGLU against two FP32 GEMVs.
+				ccv_nnc_tensor_t* gate_host;
+				ccv_nnc_tensor_t* up_host;
+				ccv_nnc_tensor_t* gate32_host;
+				ccv_nnc_tensor_t* up32_host;
+				ccv_nnc_tensor_t* const gate = ftq_weight_window_new(datatype, 6, 48, k, n, w, &coset, seed + 20 + ki, &gate_host);
+				ccv_nnc_tensor_t* const up = ftq_weight_window_new(datatype, 6, 48, k, n, w, &coset, seed + 30 + ki, &up_host);
+				ccv_nnc_tensor_t* const gate32 = ftq_weight_window_new(CCV_32F, 6, 48, k, n, w, &coset, seed + 20 + ki, &gate32_host);
+				ccv_nnc_tensor_t* const up32 = ftq_weight_window_new(CCV_32F, 6, 48, k, n, w, &coset, seed + 30 + ki, &up32_host);
+				REQUIRE_EQ(swiglu_case(datatype, gemv.rows, &gemv, 0, 0, seed + 2, gate, gate_host, up, up_host, &worst), 0, "coset64 segmented SwiGLU GEMVs %s K=%d n%d w%d (worst %.3g)", dtype_name(datatype), k, n, w, worst);
+				REQUIRE_EQ(swiglu_case(datatype, direct.rows, &direct, 0, 0, seed + 3, gate, gate_host, up, up_host, &worst), 0, "coset64 segmented SwiGLU GEMVs, 3 rows per bin, %s K=%d n%d w%d (worst %.3g)", dtype_name(datatype), k, n, w, worst);
+				float fworst;
+				int flips;
+				REQUIRE_EQ(ftq_swiglu_gemv_mismatches(datatype, &gemv, gemv.rows, k, 48, gate, up, gate32, up32, seed + 4, &fworst, &flips), 0, "coset64 packed SwiGLU %s K=%d n%d w%d should match the GEMVs (worst %.3g)", dtype_name(datatype), k, n, w, fworst);
+				REQUIRE_EQ(ftq_swiglu_gemv_mismatches(datatype, &direct, direct.rows, k, 48, gate, up, gate32, up32, seed + 5, &fworst, &flips), 0, "coset64 packed SwiGLU, 3 rows per bin, %s K=%d n%d w%d should match the GEMVs (worst %.3g)", dtype_name(datatype), k, n, w, fworst);
+				ccv_nnc_tensor_free(up32);
+				ccv_nnc_tensor_free(up32_host);
+				ccv_nnc_tensor_free(gate32);
+				ccv_nnc_tensor_free(gate32_host);
+				ccv_nnc_tensor_free(up);
+				ccv_nnc_tensor_free(up_host);
+				ccv_nnc_tensor_free(gate);
+				ccv_nnc_tensor_free(gate_host);
+			}
+			// The fused register prefill, 32- and 64-row tiles, against the W8A8 kernel on the CPU decode, bit for bit.
+			if (na)
+			{
+				const int n_rows = 128, k = 1152;
+				ccv_nnc_tensor_t* gate_host;
+				ccv_nnc_tensor_t* up_host;
+				ccv_nnc_tensor_t* const gate = ftq_weight_window_new(datatype, 6, n_rows, k, n, w, &coset, seed + 40, &gate_host);
+				ccv_nnc_tensor_t* const up = ftq_weight_window_new(datatype, 6, n_rows, k, n, w, &coset, seed + 41, &up_host);
+				ccv_nnc_tensor_t* const gate_expanded = ftq_cpu_expanded_new(datatype, gate_host);
+				ccv_nnc_tensor_t* const up_expanded = ftq_cpu_expanded_new(datatype, up_host);
+				for (ro = 0; ro < 2; ro++)
+				{
+					REQUIRE(ftq_fuses(gate, &prefill[ro], n_rows, k), "coset64 n%d w%d routing %d should take the fused tile path", n, w, ro);
+					fused++;
+					REQUIRE_EQ(fused_gemm_mismatches(datatype, &prefill[ro], k, n_rows, gate, gate_expanded, seed + 42 + ro), 0, "fused coset64 segmented GEMM %s n%d w%d routing %d should equal the W8A8 GEMM on the CPU decode", dtype_name(datatype), n, w, ro);
+					REQUIRE_EQ(fused_swiglu_mismatches(datatype, &prefill[ro], k, n_rows, gate, up, gate_expanded, up_expanded, seed + 44 + ro), 0, "fused coset64 segmented SwiGLU %s n%d w%d routing %d should equal the W8A8 SwiGLU on the CPU decode", dtype_name(datatype), n, w, ro);
+				}
+				ccv_nnc_tensor_free(up_expanded);
+				ccv_nnc_tensor_free(gate_expanded);
+				ccv_nnc_tensor_free(up);
+				ccv_nnc_tensor_free(up_host);
+				ccv_nnc_tensor_free(gate);
+				ccv_nnc_tensor_free(gate_host);
+			}
+		}
+	REQUIRE(!na || fused == 16, "%d fused coset64 configurations", fused);
+	// With a 20-bit state window (w = 2), coset64 is rejected on Metal without asserting.
+	{
+		ccv_nnc_tensor_t* hq;
+		ccv_nnc_tensor_t* const gq = ftq_weight_window_new(CCV_16F, 6, 48, 1152, 72, 2, &coset, 0xc0640ffu, &hq);
+		float* const a = activations_new(CCV_16F, w8a8.rows, 1152, 0xc0641u);
+		float* const route = route_weights_new(CCV_16F, w8a8.rows);
+		REQUIRE_EQ(run_segmented_gemm(CCV_16F, &gemv, a, 1152, 48, gq, 0, 0, 0), CCV_NNC_EXEC_INVALID, "coset64 L20 segmented GEMV is rejected");
+		REQUIRE_EQ(run_segmented_gemm(CCV_16F, &w8a8, a, 1152, 48, gq, 0, 0, 0), CCV_NNC_EXEC_INVALID, "coset64 L20 segmented GEMM is rejected");
+		REQUIRE_EQ(run_segmented_swiglu(CCV_16F, &gemv, a, gemv.rows, route, 1152, 48, gq, gq, 0, 0), CCV_NNC_EXEC_INVALID, "coset64 L20 segmented SwiGLU GEMV is rejected");
+		REQUIRE_EQ(run_segmented_swiglu(CCV_16F, &w8a8, a, w8a8.rows, route, 1152, 48, gq, gq, 0, 0), CCV_NNC_EXEC_INVALID, "coset64 L20 segmented SwiGLU is rejected");
+		ccfree(route);
+		ccfree(a);
+		ccv_nnc_tensor_free(gq);
+		ccv_nnc_tensor_free(hq);
+	}
+	routing_free(&prefill[1]);
+	routing_free(&prefill[0]);
+	routing_free(&w8a8);
+	routing_free(&direct);
+	routing_free(&gemv);
+}
+
 #include "case_main.h"

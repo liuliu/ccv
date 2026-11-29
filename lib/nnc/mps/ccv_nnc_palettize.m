@@ -109,7 +109,9 @@ static uint32_t _ccv_nnc_mps_codebook_format(ccv_nnc_mfa_context_t* const contex
 	const int fold = !!(ccv_nnc_codebook_flags(slot) & CCV_NNC_CODEBOOK_FOLD);
 	assert((!fold || ccv_nnc_8i_rowwise_x_is_ftq_any(format)) && "folded codebooks exist for FTQ only");
 	// A quadrant-folded table is bit 24 of the MFA format (CCV_NNC_MFA_CODEBOOK_FOLD).
-	return (kernel & ~(uint32_t)CCV_NNC_CODEBOOK_SLOT_MASK) | ((uint32_t)ccv_nnc_codebook_log2_entries(entries) << 16) | (fold ? 1u << 24 : 0);
+	// COSET64 is bit 25 (CCV_NNC_MFA_CODEBOOK_COSET64).
+	const int coset64 = !!(ccv_nnc_codebook_flags(slot) & CCV_NNC_CODEBOOK_COSET64);
+	return (kernel & ~(uint32_t)CCV_NNC_CODEBOOK_SLOT_MASK) | ((uint32_t)ccv_nnc_codebook_log2_entries(entries) << 16) | (fold ? 1u << 24 : 0) | (coset64 ? 1u << 25 : 0);
 }
 
 void ccv_nnc_mps_dequantize_8i_rowwise_x(const void* input, const int datatype, const size_t input_length, const size_t row_length, const int format, void* output, const size_t output_length, void* const command_buffer)

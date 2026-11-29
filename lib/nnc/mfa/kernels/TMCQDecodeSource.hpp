@@ -582,6 +582,10 @@ static inline bool tmcq_codebook_fold(const uint32_t format)
   return (format & CCV_NNC_MFA_CODEBOOK_FOLD) != 0;
 }
 
+// Bit 25 of an FTQ format, with bit 24 and window 0 or 1 only: COSET64 on the folded base (CCV_NNC_CODEBOOK_COSET64;
+// ftq_coset64_rewrite_* at the end of this file).
+#define CCV_NNC_MFA_CODEBOOK_COSET64 (1u << 25)
+
 // Bits 26 - 27 of an FTQ format: the state window w (CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_SHIFT, an L = 16 + 2 w bit
 // window), where the tensor's reserved field has it (ccv_nnc_8i_rowwise_x_kernel_format keeps it). The Metal FTQ
 // kernels take w = 0 and w = 1 (tmcq_codebook_format_ok); the window is in the format, so in every pipeline key, and
@@ -677,6 +681,8 @@ static inline bool tmcq_codebook_format_ok(const uint32_t format_with_window, co
   const uint32_t log2 = tmcq_codebook_log2(format);
   if (log2 != 0 && (log2 < 9 || log2 > 11))
     return false;
+  if (format & CCV_NNC_MFA_CODEBOOK_COSET64)
+    return ftq && log2 == 9 && (format & ~(0xffu | 0xff0000u | CCV_NNC_MFA_CODEBOOK_COSET64)) == CCV_NNC_MFA_CODEBOOK_FOLD;
   if (tmcq_codebook_fold(format))
     return ftq && log2 == 9 && (format & ~(0xffu | 0xff0000u | CCV_NNC_MFA_CODEBOOK_FOLD)) == 0;
   return (format & ~(0xffu | 0xff0000u)) == 0;
@@ -816,6 +822,175 @@ static inline void ftq_fold_rewrite_w3(std::string& shader, const uint32_t simdg
       indent + "decode_weight_tiles(b, B, tables, k, origin);\n" +
       indent + "register_tile a[2];\n" +
       indent + "load_activation_tiles<full_rows>(a, A + k, rows, origin);\n");
+}
+
+// COSET64 (CCV_NNC_MFA_CODEBOOK_COSET64): the folded lookups of ccv_nnc_mfa_ftq_w1_source and
+// ccv_nnc_mfa_ftq_w3_source, generated with fold (window 0 or 1: the window rewrites leave the lookup as it is), rewritten to scale base pair a = (h >> 16) & 511 by
+// bits 29 / 30 (a +- (a >> 3)), sign it by bits 15 / 31 as the fold, add 2 ((h >> 25) & 3) - 3 / 2 ((h >> 27) & 3) - 3
+// and clamp to [-127, 127], as the CPU decode. Every other source stays as generated.
+static inline bool tmcq_codebook_coset64(const uint32_t format)
+{
+  return (format & CCV_NNC_MFA_CODEBOOK_COSET64) != 0;
+}
+
+// Byte offsets of the precomputed COSET64 tables appended to the codebook buffer (ccv_nnc_mfa_codebook.cpp).
+static constexpr uint32_t CCV_NNC_MFA_COSET64_STATE_OFFSET = 0x001000u;
+static constexpr uint32_t CCV_NNC_MFA_COSET64_FOLD15_OFFSET = 0x021000u;
+static constexpr uint32_t CCV_NNC_MFA_COSET64_GS16_OFFSET = 0x031000u;
+static constexpr uint32_t CCV_NNC_MFA_COSET64_H4_512_OFFSET = 0x051000u;
+
+// COSET64 GEMV decode helpers: 4 KB pre-scaled half4[512] TG table (1 TG load/pair, zero offset-table loads) +
+// vectorized 2-pair inline decode-and-dot (ftq_dot_lane_r) with half4 FMA offset & clamp in the TG load shadow.
+static inline void ftq_coset64_rewrite_w1(std::string& shader, const uint32_t window = 0)
+{
+  const std::string state_extract = window == 0 ?
+    "    const uint sub = k & 31u;\n"
+    "    const uint state = (sub <= 16u ? (f[k >> 5] >> sub) : uint(as_type<ulong>(uint2(f[k >> 5], f[(k >> 5) + 1u])) >> sub)) & 0xffffu;\n" :
+    "    const uint sub = k & 31u;\n"
+    "    const uint s = (sub <= 14u ? (f[k >> 5] >> sub) : uint(as_type<ulong>(uint2(f[k >> 5], f[(k >> 5) + 1u])) >> sub)) & 0x3ffffu;\n"
+    "    const uint state = s + (s >> 16);\n";
+  const std::string state_extract_pair = window == 0 ?
+    "    const uint sub0 = k0 & 31u;\n"
+    "    const uint st0 = (sub0 <= 16u ? (f[k0 >> 5] >> sub0) : uint(as_type<ulong>(uint2(f[k0 >> 5], f[(k0 >> 5) + 1u])) >> sub0)) & 0xffffu;\n"
+    "    const uint sub1 = k1 & 31u;\n"
+    "    const uint st1 = (sub1 <= 16u ? (f[k1 >> 5] >> sub1) : uint(as_type<ulong>(uint2(f[k1 >> 5], f[(k1 >> 5) + 1u])) >> sub1)) & 0xffffu;\n" :
+    "    const uint sub0 = k0 & 31u;\n"
+    "    const uint s0 = (sub0 <= 14u ? (f[k0 >> 5] >> sub0) : uint(as_type<ulong>(uint2(f[k0 >> 5], f[(k0 >> 5) + 1u])) >> sub0)) & 0x3ffffu;\n"
+    "    const uint st0 = s0 + (s0 >> 16);\n"
+    "    const uint sub1 = k1 & 31u;\n"
+    "    const uint s1 = (sub1 <= 14u ? (f[k1 >> 5] >> sub1) : uint(as_type<ulong>(uint2(f[k1 >> 5], f[(k1 >> 5) + 1u])) >> sub1)) & 0x3ffffu;\n"
+    "    const uint st1 = s1 + (s1 >> 16);\n";
+  const size_t pos = shader.find("inline float2 ftq_lookup(");
+  CCV_NNC_MFA_PRECONDITION(pos != std::string::npos);
+  shader.erase(pos);
+  shader +=
+    "inline half2 ftq_lookup(threadgroup const half4* table, uint state)\n"
+    "{\n"
+    "  const uint h = state * 0x83DCD12Du;\n"
+    "  const half4 m = table[(h >> 16) & 511u];\n"
+    "  const half2 o = fma(half2(ushort2((h >> 25) & 3u, (h >> 27) & 3u)), 2.0h, -3.0h);\n"
+    "  const uint v = as_type<uint>(select(m.xy, m.zw, bool2(h & 0x20000000u, h & 0x40000000u))) ^ (h & 0x80008000u);\n"
+    "  return clamp(as_type<half2>(v) + o, -127.0h, 127.0h);\n"
+    "}\n"
+    "template <uint N>\n"
+    "inline void ftq_decode_lane(ulong lo, ulong hi, thread half4* q, threadgroup const half4* table)\n"
+    "{\n"
+    "  const uint f[3] = { uint(lo), uint(lo >> 32), uint(hi >> 32) };\n"
+    "  half2 c[8];\n"
+    "  #pragma clang loop unroll(full)\n"
+    "  for (uint i = 0; i < 8u; i++) {\n"
+    "    const uint k = (((i + 1u) * N) >> 3) - (N >> 3);\n" + state_extract +
+    "    c[i] = ftq_lookup(table, state);\n"
+    "  }\n"
+    "  q[0] = half4(c[0], c[1]);\n"
+    "  q[1] = half4(c[2], c[3]);\n"
+    "  q[2] = half4(c[4], c[5]);\n"
+    "  q[3] = half4(c[6], c[7]);\n"
+    "}\n"
+    "template <uint N, typename Y4>\n"
+    "inline float ftq_dot_lane_r(uint f0, uint f1, uint f2, Y4 yv0, Y4 yv1, Y4 yv2, Y4 yv3, threadgroup const half4* table)\n"
+    "{\n"
+    "  const uint f[3] = { f0, f1, f2 };\n"
+    "  const Y4 yv[4] = { yv0, yv1, yv2, yv3 };\n"
+    "  float acc = 0.0f;\n"
+    "  #pragma clang loop unroll(full)\n"
+    "  for (uint j = 0; j < 4u; j++) {\n"
+    "    const uint k0 = (((2u * j + 1u) * N) >> 3) - (N >> 3);\n"
+    "    const uint k1 = (((2u * j + 2u) * N) >> 3) - (N >> 3);\n" + state_extract_pair +
+    "    const uint h0 = st0 * 0x83DCD12Du;\n"
+    "    const uint h1 = st1 * 0x83DCD12Du;\n"
+    "    const half4 m0 = table[(h0 >> 16) & 511u];\n"
+    "    const half4 m1 = table[(h1 >> 16) & 511u];\n"
+    "    const half4 o = fma(half4(ushort4((h0 >> 25) & 3u, (h0 >> 27) & 3u, (h1 >> 25) & 3u, (h1 >> 27) & 3u)), 2.0h, -3.0h);\n"
+    "    const uint v0 = as_type<uint>(select(m0.xy, m0.zw, bool2(h0 & 0x20000000u, h0 & 0x40000000u))) ^ (h0 & 0x80008000u);\n"
+    "    const uint v1 = as_type<uint>(select(m1.xy, m1.zw, bool2(h1 & 0x20000000u, h1 & 0x40000000u))) ^ (h1 & 0x80008000u);\n"
+    "    const half4 q = clamp(as_type<half4>(uint2(v0, v1)) + o, -127.0h, 127.0h);\n"
+    "    acc += dot(float4(q), float4(yv[j]));\n"
+    "  }\n"
+    "  return acc;\n"
+    "}\n";
+}
+
+// Rewrites the generic w1 kernel body (VR / M > 1 dense GEMV) to use the 16-byte aligned 4 KB TG half4[512] table.
+static inline void ftq_coset64_rewrite_w1_body(std::string& shader)
+{
+  tmcq_codebook_replace(shader, "tmcq_funnel(w0, w1, sh)", "uint(as_type<ulong>(uint2(w0, w1)) >> sh)");
+  tmcq_codebook_replace(shader, "tmcq_funnel(w1, w2, sh)", "uint(as_type<ulong>(uint2(w1, w2)) >> sh)");
+  tmcq_codebook_replace(shader, "tmcq_funnel(w2, w3, sh)", "uint(as_type<ulong>(uint2(w2, w3)) >> sh)");
+  tmcq_codebook_replace(shader, "    float4 qa[4];\n", "    half4 qa[4];\n");
+  tmcq_codebook_replace(shader, "dot(qa[0],", "dot(float4(qa[0]),");
+  tmcq_codebook_replace(shader, "dot(qa[1],", "dot(float4(qa[1]),");
+  tmcq_codebook_replace(shader, "dot(qa[2],", "dot(float4(qa[2]),");
+  tmcq_codebook_replace(shader, "dot(qa[3],", "dot(float4(qa[3]),");
+  ftq_window_replace_one(shader,
+    "  threadgroup half2 tmcq_tg[ftq_entries];\n\n"
+    "  for (uint i = sgitg * 32u + tiisg; i < ftq_entries / 4u; i += S * 32u)\n"
+    "    reinterpret_cast<threadgroup uint4*>(tmcq_tg)[i] = codebook[i];\n",
+    "  threadgroup uint4 tmcq_tg_u4[256];\n"
+    "  for (uint i = sgitg * 32u + tiisg; i < 256u; i += S * 32u)\n"
+    "    tmcq_tg_u4[i] = codebook[(" + std::to_string(CCV_NNC_MFA_COSET64_H4_512_OFFSET / 16u) + "u) + i];\n");
+  CCV_NNC_MFA_PRECONDITION(tmcq_codebook_replace(shader, "(threadgroup const half2*)tmcq_tg);", "reinterpret_cast<threadgroup const half4*>(tmcq_tg_u4));") >= 1);
+}
+
+// COSET64 fused prefill decode: device const ushort* L1-resident tables (zero TG copy / barrier).
+//   L16 (window == 0): 128 KB direct state_u16[65536] -> single load, zero hash/sign ALU.
+//   L18 (window == 1): 128 KB global-sign gs16_u16[65536] -> branchless index + batched 8-load burst + 1 sign bit.
+static inline void ftq_coset64_rewrite_w3(std::string& shader, const uint32_t window = 0)
+{
+  if (window == 0) {
+    ftq_window_replace_one(shader,
+      "inline uint ftq_w3_pair(threadgroup const ushort* table, uint state)\n"
+      "{\n"
+      "#if FTQ_W3_FOLD\n"
+      "  const uint h = state * 0x83DCD12Du;\n"
+      "  const char2 v = as_type<char2>(table[(h >> 16) & 511u]);\n"
+      "  return as_type<ushort>(char2((h & 0x8000u) ? -v.x : v.x, (h & 0x80000000u) ? -v.y : v.y));\n",
+      "inline uint ftq_w3_pair(device const ushort* table, uint state)\n"
+      "{\n"
+      "#if FTQ_W3_FOLD\n"
+      "  return table[state];\n");
+    ftq_window_replace_one(shader,
+      "inline uint4 ftq_w3_decode_row16_words(device const uint* tile, uint r, threadgroup const ushort* table)",
+      "inline uint4 ftq_w3_decode_row16_words(device const uint* tile, uint r, device const ushort* table)");
+    return;
+  }
+  ftq_window_replace_one(shader,
+    "inline uint ftq_w3_pair(threadgroup const ushort* table, uint state)",
+    "inline uint ftq_w3_pair(device const ushort* table, uint state)");
+  ftq_window_replace_one(shader,
+    "inline uint4 ftq_w3_decode_row16_words(device const uint* tile, uint r, threadgroup const ushort* table)",
+    "inline uint4 ftq_w3_decode_row16_words(device const uint* tile, uint r, device const ushort* table)");
+  ftq_window_replace_one(shader,
+    "  uint t[8];\n"
+    "  #pragma clang loop unroll(full)\n"
+    "  for (uint i = 0; i < 8u; ++i)\n"
+    "  {\n"
+    "    const uint k = (((i + 1u) * N) >> 3) - (N >> 3);\n"
+    "    const uint sub = k & 31u;\n"
+    "    const uint s = (sub <= 14u ? (f[k >> 5] >> sub) : N > 24u ? uint(as_type<ulong>(uint2(f[k >> 5], f[(k >> 5) + 1u])) >> sub) : ((f[k >> 5] >> sub) | (f[(k >> 5) + 1u] << (32u - sub)))) & 0x3ffffu;\n"
+    "    const uint state = s + (s >> 16);\n"
+    "    t[i] = ftq_w3_pair(table, state);\n"
+    "  }\n",
+    "  uint idx[8];\n"
+    "  uint neg_mask = 0u;\n"
+    "  #pragma clang loop unroll(full)\n"
+    "  for (uint i = 0; i < 8u; ++i)\n"
+    "  {\n"
+    "    const uint k = (((i + 1u) * N) >> 3) - (N >> 3);\n"
+    "    const uint sub = k & 31u;\n"
+    "    const uint s = (sub <= 14u ? (f[k >> 5] >> sub) : N > 24u ? uint(as_type<ulong>(uint2(f[k >> 5], f[(k >> 5) + 1u])) >> sub) : ((f[k >> 5] >> sub) | (f[(k >> 5) + 1u] << (32u - sub)))) & 0x3ffffu;\n"
+    "    const uint h = (s + (s >> 16)) * 0x83DCD12Du;\n"
+    "    const uint m = uint(int(h) >> 31);\n"
+    "    neg_mask |= (h >> 31) << i;\n"
+    "    idx[i] = (h ^ (m & 0x9e008000u)) >> 15;\n"
+    "  }\n"
+    "  uint t[8];\n"
+    "  #pragma clang loop unroll(full)\n"
+    "  for (uint i = 0; i < 8u; ++i)\n"
+    "  {\n"
+    "    const char2 v = as_type<char2>(table[idx[i]]);\n"
+    "    t[i] = as_type<ushort>((neg_mask & (1u << i)) ? -v : v);\n"
+    "  }\n");
 }
 
 #endif

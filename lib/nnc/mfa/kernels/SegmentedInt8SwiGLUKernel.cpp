@@ -1582,7 +1582,153 @@ using namespace metal;
   shader += ccv_nnc_mfa_tmcq_w1_helpers;
   // The state window (bits 26 - 27 of the format): w = 0 generates the source as before.
   const uint32_t window = ftq_window(descriptor.format);
-  shader += ccv_nnc_mfa_ftq_w1_source(log2 ? log2 : 9, fold, window);
+  const bool coset64 = tmcq_codebook_coset64(descriptor.format);
+  {
+    std::string lookup = ccv_nnc_mfa_ftq_w1_source(log2 ? log2 : 9, fold, window);
+    // COSET64: the folded lookup rewritten.
+    if (coset64)
+      ftq_coset64_rewrite_w1(lookup, window);
+    shader += lookup;
+  }
+  if (coset64) {
+    const std::string L = std::to_string(16 + 2 * window) + "u";
+    shader += "constant constexpr uint S = 9;\n";
+    shader += R"(
+inline float stable_sigmoid(const float value)
+{
+  const float tail = metal::precise::divide(1.0f, 1.0f + metal::precise::exp(abs(value)));
+  return tail + step(0.0f, value) * (1.0f - 2.0f * tail);
+}
+
+kernel void segmented_int8_swiglu(
+  device const uchar* gate_weights [[buffer(0)]],
+  device const uchar* up_weights [[buffer(1)]],
+  device const real* activation [[buffer(2)]],
+  device real* destination [[buffer(3)]],
+  device const half* gate_scales [[buffer(4)]],
+  device const half* up_scales [[buffer(5)]],
+  device const int* indices [[buffer(6)]],
+  device const int* counts [[buffer(7)]],
+  device const real* route_weights [[buffer(8)]],
+  device const uint4* codebook [[buffer(15)]],
+  uint tgpig_position [[threadgroup_position_in_grid]],
+  uint sgitg [[simdgroup_index_in_threadgroup]],
+  uint tiisg [[thread_index_in_simdgroup]])
+{
+  constexpr uint STREAMS = 2u * S;
+  const uint threadgroups_per_route = nrows / 16u;
+  const uint route = tgpig_position / threadgroups_per_route;
+  threadgroup int route_expert;
+  threadgroup float partials[2 * S * 16];
+  threadgroup uint4 tmcq_tg_u4[256];
+  for (uint i = sgitg * 32u + tiisg; i < 256u; i += S * 32u)
+    tmcq_tg_u4[i] = codebook[)";
+    shader += std::to_string(CCV_NNC_MFA_COSET64_H4_512_OFFSET / 16u) + "u + i];\n";
+    shader += R"(  if (sgitg == 0 && tiisg == 0) {
+    route_expert = -1;
+    uint row_offset = 0;
+    for (uint segment = 0; segment < segment_count; ++segment) {
+      const int count = counts[segment];
+      if (count <= 0)
+        continue;
+      const uint next_row_offset = row_offset + (uint)count;
+      if (route < next_row_offset) {
+        route_expert = indices[segment];
+        break;
+      }
+      row_offset = next_row_offset;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int expert = route_expert;
+  if (expert < 0 || expert >= (int)expert_count)
+    return;
+  const float route_weight = (float)route_weights[route];
+  threadgroup const half4* tmcq_h4 = reinterpret_cast<threadgroup const half4*>(tmcq_tg_u4);
+  const uint tile_row = tgpig_position - route * threadgroups_per_route;
+  const uint tiles_per_row = ncols / 16u;
+  const uint r = tiisg & 15u;
+  const uint stream = sgitg * 2u + (tiisg >> 4);
+)";
+    shader += "  constexpr uint N = " + std::to_string(rate) + "u;\n"
+      "  constexpr uint W = N / 2u;\n"
+      "  device const uint* gate_code = (device const uint*)(gate_weights + (ulong)expert * weight_expert_stride) + (ulong)tile_row * tiles_per_row * W;\n"
+      "  device const uint* up_code = (device const uint*)(up_weights + (ulong)expert * weight_expert_stride) + (ulong)tile_row * tiles_per_row * W;\n"
+      "  activation += broadcast_input ? 0 : (ulong)route * ncols;\n"
+      "  device const real4* y4 = (device const real4*)activation;\n";
+    if (rate >= 16)
+      shader += "  const uint lane_bit = (r == 0u ? 16u * N : r * N) + (N >> 3) - " + L + ";\n";
+    else
+      shader += "  const uint lane_raw = r * N + (N >> 3) + 16u * N - " + L + ";\n"
+        "  const uint lane_bit = lane_raw >= 16u * N ? lane_raw - 16u * N : lane_raw;\n";
+    shader += "  const uint o0 = lane_bit >> 5;\n"
+      "  const uint o1 = o0 + 1u == W ? 0u : o0 + 1u;\n"
+      "  const uint o2 = o1 + 1u == W ? 0u : o1 + 1u;\n";
+    if (rate > 48)
+      shader += "  const uint o3 = o2 + 1u == W ? 0u : o2 + 1u;\n";
+    shader += "  const uint sh = lane_bit & 31u;\n"
+      "  float gate_acc = 0.0f;\n"
+      "  float up_acc = 0.0f;\n"
+      "  for (uint tc = stream; tc < tiles_per_row; tc += STREAMS) {\n"
+      "    device const uint* tg = gate_code + tc * W;\n"
+      "    device const uint* tu = up_code + tc * W;\n";
+    if (rate > 48)
+      shader += "    const uint gw0 = tg[o0], gw1 = tg[o1], gw2 = tg[o2], gw3 = tg[o3];\n"
+        "    const uint uw0 = tu[o0], uw1 = tu[o1], uw2 = tu[o2], uw3 = tu[o3];\n";
+    else
+      shader += "    const uint gw0 = tg[o0], gw1 = tg[o1], gw2 = tg[o2];\n"
+        "    const uint uw0 = tu[o0], uw1 = tu[o1], uw2 = tu[o2];\n";
+    shader += "    const real4 yv0 = y4[tc * 4u + 0u];\n"
+      "    const real4 yv1 = y4[tc * 4u + 1u];\n"
+      "    const real4 yv2 = y4[tc * 4u + 2u];\n"
+      "    const real4 yv3 = y4[tc * 4u + 3u];\n"
+      "    const uint gf0 = uint(as_type<ulong>(uint2(gw0, gw1)) >> sh);\n"
+      "    const uint gf1 = uint(as_type<ulong>(uint2(gw1, gw2)) >> sh);\n";
+    if (rate > 48)
+      shader += "    const uint gf2 = uint(as_type<ulong>(uint2(gw2, gw3)) >> sh);\n";
+    else
+      shader += "    const uint gf2 = 0u;\n";
+    shader += "    gate_acc += ftq_dot_lane_r<N>(gf0, gf1, gf2, yv0, yv1, yv2, yv3, tmcq_h4);\n"
+      "    const uint uf0 = uint(as_type<ulong>(uint2(uw0, uw1)) >> sh);\n"
+      "    const uint uf1 = uint(as_type<ulong>(uint2(uw1, uw2)) >> sh);\n";
+    if (rate > 48)
+      shader += "    const uint uf2 = uint(as_type<ulong>(uint2(uw2, uw3)) >> sh);\n";
+    else
+      shader += "    const uint uf2 = 0u;\n";
+    shader += "    up_acc += ftq_dot_lane_r<N>(uf0, uf1, uf2, yv0, yv1, yv2, yv3, tmcq_h4);\n"
+      "  }\n"
+      "  const float gate_total = gate_acc + simd_shuffle_xor(gate_acc, 16);\n"
+      "  const float up_total = up_acc + simd_shuffle_xor(up_acc, 16);\n"
+      "  if (tiisg < 16) {\n"
+      "    partials[sgitg * 16u + r] = gate_total;\n"
+      "    partials[(S + sgitg) * 16u + r] = up_total;\n"
+      "  }\n"
+      "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+      "  if (sgitg == 0 && tiisg < 16) {\n"
+      "    float gate_sum = 0.0f;\n"
+      "    float up_sum = 0.0f;\n"
+      "    for (uint s = 0; s < S; s++) {\n"
+      "      gate_sum += partials[s * 16u + r];\n"
+      "      up_sum += partials[(S + s) * 16u + r];\n"
+      "    }\n"
+      "    const uint row = tile_row * 16u + r;\n"
+      "    float gate0 = gate_sum * (float)gate_scales[(ulong)expert * nrows + row];\n"
+      "    float up0 = up_sum * (float)up_scales[(ulong)expert * nrows + row];\n";
+    if (descriptor.clamp)
+      shader += "    gate0 = min(gate0, clamp_limit);\n"
+        "    up0 = clamp(up0, -clamp_limit, clamp_limit);\n";
+    shader += R"(    {
+      const float sigmoid_gate0 = stable_sigmoid(gate0);
+      {
+#pragma METAL fp math_mode(safe)
+        destination[(ulong)route * nrows + row] = (real)(((up0 * gate0) * sigmoid_gate0) * route_weight);
+      }
+    }
+  }
+}
+)";
+    return shader;
+  }
   shader += "constant constexpr uint S = " + std::to_string(kSegmentedInt8SwiGLUFTQSIMDGroups) + ";\n";
   shader += R"(
 inline float stable_sigmoid(const float value)

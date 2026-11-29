@@ -369,7 +369,11 @@ kernel void segmented_scaled_gemm_plan(
     source += tmcq_w3_decode_source();
     const uint32_t log2 = tmcq_codebook_log2(format);
     // The state window (bits 26 - 27 of the format): w = 0 generates the source as before.
-    source += ccv_nnc_mfa_ftq_w3_source(log2 ? log2 : 9, tmcq_codebook_fold(format), ftq_window(format));
+    std::string lookup = ccv_nnc_mfa_ftq_w3_source(log2 ? log2 : 9, tmcq_codebook_fold(format), ftq_window(format));
+    // COSET64: the folded lookup rewritten.
+    if (tmcq_codebook_coset64(format))
+      ftq_coset64_rewrite_w3(lookup, ftq_window(format));
+    source += lookup;
   } else if (format && format != CCV_NNC_QX_8I_ROWWISE_Q2_K)
     source += Dequantize8iRowwiseXKernel::createDecodeGroupSource(format);
   if (blockDimensions[2] == 64) {
@@ -864,8 +868,42 @@ inline void multiply_register(const device int8_t* A, const device uchar* B, dec
         "    device const TileRecord* records [[buffer(5)]],\n    uint3 tgid [[threadgroup_position_in_grid]],",
         "    device const TileRecord* records [[buffer(5)]],\n    device const ushort* codebook [[buffer(7)]],\n    uint3 tgid [[threadgroup_position_in_grid]],") == 1);
       // A folded table: the pair table appended to its buffer (ftq_fold_rewrite_w3).
-      if (tmcq_codebook_fold(format))
+      if (tmcq_codebook_fold(format) && !tmcq_codebook_coset64(format))
         ftq_fold_rewrite_w3(shader, executionSIMDGroups, blockDimensions[0] == 32);
+      if (tmcq_codebook_coset64(format)) {
+        const uint32_t w = ftq_window(format);
+        const uint32_t byte_off = (w == 0) ? CCV_NNC_MFA_COSET64_STATE_OFFSET : CCV_NNC_MFA_COSET64_GS16_OFFSET;
+        const std::string simdgroups = std::to_string(executionSIMDGroups);
+        CCV_NNC_MFA_PRECONDITION(tmcq_codebook_replace(shader,
+          "struct decode_tables {\n  threadgroup const ushort* table;\n};",
+          "struct decode_tables {\n  device const ushort* table;\n};") == 1);
+        CCV_NNC_MFA_PRECONDITION(tmcq_codebook_replace(shader,
+          "  threadgroup ushort table[FTQ_W3_ENTRIES];\n"
+          "  for (uint i = sgid * 32u + lane; i < FTQ_W3_ENTRIES; i += " + simdgroups + "u * 32u)\n"
+          "    table[i] = codebook[2u * FTQ_W3_ENTRIES + i];\n"
+          "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+          "  const decode_tables tables = { table };",
+          "  const decode_tables tables = { codebook + " + std::to_string(byte_off / 2u) + "u };") == 1);
+        if (w == 1 && blockDimensions[0] == 32) {
+          // Hoist weight decode ahead of activation loads in tile32 (matching tile64) so a[2] is not live during the 32 L1 lookups.
+          CCV_NNC_MFA_PRECONDITION(tmcq_codebook_replace(shader,
+            "      register_tile a[2], b[2];\n"
+            "      load_activation_tiles<full_rows>(a, A + k, rows, origin);\n"
+            "      decode_weight_tiles(b, B, tables, k, origin);",
+            "      register_tile b[2];\n"
+            "      decode_weight_tiles(b, B, tables, k, origin);\n"
+            "      register_tile a[2];\n"
+            "      load_activation_tiles<full_rows>(a, A + k, rows, origin);") == 1);
+          CCV_NNC_MFA_PRECONDITION(tmcq_codebook_replace(shader,
+            "    register_tile a[2], b[2];\n"
+            "    load_activation_tiles<full_rows>(a, A + k, rows, origin);\n"
+            "    decode_weight_tiles(b, B, tables, k, origin);",
+            "    register_tile b[2];\n"
+            "    decode_weight_tiles(b, B, tables, k, origin);\n"
+            "    register_tile a[2];\n"
+            "    load_activation_tiles<full_rows>(a, A + k, rows, origin);") == 1);
+        }
+      }
     } else if (const uint32_t log2 = tmcq_codebook_log2(format)) {
       // An external codebook (TMCQ with a codebook slot): the half2 buffer (ccv_nnc_mfa_codebook_buffer) at buffer(7) fills the same
       // threadgroup ushort table the built-in kernel copies from tmcq_w3_table, sized for the table; lookups only

@@ -23,6 +23,8 @@ struct Int8GemvKernel {
   // Variable-rate FTQ: the level mask whose rates get per-rate loop bodies; 0 otherwise.
   uint64_t levelMask;
 
+  uint8_t tileConfig;
+
   Int8GemvKernel(Int8GemvKernelDescriptor descriptor, MTL::Device* const device);
 
 private:
