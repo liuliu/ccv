@@ -406,6 +406,20 @@ static int _ccv_nnc_tensor_inline_codebook_mismatch(const ccv_nnc_tensor_param_t
 	return (params.reserved & (CCV_NNC_CODEBOOK_INLINE_MASK | CCV_NNC_CODEBOOK_SLOT_MASK)) != stored_inline_bits;
 }
 
+// The stored shape (the dim column) into dim, zero past it: whole ints, at least one, at most CCV_NNC_MAX_DIM_ALLOC
+// (ccv writes all of them, 48 bytes; stores from before 6106964a have 8, 32 bytes). Anything else is rejected rather
+// than read with whatever was in dim.
+static int _ccv_nnc_tensor_read_dim(sqlite3_stmt* const stmt, const int column, int dim[CCV_NNC_MAX_DIM_ALLOC])
+{
+	memset(dim, 0, sizeof(int) * CCV_NNC_MAX_DIM_ALLOC);
+	const void* const blob = sqlite3_column_blob(stmt, column);
+	const int bytes = sqlite3_column_bytes(stmt, column);
+	if (!blob || bytes <= 0 || bytes > (int)(sizeof(int) * CCV_NNC_MAX_DIM_ALLOC) || bytes % (int)sizeof(int) != 0)
+		return -1;
+	memcpy(dim, blob, bytes);
+	return 0;
+}
+
 int ccv_nnc_tensor_read(void* const handle, const char* const name, const ccv_nnc_tensor_io_option_t* const options, const int flags, const ccv_nnc_tensor_param_t* const tensor_params_optional, ccv_nnc_tensor_t** const tensor_out)
 {
 	assert(name);
@@ -541,8 +555,11 @@ int ccv_nnc_tensor_read(void* const handle, const char* const name, const ccv_nn
 			tensor_params.reserved = (datatype_mix >> 32) & 0xffffffff;
 			if (codebook_slot >= 0)
 				tensor_params.reserved = ccv_nnc_codebook_with_slot(tensor_params.reserved, codebook_slot);
-			const void* const dim = sqlite3_column_blob(tensor_select_stmt, 4);
-			memcpy(tensor_params.dim, dim, ccv_min(sizeof(tensor_params.dim), sqlite3_column_bytes(tensor_select_stmt, 4)));
+			if (_ccv_nnc_tensor_read_dim(tensor_select_stmt, 4, tensor_params.dim) != 0)
+			{
+				sqlite3_finalize(tensor_select_stmt);
+				return CCV_IO_ERROR;
+			}
 		}
 		if (flags & CCV_NNC_TENSOR_READ_CPU_MEMORY) // Reset type to CPU memory.
 			tensor_params.type = (tensor_params.type & 0xfff00000) | CCV_TENSOR_CPU_MEMORY;
@@ -607,7 +624,20 @@ int ccv_nnc_tensor_read(void* const handle, const char* const name, const ccv_nn
 		return CCV_IO_ERROR;
 	}
 	int dim[CCV_NNC_MAX_DIM_ALLOC];
-	memcpy(dim, sqlite3_column_blob(tensor_select_stmt, 4), ccv_min(sizeof(dim), sqlite3_column_bytes(tensor_select_stmt, 4)));
+	if (_ccv_nnc_tensor_read_dim(tensor_select_stmt, 4, dim) != 0)
+	{
+		if (split_workspace)
+			ccfree(split_workspace);
+		if (!tensor_provided && *tensor_out)
+		{
+			ccv_nnc_tensor_free(*tensor_out);
+			*tensor_out = 0;
+		}
+		sqlite3_reset(tensor_select_stmt);
+		sqlite3_clear_bindings(tensor_select_stmt);
+		sqlite3_finalize(tensor_select_stmt);
+		return CCV_IO_ERROR;
+	}
 	const int nd = ccv_nnc_tensor_nd(dim);
 	if (ftq_vr_format >= 0 || ftq_sr_format >= 0)
 	{

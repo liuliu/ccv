@@ -229,6 +229,49 @@ TEST_CASE("tensor persistence without split blobs does not create split table")
 	ccv_nnc_tensor_free(tensor);
 }
 
+// The dim column as other writers store it: a shape of whole ints, shorter than CCV_NNC_MAX_DIM_ALLOC (8 bytes as a
+// writer that stores only the dimensions used, 32 bytes as ccv before 12 dimensions), reads with zeros past it; an empty
+// column, a partial int or more than CCV_NNC_MAX_DIM_ALLOC ints does not read.
+TEST_CASE("tensor persistence takes a short dim column of whole ints and rejects other lengths")
+{
+	sqlite3* handle;
+	sqlite3_open(":memory:", &handle);
+	ccv_nnc_tensor_t* const tensor = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, 4, 6), 0);
+	int i;
+	for (i = 0; i < 24; i++)
+		tensor->data.f32[i] = (float)(i + 1);
+	REQUIRE_EQ(ccv_nnc_tensor_write(tensor, handle, "x", 0), CCV_IO_FINAL, "write should succeed");
+	const int lengths[] = { 8, 32, 48, 0, 7, 52 };
+	for (i = 0; i < (int)(sizeof(lengths) / sizeof(lengths[0])); i++)
+	{
+		uint8_t dim[52] = { 0 };
+		const int shape[2] = { 4, 6 };
+		memcpy(dim, shape, sizeof(shape));
+		sqlite3_stmt* stmt = 0;
+		REQUIRE_EQ(sqlite3_prepare_v2(handle, "UPDATE tensors SET dim = ?1 WHERE name = 'x'", -1, &stmt, 0), SQLITE_OK, "prepare");
+		if (lengths[i])
+			sqlite3_bind_blob(stmt, 1, dim, lengths[i], SQLITE_TRANSIENT);
+		else
+			sqlite3_bind_zeroblob(stmt, 1, 0);
+		REQUIRE_EQ(sqlite3_step(stmt), SQLITE_DONE, "update");
+		sqlite3_finalize(stmt);
+		ccv_nnc_tensor_t* tensor1 = 0;
+		const int result = ccv_nnc_tensor_read(handle, "x", 0, 0, 0, &tensor1);
+		if (lengths[i] && lengths[i] % 4 == 0 && lengths[i] <= 48)
+		{
+			REQUIRE_EQ(result, CCV_IO_FINAL, "a %d-byte dim column should read", lengths[i]);
+			REQUIRE_EQ(ccv_nnc_tensor_nd(tensor1->info.dim), 2, "a %d-byte dim column should read 2 dimensions", lengths[i]);
+			REQUIRE_TENSOR_EQ(tensor1, tensor, "a %d-byte dim column should round-trip", lengths[i]);
+			ccv_nnc_tensor_free(tensor1);
+		} else {
+			REQUIRE_EQ(result, CCV_IO_ERROR, "a %d-byte dim column should not read", lengths[i]);
+			REQUIRE(tensor1 == 0, "a %d-byte dim column should leave no tensor", lengths[i]);
+		}
+	}
+	sqlite3_close(handle);
+	ccv_nnc_tensor_free(tensor);
+}
+
 TEST_CASE("tensor persistence with split blobs")
 {
 	sqlite3* handle;
