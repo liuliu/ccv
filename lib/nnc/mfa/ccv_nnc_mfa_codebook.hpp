@@ -9,8 +9,10 @@ extern "C" {
  * The GPU copy of a pair codebook (ccv_nnc_codebook.h): first converted to half2, 4 * entries bytes, pair k at half2 k
  * = ((half)q8[2 k], (half)q8[2 k + 1]) (int8 values are exact in half), which kernels copy into threadgroup half2 with
  * 16-byte moves; then the int8 pairs as they are, 2 * entries bytes at offset 4 * entries, which the FTQ int8
- * decode reads as constant char2. One buffer per context and slot, made on first use and kept for the life of the
- * process. Slot 0 is the built-in table, compiled into the kernels, which do not bind it.
+ * decode reads as constant char2. A folded table (CCV_NNC_CODEBOOK_FOLD) then has the segmented scaled GEMM prefill's
+ * pair table at CCV_NNC_MFA_FOLD_PAIR_OFFSET (ccv_nnc_mfa_fold_pair_table, kernels/TMCQDecodeSource.hpp), 137,216
+ * bytes in all. One buffer per context and slot, made on first use and kept for the life of the process. Slot 0 is
+ * the built-in table, compiled into the kernels, which do not bind it.
  * @param context The MFA context.
  * @param slot The codebook slot.
  * @param entries The entry count of the table (512, 1024 or 2048), if not NULL.

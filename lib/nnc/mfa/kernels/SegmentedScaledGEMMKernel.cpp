@@ -863,6 +863,9 @@ inline void multiply_register(const device int8_t* A, const device uchar* B, dec
       CCV_NNC_MFA_PRECONDITION(tmcq_codebook_replace(shader,
         "    device const TileRecord* records [[buffer(5)]],\n    uint3 tgid [[threadgroup_position_in_grid]],",
         "    device const TileRecord* records [[buffer(5)]],\n    device const ushort* codebook [[buffer(7)]],\n    uint3 tgid [[threadgroup_position_in_grid]],") == 1);
+      // A folded table: the pair table appended to its buffer (ftq_fold_rewrite_w3).
+      if (tmcq_codebook_fold(format))
+        ftq_fold_rewrite_w3(shader, executionSIMDGroups, blockDimensions[0] == 32);
     } else if (const uint32_t log2 = tmcq_codebook_log2(format)) {
       // An external codebook (TMCQ with a codebook slot): the half2 buffer (ccv_nnc_mfa_codebook_buffer) at buffer(7) fills the same
       // threadgroup ushort table the built-in kernel copies from tmcq_w3_table, sized for the table; lookups only

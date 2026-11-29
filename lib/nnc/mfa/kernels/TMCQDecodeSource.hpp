@@ -250,6 +250,7 @@ static inline const char* tmcq_w3_decode_source()
 // a tile row's 16 int8 codes packed like tmcq_w3_decode_row16_words, with the windows, pairs and fold of
 // ftq_store_segment (Dequantize8iRowwiseXKernel), so the codes are the selected-expert decode's bit for bit. The table
 // is a threadgroup ushort copy of the pairs (q8[2 j] in the low byte); log2Entries / fold as ccv_nnc_mfa_ftq_w1_source.
+// A folded table's kernel then reads the codebook buffer's pair table instead (ftq_fold_rewrite_w3).
 // Append after ccv_nnc_mfa_tmcq_decode_source(), which defines tmcq_funnel.
 // ftq_w3_decode_row16_words holds up to N = 90, so for every open rate (n16 - n88): the last window ends at
 // N - floor(N / 8) + 16 <= 95 bits past the row's start (three funnels, f[0 .. 2]), from sh <= 31 that is four words, and
@@ -740,6 +741,81 @@ static inline void tmcq_codebook_rewrite(std::string& shader, const uint32_t log
   CCV_NNC_MFA_PRECONDITION(at != std::string::npos);
   shader.insert(at + anchor.size(), tmcq_codebook_source(log2));
   CCV_NNC_MFA_PRECONDITION(tmcq_codebook_replace(shader, "0x83DCD12Du) >> 23", "0x83DCD12Du) >> tmcq_codebook_shift") > 0);
+}
+
+// The pair table of a folded codebook (CCV_NNC_CODEBOOK_FOLD, 512 base pairs) for the segmented scaled GEMM prefill
+// (ftq_w3): ccv_nnc_mfa_codebook_buffer appends it to that codebook's buffer at CCV_NNC_MFA_FOLD_PAIR_OFFSET, past the
+// half2 and int8 base pairs, which stay where they were. With h = state * 0x83DCD12D, entry (h >> 15) & 0x103ff is the
+// folded pair, packed as ftq_w3_pair returns it (the first value in the low byte), with both signs applied: index bit
+// 0 is bit 15 of h (the first value's sign), bits 1 - 9 the base pair (h >> 16) & 511 and bit 16 bit 31 of h (the
+// second value's sign). So the lookup is one multiply, one shift, one and and one load, and of the table's 130 KB only
+// the 2 x 1024 entries at 0 and 65536 are ever read (4 KB).
+static constexpr uint32_t CCV_NNC_MFA_FOLD_PAIR_OFFSET = 0x1000u;
+static constexpr uint32_t CCV_NNC_MFA_FOLD_PAIR_ENTRIES = 0x10400u;
+static constexpr uint32_t CCV_NNC_MFA_FOLD_BUFFER_SIZE = CCV_NNC_MFA_FOLD_PAIR_OFFSET + 2u * CCV_NNC_MFA_FOLD_PAIR_ENTRIES;
+
+// Fills `table` (CCV_NNC_MFA_FOLD_PAIR_ENTRIES entries, the unused ones zero) from the 512 base pairs of a folded
+// codebook, as the folded ftq_w3_pair: base pair (h >> 16) & 511, the first value negated by bit 15 of h, the second by
+// bit 31.
+static inline void ccv_nnc_mfa_fold_pair_table(const int8_t* const pairs, uint16_t* const table)
+{
+  for (uint32_t i = 0; i < CCV_NNC_MFA_FOLD_PAIR_ENTRIES; i++)
+    table[i] = 0;
+  for (uint32_t i = 0; i < 2048u; i++) {
+    const uint32_t k = (i >> 1) & 511u;
+    const int8_t x = (i & 1u) ? (int8_t)-pairs[2 * k] : pairs[2 * k];
+    const int8_t y = (i >> 10) ? (int8_t)-pairs[2 * k + 1] : pairs[2 * k + 1];
+    table[(i & 1023u) | ((i >> 10) << 16)] = (uint16_t)((uint8_t)x | ((uint16_t)(uint8_t)y << 8));
+  }
+}
+
+// Rewrites a static-rate FTQ segmented scaled GEMM prefill on a folded codebook (ftq_w3 source, register tiles of
+// `simdgroups` SIMD groups, `rows32` for the 32-row tile) to read the pair table of ccv_nnc_mfa_fold_pair_table from the
+// codebook buffer (bound at buffer(7) as device ushort) instead of a threadgroup copy of the base pairs: no copy, no
+// barrier before the first K step and no sign selects; the pairs are the same. The 32-row tile also decodes a K step's
+// weights before it loads its activations, as the 64-row tile does, so the activation registers are not live across
+// the lookups. On M5 Ultra (Inkling Mini routed shapes, E128 top-8, rates n30 - n58, 128 and 512 tokens, both state
+// windows, fastest of 3 runs) the table alone took the prefill to 0.66 - 0.87 of its time with the threadgroup copy,
+// and with the decode first 0.58 - 0.85 (byte-weighted over the Inkling rates 0.62 - 0.66); the same order without
+// the table was not timed.
+static inline void ftq_fold_rewrite_w3(std::string& shader, const uint32_t simdgroups, const bool rows32)
+{
+  ftq_window_replace_one(shader,
+    "inline uint ftq_w3_pair(threadgroup const ushort* table, uint state)\n"
+    "{\n"
+    "#if FTQ_W3_FOLD\n"
+    "  const uint h = state * 0x83DCD12Du;\n"
+    "  const char2 v = as_type<char2>(table[(h >> 16) & 511u]);\n"
+    "  return as_type<ushort>(char2((h & 0x8000u) ? -v.x : v.x, (h & 0x80000000u) ? -v.y : v.y));\n",
+    "inline uint ftq_w3_pair(device const ushort* table, uint state)\n"
+    "{\n"
+    "#if FTQ_W3_FOLD\n"
+    "  return table[((state * 0x83DCD12Du) >> 15) & 0x103ffu];\n");
+  ftq_window_replace_one(shader,
+    "inline uint4 ftq_w3_decode_row16_words(device const uint* tile, uint r, threadgroup const ushort* table)",
+    "inline uint4 ftq_w3_decode_row16_words(device const uint* tile, uint r, device const ushort* table)");
+  ftq_window_replace_one(shader,
+    "struct decode_tables {\n  threadgroup const ushort* table;\n};",
+    "struct decode_tables {\n  device const ushort* table;\n};");
+  ftq_window_replace_one(shader,
+    "  threadgroup ushort table[FTQ_W3_ENTRIES];\n"
+    "  for (uint i = sgid * 32u + lane; i < FTQ_W3_ENTRIES; i += " + std::to_string(simdgroups) + "u * 32u)\n"
+    "    table[i] = codebook[2u * FTQ_W3_ENTRIES + i];\n"
+    "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "  const decode_tables tables = { table };\n",
+    "  const decode_tables tables = { codebook + " + std::to_string(CCV_NNC_MFA_FOLD_PAIR_OFFSET / 2u) + "u };\n");
+  if (!rows32)
+    return;
+  // The K512 blocks and the K tail of the 32-row multiply_register (SegmentedScaledGEMMKernel).
+  for (const char* const indent : { "      ", "    " })
+    ftq_window_replace_one(shader,
+      std::string(indent) + "register_tile a[2], b[2];\n" +
+      indent + "load_activation_tiles<full_rows>(a, A + k, rows, origin);\n" +
+      indent + "decode_weight_tiles(b, B, tables, k, origin);\n",
+      std::string(indent) + "register_tile b[2];\n" +
+      indent + "decode_weight_tiles(b, B, tables, k, origin);\n" +
+      indent + "register_tile a[2];\n" +
+      indent + "load_activation_tiles<full_rows>(a, A + k, rows, origin);\n");
 }
 
 #endif
