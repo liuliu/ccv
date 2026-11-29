@@ -1580,7 +1580,9 @@ using namespace metal;
 )";
   shader += ccv_nnc_mfa_tmcq_decode_source();
   shader += ccv_nnc_mfa_tmcq_w1_helpers;
-  shader += ccv_nnc_mfa_ftq_w1_source(log2 ? log2 : 9, fold);
+  // The state window (bits 26 - 27 of the format): w = 0 generates the source as before.
+  const uint32_t window = ftq_window(descriptor.format);
+  shader += ccv_nnc_mfa_ftq_w1_source(log2 ? log2 : 9, fold, window);
   shader += "constant constexpr uint S = " + std::to_string(kSegmentedInt8SwiGLUFTQSIMDGroups) + ";\n";
   shader += R"(
 inline float stable_sigmoid(const float value)
@@ -1672,7 +1674,7 @@ kernel void segmented_int8_swiglu(
   // The GEMV's per-tile statement for each weight, as in append_ftq_m1_kernel (SegmentedInt8GemvKernel.cpp).
   shader += ccv_nnc_mfa_ftq_w1_rate_pair_source(rate, codes, q,
     "    gate_acc += dot(qg[0], float4(y4[tc * 4u + 0u])) + dot(qg[1], float4(y4[tc * 4u + 1u])) + dot(qg[2], float4(y4[tc * 4u + 2u])) + dot(qg[3], float4(y4[tc * 4u + 3u]));\n"
-    "    up_acc += dot(qu[0], float4(y4[tc * 4u + 0u])) + dot(qu[1], float4(y4[tc * 4u + 1u])) + dot(qu[2], float4(y4[tc * 4u + 2u])) + dot(qu[3], float4(y4[tc * 4u + 3u]));\n");
+    "    up_acc += dot(qu[0], float4(y4[tc * 4u + 0u])) + dot(qu[1], float4(y4[tc * 4u + 1u])) + dot(qu[2], float4(y4[tc * 4u + 2u])) + dot(qu[3], float4(y4[tc * 4u + 3u]));\n", window);
   shader += R"(
   const float gate_total = gate_acc + simd_shuffle_xor(gate_acc, 16);
   const float up_total = up_acc + simd_shuffle_xor(up_acc, 16);

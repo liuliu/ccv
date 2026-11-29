@@ -254,7 +254,13 @@ static inline const char* tmcq_w3_decode_source()
 // ftq_w3_decode_row16_words holds up to N = 90, so for every open rate (n16 - n88): the last window ends at
 // N - floor(N / 8) + 16 <= 95 bits past the row's start (three funnels, f[0 .. 2]), from sh <= 31 that is four words, and
 // every window from offset 64 has (offset & 31) <= 16, so none reads past f[2].
-static inline std::string ccv_nnc_mfa_ftq_w3_source(const uint32_t log2Entries, const bool fold)
+// window: the FTQ state window w (ftq_window); w = 0 is the source above as it is, w = 1 (L = 18) its rewrite by
+// ftq_window_rewrite_w3: the windows start 2 bits earlier (bit r N + floor(N / 8) - 18, same offsets), a window at
+// offset k takes one funnel when (k & 31) + 18 <= 32, the fourth word is read when 31 + N - floor(N / 8) + 18 > 96, and
+// the 18-bit state s is premixed to s + (s >> 16) before the pair (CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_SHIFT). The last
+// window ends at N - floor(N / 8) + 18 <= 95 bits too, and every window from offset 64 has (offset & 31) <= 13.
+static inline void ftq_window_rewrite_w3(std::string& shader);
+static inline std::string ccv_nnc_mfa_ftq_w3_source(const uint32_t log2Entries, const bool fold, const uint32_t window = 0)
 {
   std::string shader = "constant uint ftq_w3_index_shift = " + std::to_string(32 - log2Entries) + "u;\n";
   shader += "#define FTQ_W3_ENTRIES " + std::to_string(1u << log2Entries) + "u\n";
@@ -319,6 +325,9 @@ inline uint4 ftq_w3_decode_row16_words(device const uint* tile, uint r, threadgr
   return uint4(t[0] | (t[1] << 16), t[2] | (t[3] << 16), t[4] | (t[5] << 16), t[6] | (t[7] << 16));
 }
 )";
+  CCV_NNC_MFA_PRECONDITION(window <= 1);
+  if (window)
+    ftq_window_rewrite_w3(shader);
   return shader;
 }
 
@@ -408,7 +417,14 @@ static inline const char* ccv_nnc_mfa_tmcq_w2_source()
 // ftq_decode_lane holds up to N = 90, so for every open rate (n16 - n88): window offsets up to 48 read lo, the others
 // hi >> (offset - 32) with offset - 32 + 16 <= 64, and the four words of the rate loops (n > 48) cover the last window's
 // end, N - floor(N / 8) + 16 <= 95 bits from sh <= 31.
-static inline std::string ccv_nnc_mfa_ftq_w1_source(const uint32_t log2Entries, const bool fold)
+// window: the FTQ state window w (ftq_window); w = 0 is the source above as it is, w = 1 (L = 18) its rewrite by
+// ftq_window_rewrite_w1: offsets k with k + 18 <= 64 (k <= 46) read lo, the others hi >> (k - 32), with
+// k - 32 + 18 <= 64 up to the last offset N - floor(N / 8) = 77 of n88; the 18-bit state s takes the pair of
+// s + (s >> 16) (CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_SHIFT). The rate loops (ccv_nnc_mfa_ftq_w1_rate_source with the same
+// window) start the lane 2 bits earlier; their three words up to n48 hold 31 + 42 + 18 = 91 bits, and four words above
+// N - floor(N / 8) + 18 <= 95 bits from sh <= 31.
+static inline void ftq_window_rewrite_w1(std::string& shader);
+static inline std::string ccv_nnc_mfa_ftq_w1_source(const uint32_t log2Entries, const bool fold, const uint32_t window = 0)
 {
   // 32 - log2 of the pair count.
   std::string shader = "constant uint ftq_index_shift = " + std::to_string(32 - log2Entries) + ";\n";
@@ -447,21 +463,29 @@ inline void ftq_decode_lane(ulong lo, ulong hi, thread float4* q, threadgroup co
   q[3] = float4(c[6], c[7]);
 }
 )";
+  CCV_NNC_MFA_PRECONDITION(window <= 1);
+  if (window)
+    ftq_window_rewrite_w1(shader);
   return shader;
 }
 
 // The tile loop of one threadgroup's 16 rows at the compile-time rate n, over row_code (the tile row's first word):
 // the lane's three (n <= 48) or four words from its first window's start and its 8 windows at compile-time offsets.
+// window: the FTQ state window w of ccv_nnc_mfa_ftq_w1_source, which the source must have been generated with; the
+// first window starts L = 16 + 2 w bits before its end, the only difference here (w = 0 is the loop as before).
 // Below n = 16 the first windows of rows 0 and 1 start before the tile and wrap to its end. In scope it needs r, stream,
 // STREAMS, tiles_per_row, row_code, tmcq_tg (the half2 table); `accumulate` is the per-tile statement, which reads
 // tile column tc and its weights qa[0 .. 3].
-static inline std::string ccv_nnc_mfa_ftq_w1_rate_source(const uint32_t n, const std::string& accumulate)
+static inline std::string ccv_nnc_mfa_ftq_w1_rate_source(const uint32_t n, const std::string& accumulate, const uint32_t window = 0)
 {
+  CCV_NNC_MFA_PRECONDITION(window <= 1);
+  // The lane's first window starts L = 16 + 2 w bits before its end.
+  const std::string L = std::to_string(16 + 2 * window) + "u";
   std::string body = "  {\n  constexpr uint N = " + std::to_string(n) + "u;\n  constexpr uint W = N / 2u;\n";
   if (n >= 16)
-    body += "  const uint lane_bit = (r == 0u ? 16u * N : r * N) + (N >> 3) - 16u;\n";
+    body += "  const uint lane_bit = (r == 0u ? 16u * N : r * N) + (N >> 3) - " + L + ";\n";
   else
-    body += "  const uint lane_raw = r * N + (N >> 3) + 16u * N - 16u;\n"
+    body += "  const uint lane_raw = r * N + (N >> 3) + 16u * N - " + L + ";\n"
       "  const uint lane_bit = lane_raw >= 16u * N ? lane_raw - 16u * N : lane_raw;\n";
   body += "  const uint o0 = lane_bit >> 5;\n"
     "  const uint o1 = o0 + 1u == W ? 0u : o0 + 1u;\n"
@@ -493,13 +517,16 @@ static inline std::string ccv_nnc_mfa_ftq_w1_rate_source(const uint32_t n, const
 // up): the same lane setup, then for every tile the windows of `codes[0]` decoded into `q[0]`[0 .. 3] and those of
 // `codes[1]` into `q[1]`[0 .. 3], with the same words, funnels and lookups as the one-weight loop, so each decodes
 // exactly as there. `accumulate` reads tile column tc and both weights.
-static inline std::string ccv_nnc_mfa_ftq_w1_rate_pair_source(const uint32_t n, const std::string codes[2], const std::string q[2], const std::string& accumulate)
+static inline std::string ccv_nnc_mfa_ftq_w1_rate_pair_source(const uint32_t n, const std::string codes[2], const std::string q[2], const std::string& accumulate, const uint32_t window = 0)
 {
+  CCV_NNC_MFA_PRECONDITION(window <= 1);
+  // The lane's first window starts L = 16 + 2 w bits before its end.
+  const std::string L = std::to_string(16 + 2 * window) + "u";
   std::string body = "  {\n  constexpr uint N = " + std::to_string(n) + "u;\n  constexpr uint W = N / 2u;\n";
   if (n >= 16)
-    body += "  const uint lane_bit = (r == 0u ? 16u * N : r * N) + (N >> 3) - 16u;\n";
+    body += "  const uint lane_bit = (r == 0u ? 16u * N : r * N) + (N >> 3) - " + L + ";\n";
   else
-    body += "  const uint lane_raw = r * N + (N >> 3) + 16u * N - 16u;\n"
+    body += "  const uint lane_raw = r * N + (N >> 3) + 16u * N - " + L + ";\n"
       "  const uint lane_bit = lane_raw >= 16u * N ? lane_raw - 16u * N : lane_raw;\n";
   body += "  const uint o0 = lane_bit >> 5;\n"
     "  const uint o1 = o0 + 1u == W ? 0u : o0 + 1u;\n"
@@ -549,6 +576,50 @@ static inline bool tmcq_codebook_fold(const uint32_t format)
   return (format & CCV_NNC_MFA_CODEBOOK_FOLD) != 0;
 }
 
+// Bits 26 - 27 of an FTQ format: the state window w (CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_SHIFT, an L = 16 + 2 w bit
+// window), where the tensor's reserved field has it (ccv_nnc_8i_rowwise_x_kernel_format keeps it). The Metal FTQ
+// kernels take w = 0 and w = 1 (tmcq_codebook_format_ok); the window is in the format, so in every pipeline key, and
+// w = 0 generates every kernel source exactly as it was before windows.
+#define CCV_NNC_MFA_FTQ_WINDOW_SHIFT 26
+#define CCV_NNC_MFA_FTQ_WINDOW_MASK (3u << CCV_NNC_MFA_FTQ_WINDOW_SHIFT)
+
+static inline uint32_t ftq_window(const uint32_t format)
+{
+  return (format & CCV_NNC_MFA_FTQ_WINDOW_MASK) >> CCV_NNC_MFA_FTQ_WINDOW_SHIFT;
+}
+
+// Replaces the one `from` in an FTQ shader with `to`, checking that there is exactly one.
+static inline void ftq_window_replace_one(std::string& shader, const std::string& from, const std::string& to)
+{
+  const size_t at = shader.find(from);
+  CCV_NNC_MFA_PRECONDITION(at != std::string::npos && shader.find(from, at + 1) == std::string::npos);
+  shader.replace(at, from.size(), to);
+}
+
+// The w = 1 (L = 18) forms of ccv_nnc_mfa_ftq_w1_source and ccv_nnc_mfa_ftq_w3_source (see there). The premix goes
+// where the state is read, so the lookups (and every rewrite of them for external and folded tables) stay as they are.
+static inline void ftq_window_rewrite_w1(std::string& shader)
+{
+  ftq_window_replace_one(shader,
+    "    const uint state = (k <= 48u ? uint(lo >> k) : uint(hi >> (k - 32u))) & 0xffffu;\n",
+    "    const uint s = (k <= 46u ? uint(lo >> k) : uint(hi >> (k - 32u))) & 0x3ffffu;\n"
+    "    const uint state = s + (s >> 16);\n");
+}
+
+static inline void ftq_window_rewrite_w3(std::string& shader)
+{
+  ftq_window_replace_one(shader,
+    "  const uint lane_bit = (r == 0u ? 16u * N : r * N) + (N >> 3) - 16u;\n",
+    "  const uint lane_bit = (r == 0u ? 16u * N : r * N) + (N >> 3) - 18u;\n");
+  ftq_window_replace_one(shader,
+    "    const uint w3 = 31u + N - (N >> 3) + 16u > 96u ?",
+    "    const uint w3 = 31u + N - (N >> 3) + 18u > 96u ?");
+  ftq_window_replace_one(shader,
+    "    const uint state = (sub <= 16u ? (f[k >> 5] >> sub) : ((f[k >> 5] >> sub) | (f[(k >> 5) + 1u] << (32u - sub)))) & 0xffffu;\n",
+    "    const uint s = (sub <= 14u ? (f[k >> 5] >> sub) : ((f[k >> 5] >> sub) | (f[(k >> 5) + 1u] << (32u - sub)))) & 0x3ffffu;\n"
+    "    const uint state = s + (s >> 16);\n");
+}
+
 // Variable-rate FTQ int8 decode: blocks of 2 tiles x 16 rows (one per 32 threads) each thread takes in its tile row
 // out of `segments` row segments (16 weights of one row inside one tile). 2, except 1 for a folded table on fewer
 // than 2^20 segments, whose longer lookups need the threads. The kernel computes the same value.
@@ -590,9 +661,13 @@ static inline bool ftq_vr_generic_blocks(const uint32_t tiles_per_row, const uin
 }
 
 // The format bits an MFA trellis kernel accepts: the codec, the codebook's log2 (bits 16 - 23) and, for FTQ, the fold
-// bit with log2 9.
-static inline bool tmcq_codebook_format_ok(const uint32_t format, const bool ftq)
+// bit with log2 9 and a state window of w = 0 or 1 (bits 26 - 27, ftq_window).
+static inline bool tmcq_codebook_format_ok(const uint32_t format_with_window, const bool ftq)
 {
+  const uint32_t window = ftq_window(format_with_window);
+  if (window && (!ftq || window > 1))
+    return false;
+  const uint32_t format = format_with_window & ~CCV_NNC_MFA_FTQ_WINDOW_MASK;
   const uint32_t log2 = tmcq_codebook_log2(format);
   if (log2 != 0 && (log2 < 9 || log2 > 11))
     return false;

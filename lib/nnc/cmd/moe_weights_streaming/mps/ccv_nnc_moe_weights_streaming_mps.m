@@ -208,12 +208,14 @@ static int _ccv_nnc_moe_weight_layout(const ccv_nnc_tensor_param_t source_info, 
 		if (ccv_nnc_8i_rowwise_x_is_ftq_vr(source_info.reserved))
 			return 0;
 		const int ftq = ccv_nnc_8i_rowwise_x_is_ftq(source_info.reserved);
-		// The resident bank keeps the reserved field, so a TMCQ / FTQ codebook slot (bits 16 - 23) carries over to it; no
-		// other modifier bit is taken.
+		// The resident bank keeps the reserved field, so a TMCQ / FTQ codebook slot (bits 16 - 23) and an FTQ state
+		// window (bits 26 - 27, w = 0 or 1 as the Metal FTQ kernels take it) carry over to it; no other modifier bit is
+		// taken.
 		const int tmcq = ccv_nnc_8i_rowwise_x_is_tmcq(source_info.reserved);
 		if ((tmcq || ftq) &&
 			((source_info.dim[1] % 16) != 0 || (source_info.dim[2] % 16) != 0 ||
-			 (source_info.reserved & ~(CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK | CCV_NNC_CODEBOOK_SLOT_MASK))))
+			 (source_info.reserved & ~(CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK | CCV_NNC_CODEBOOK_SLOT_MASK | (ftq ? CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_MASK : 0))) ||
+			 ccv_nnc_8i_rowwise_x_ftq_window(source_info.reserved) > 1))
 			return 0;
 		const size_t payload_bits = (size_t)ccv_nnc_8i_rowwise_x_payload_bits(source_info.reserved, (uint64_t)source_info.dim[1], (uint64_t)source_info.dim[2]);
 		if (payload_bits & 7)

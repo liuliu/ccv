@@ -710,15 +710,15 @@ static char ccv_nnc_mps_inline_codebook_key;
 // invalid.
 static int _ccv_nnc_mps_8i_rowwise_x_resolve_inline_head(const uint8_t* const head, const int format)
 {
-	if (ccv_nnc_8i_rowwise_x_ftq_window(format))
+	if (ccv_nnc_8i_rowwise_x_ftq_window(format) > 1)
 		return -1;
 	return ccv_nnc_8i_rowwise_x_resolve_inline(head, ccv_nnc_8i_rowwise_x_inline_codebook_size(format), format);
 }
 
 int ccv_nnc_mps_8i_rowwise_x_resolve_inline(id<MTLBuffer> buffer, const off_t offset, const int format)
 {
-	// The Metal FTQ kernels read 16-bit state windows only (CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_SHIFT).
-	if (ccv_nnc_8i_rowwise_x_ftq_window(format))
+	// The Metal FTQ kernels read 16- and 18-bit state windows only (w = 0 and 1, CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_SHIFT).
+	if (ccv_nnc_8i_rowwise_x_ftq_window(format) > 1)
 		return -1;
 	if (!ccv_nnc_8i_rowwise_x_inline_codebook_entries(format))
 		return format;
@@ -736,9 +736,9 @@ const ccv_nnc_tensor_t* ccv_nnc_mps_8i_rowwise_x_inline_view(const ccv_nnc_tenso
 {
 	if (!tensor || CCV_GET_DATA_TYPE(tensor->info.datatype) != CCV_QX || (tensor->info.datatype & 0xf00) != CCV_NNC_QX_8I_ROWWISE_X)
 		return tensor;
-	// The Metal FTQ kernels read 16-bit state windows only (CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_SHIFT), with or without
-	// an inline codebook.
-	if (ccv_nnc_8i_rowwise_x_ftq_window(tensor->info.reserved))
+	// The Metal FTQ kernels read 16- and 18-bit state windows only (w = 0 and 1, CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_SHIFT),
+	// with or without an inline codebook.
+	if (ccv_nnc_8i_rowwise_x_ftq_window(tensor->info.reserved) > 1)
 		return 0;
 	if (!ccv_nnc_8i_rowwise_x_inline_codebook_entries(tensor->info.reserved))
 		return tensor;

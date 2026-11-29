@@ -1192,7 +1192,8 @@ kernel void segmented_int8_gemv(
 // The weight is one static-rate FTQ blob of expert_count experts: expert e's tiles start weight_expert_stride bytes
 // apart from byte 0, and its FP16 row scales are e * nrows into the blob's scales (buffer 3), whatever the
 // activation type. An external table (log2Entries / externalTable / fold) arrives half2 at buffer(11).
-static void append_ftq_m1_kernel(std::string& shader, const uint32_t rate, const uint32_t log2Entries, const bool externalTable, const bool fold)
+// window: the FTQ state window w (ftq_window); w = 0 generates the source as before.
+static void append_ftq_m1_kernel(std::string& shader, const uint32_t rate, const uint32_t log2Entries, const bool externalTable, const bool fold, const uint32_t window)
 {
   shader += R"(
 #include <metal_stdlib>
@@ -1200,7 +1201,7 @@ using namespace metal;
 )";
   shader += ccv_nnc_mfa_tmcq_decode_source();
   shader += ccv_nnc_mfa_tmcq_w1_helpers;
-  shader += ccv_nnc_mfa_ftq_w1_source(log2Entries, fold);
+  shader += ccv_nnc_mfa_ftq_w1_source(log2Entries, fold, window);
   shader += "constant constexpr uint S = " + std::to_string(segmentedInt8GemvSIMDGroupsPerThreadgroup(CCV_NNC_QX_8I_ROWWISE_FTQ_N16)) + ";\n";
   shader += R"(
 kernel void segmented_int8_gemv(
@@ -1273,7 +1274,7 @@ kernel void segmented_int8_gemv(
   float acc0[1] = { 0 };
 )";
   shader += ccv_nnc_mfa_ftq_w1_rate_source(rate,
-    "    acc0[0] += dot(qa[0], float4(y4[tc * 4u + 0u])) + dot(qa[1], float4(y4[tc * 4u + 1u])) + dot(qa[2], float4(y4[tc * 4u + 2u])) + dot(qa[3], float4(y4[tc * 4u + 3u]));\n");
+    "    acc0[0] += dot(qa[0], float4(y4[tc * 4u + 0u])) + dot(qa[1], float4(y4[tc * 4u + 1u])) + dot(qa[2], float4(y4[tc * 4u + 2u])) + dot(qa[3], float4(y4[tc * 4u + 3u]));\n", window);
   shader += R"(
   float total = acc0[0] + simd_shuffle_xor(acc0[0], 16);
   if (tiisg < 16)
@@ -1316,7 +1317,7 @@ std::string SegmentedInt8GemvKernel::createSource() const noexcept {
       CCV_NNC_MFA_PRECONDITION(!fusedBias);
       const uint32_t log2 = tmcq_codebook_log2(format);
       CCV_NNC_MFA_PRECONDITION(!tmcq_codebook_fold(format) || log2 == 9);
-      append_ftq_m1_kernel(shader, rate, log2 ? log2 : 9, log2 != 0, tmcq_codebook_fold(format));
+      append_ftq_m1_kernel(shader, rate, log2 ? log2 : 9, log2 != 0, tmcq_codebook_fold(format), ftq_window(format));
       return shader;
     }
     if (const uint32_t rate = segmentedTMCQRate(format)) {

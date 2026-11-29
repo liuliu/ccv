@@ -1168,7 +1168,9 @@ using namespace metal;
   // Table id 0 is the built-in table.
   shader += ccv_nnc_mfa_tmcq_decode_source();
   shader += ccv_nnc_mfa_tmcq_w1_helpers;
-  shader += ccv_nnc_mfa_ftq_w1_source(log2Entries, fold);
+  // The state window (bits 26 - 27 of the format): w = 0 generates the source as before.
+  const uint32_t window = ftq_window(format);
+  shader += ccv_nnc_mfa_ftq_w1_source(log2Entries, fold, window);
   shader += R"(
 kernel void int8_gemv(
   device const uchar *src0 [[buffer(0)]],
@@ -1242,12 +1244,12 @@ kernel void int8_gemv(
 )";
     for (uint32_t i = 0; i <= 40; i++) // n = 8 ... 88.
       if ((levelMask >> i) & 1)
-        shader += "  case " + std::to_string((8 + 2 * i) / 2) + "u:\n" + ccv_nnc_mfa_ftq_w1_rate_source(8 + 2 * i, ftq_gemv_accumulate) + "  break;\n";
+        shader += "  case " + std::to_string((8 + 2 * i) / 2) + "u:\n" + ccv_nnc_mfa_ftq_w1_rate_source(8 + 2 * i, ftq_gemv_accumulate, window) + "  break;\n";
     // A rate outside the level mask (rejected when the weights are loaded) adds nothing.
     shader += "  default:\n  break;\n  }\n";
   } else {
     shader += "  device const uint* row_code = code + (ulong)(rb >> 4) * tiles_per_row * " + std::to_string(n / 2) + "u;\n";
-    shader += ccv_nnc_mfa_ftq_w1_rate_source(n, ftq_gemv_accumulate);
+    shader += ccv_nnc_mfa_ftq_w1_rate_source(n, ftq_gemv_accumulate, window);
   }
   shader += R"(
   float acc[M];

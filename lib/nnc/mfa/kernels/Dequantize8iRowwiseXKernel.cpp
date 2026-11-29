@@ -758,7 +758,12 @@ static bool is_ftq(const uint32_t format)
 // groups_per_expert tiles of n / 2 words after the code start and its FP16 scales rows_per_expert after the blob's
 // scale start. The output scales are FP16 or, for an FP32 base, FP32 (scale_bytes_per_expert = 4 rows_per_expert).
 // The plain, selected and plan kernels share one library (Dequantize8iRowwiseXKernelDescriptor has no kernel kind).
-static std::string create_ftq_source(const uint32_t n, const uint32_t index_shift, const bool tail)
+// `window` is the FTQ state window w (ftq_window): w = 0 is the source as it is; w = 1 (L = 18) starts a row segment's
+// windows 2 bits earlier (bit r n + floor(n / 8) - 18, same offsets), reads offsets k <= 46 (k + 18 <= 64) from lo and
+// the others from hi (k - 32 + 18 <= 64 up to k = 77 at n88), masks 18 bits and takes the pair of s + (s >> 16)
+// (CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_SHIFT). Three words up to n48 hold 31 + 42 + 18 = 91 bits, four words above
+// N - floor(N / 8) + 18 <= 95 bits from shift <= 31.
+static std::string create_ftq_source(const uint32_t n, const uint32_t index_shift, const bool tail, const uint32_t window)
 {
 	std::string shader = R"(
 #include <metal_stdlib>
@@ -899,6 +904,16 @@ kernel void dequantize_8i_rowwise_x_selected_plan(
 )";
 	if (tail)
 		tile_pair_tail_source(shader);
+	CCV_NNC_MFA_PRECONDITION(window <= 1);
+	if (window) {
+		ftq_window_replace_one(shader,
+			"  const uint lane_bit = (r == 0u ? 16u * ftq_n : r * ftq_n) + (ftq_n >> 3) - 16u;\n",
+			"  const uint lane_bit = (r == 0u ? 16u * ftq_n : r * ftq_n) + (ftq_n >> 3) - 18u;\n");
+		ftq_window_replace_one(shader,
+			"    const char2 v = ftq_pair((k <= 48u ? uint(lo >> k) : uint(hi >> (k - 32u))) & 0xffffu);\n",
+			"    const uint s = (k <= 46u ? uint(lo >> k) : uint(hi >> (k - 32u))) & 0x3ffffu;\n"
+			"    const char2 v = ftq_pair(s + (s >> 16));\n");
+	}
 	return shader;
 }
 
@@ -911,14 +926,16 @@ static bool is_ftq_vr(const uint32_t format)
 
 // The words of one row segment of a tile at the compile-time rate N: the same reads and windows as the static-rate
 // FTQ decode at rate N (create_ftq_source), from `t`, the tile's first word, into q[16]. Below n = 16 the first windows
-// of rows 0 and 1 start before the tile and wrap to its end.
-static std::string ftq_segment_source(const uint32_t n)
+// of rows 0 and 1 start before the tile and wrap to its end (rows 0 - 2 at n8 with an 18-bit window). `window` as for
+// create_ftq_source: the first window starts L = 16 + 2 w bits before its end.
+static std::string ftq_segment_source(const uint32_t n, const uint32_t window)
 {
+	const std::string L = std::to_string(16 + 2 * window) + "u";
 	std::string body = "      constexpr uint N = " + std::to_string(n) + "u;\n      constexpr uint W = N / 2u;\n";
 	if (n >= 16)
-		body += "      const uint lane_bit = (r == 0u ? 16u * N : r * N) + (N >> 3) - 16u;\n";
+		body += "      const uint lane_bit = (r == 0u ? 16u * N : r * N) + (N >> 3) - " + L + ";\n";
 	else
-		body += "      const uint lane_raw = r * N + (N >> 3) + 16u * N - 16u;\n"
+		body += "      const uint lane_raw = r * N + (N >> 3) + 16u * N - " + L + ";\n"
 			"      const uint lane_bit = lane_raw >= 16u * N ? lane_raw - 16u * N : lane_raw;\n";
 	body += "      const uint o0 = lane_bit >> 5;\n"
 		"      const uint o1 = o0 + 1u == W ? 0u : o0 + 1u;\n"
@@ -929,7 +946,7 @@ static std::string ftq_segment_source(const uint32_t n)
 	return body;
 }
 
-static std::string ftq_segment_decode_source(const uint32_t n)
+static std::string ftq_segment_decode_source(const uint32_t n, const uint32_t window)
 {
 	std::string body;
 	if (n > 48)
@@ -944,7 +961,10 @@ static std::string ftq_segment_decode_source(const uint32_t n)
 	body += "        #pragma clang loop unroll(full)\n"
 		"        for (uint i = 0; i < 8u; i++) {\n"
 		"          const uint k = (((i + 1u) * N) >> 3) - (N >> 3);\n"
-		"          const char2 v = ftq_pair((k <= 48u ? uint(lo >> k) : uint(hi >> (k - 32u))) & 0xffffu);\n"
+		+ std::string(window ?
+		"          const uint s = (k <= 46u ? uint(lo >> k) : uint(hi >> (k - 32u))) & 0x3ffffu;\n"
+		"          const char2 v = ftq_pair(s + (s >> 16));\n" :
+		"          const char2 v = ftq_pair((k <= 48u ? uint(lo >> k) : uint(hi >> (k - 32u))) & 0xffffu);\n") +
 		"          q[2 * i] = v.x;\n"
 		"          q[2 * i + 1] = v.y;\n"
 		"        }\n";
@@ -960,9 +980,11 @@ static std::string ftq_segment_decode_source(const uint32_t n)
 // `fold` are as for static-rate FTQ.
 // `generic` (ftq_vr_generic_blocks: tiles_per_row % (2 T) != 0) strides G = ceil(floor(tiles_per_row / 2) / T) blocks,
 // skips the block indices past the row, and gives the last tile of an odd row to 16 threads of its own, one row each
-// (ftq_vr_threads_per_tile_row threads per tile row); without it the source is the original one.
-static std::string create_ftq_vr_source(const uint64_t level_mask, const uint32_t index_shift, const bool fold, const bool generic)
+// (ftq_vr_threads_per_tile_row threads per tile row); without it the source is the original one. `window` as for
+// create_ftq_source, at every level.
+static std::string create_ftq_vr_source(const uint64_t level_mask, const uint32_t index_shift, const bool fold, const bool generic, const uint32_t window)
 {
+	CCV_NNC_MFA_PRECONDITION(window <= 1);
 	std::string shader = R"(
 #include <metal_stdlib>
 using namespace metal;
@@ -1035,9 +1057,9 @@ kernel void dequantize_8i_rowwise_x(
 		if ((level_mask >> i) & 1)
 		{
 			const uint32_t n = 8 + 2 * i;
-			shader += "    case " + std::to_string(n / 2) + "u: {\n" + ftq_segment_source(n) +
+			shader += "    case " + std::to_string(n / 2) + "u: {\n" + ftq_segment_source(n, window) +
 				"      for (uint j = 0; j < T; j++) {\n" + tile_column +
-				"        device const uint* t = row_code + tc * W;\n" + ftq_segment_decode_source(n) +
+				"        device const uint* t = row_code + tc * W;\n" + ftq_segment_decode_source(n, window) +
 				"        device char4* d = dst_row + tc * 4u;\n"
 				"        d[0] = char4(q[0], q[1], q[2], q[3]);\n"
 				"        d[1] = char4(q[4], q[5], q[6], q[7]);\n"
@@ -1126,8 +1148,8 @@ std::string Dequantize8iRowwiseXKernel::createSource() const noexcept
 		// FTQ takes the index shift as a source constant (ftq_index_shift), 32 - log2 of the table size.
 		const uint32_t log2 = tmcq_codebook_log2(format);
 		std::string shader = createConstants() + "\n" + (is_ftq_vr(format) ?
-			create_ftq_vr_source(levelMask, log2 ? 32 - log2 : 23, tmcq_codebook_fold(format), (tileTail & 2) != 0) :
-			create_ftq_source(8 + 2 * ((format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK) - CCV_NNC_QX_8I_ROWWISE_FTQ_BLOCK_FIRST), log2 ? 32 - log2 : 23, (tileTail & 1) != 0));
+			create_ftq_vr_source(levelMask, log2 ? 32 - log2 : 23, tmcq_codebook_fold(format), (tileTail & 2) != 0, ftq_window(format)) :
+			create_ftq_source(8 + 2 * ((format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK) - CCV_NNC_QX_8I_ROWWISE_FTQ_BLOCK_FIRST), log2 ? 32 - log2 : 23, (tileTail & 1) != 0, ftq_window(format)));
 		if (log2) {
 			rewrite_decode_codebook(shader, log2, true);
 			// Static-rate FTQ decodes in ftq_store_segment, which takes the table from both decoding kernels.

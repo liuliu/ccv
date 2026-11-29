@@ -368,7 +368,8 @@ kernel void segmented_scaled_gemm_plan(
     source += ccv_nnc_mfa_tmcq_decode_source();
     source += tmcq_w3_decode_source();
     const uint32_t log2 = tmcq_codebook_log2(format);
-    source += ccv_nnc_mfa_ftq_w3_source(log2 ? log2 : 9, tmcq_codebook_fold(format));
+    // The state window (bits 26 - 27 of the format): w = 0 generates the source as before.
+    source += ccv_nnc_mfa_ftq_w3_source(log2 ? log2 : 9, tmcq_codebook_fold(format), ftq_window(format));
   } else if (format && format != CCV_NNC_QX_8I_ROWWISE_Q2_K)
     source += Dequantize8iRowwiseXKernel::createDecodeGroupSource(format);
   if (blockDimensions[2] == 64) {

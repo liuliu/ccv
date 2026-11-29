@@ -135,16 +135,23 @@ static void ftq_fill(uint8_t* const data, const size_t size, const int format, c
 	ccfree(scales);
 }
 
-// An [e, n, k] FTQ weight of base datatype `datatype` on the CPU (*host) and the GPU.
-static ccv_nnc_tensor_t* ftq_weight_new(const int datatype, const int e, const int n_rows, const int k, const int n, const ftq_table_t* const table, const uint32_t seed, ccv_nnc_tensor_t** const host)
+// An [e, n, k] FTQ weight of base datatype `datatype` with state window w (CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_SHIFT) on
+// the CPU (*host) and the GPU.
+static ccv_nnc_tensor_t* ftq_weight_window_new(const int datatype, const int e, const int n_rows, const int k, const int n, const int w, const ftq_table_t* const table, const uint32_t seed, ccv_nnc_tensor_t** const host)
 {
-	const int format = ccv_nnc_codebook_with_slot(ftq_format(n), table->slot);
+	const int format = ccv_nnc_codebook_with_slot(ftq_format(n) | (w << CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_SHIFT), table->slot);
 	ccv_nnc_tensor_t* const hq = ccv_nnc_tensor_new(0, ftq_param(CCV_TENSOR_CPU_MEMORY, datatype, e, n_rows, k, format), 0);
 	ftq_fill(hq->data.u8, ccv_nnc_tensor_data_size_without_padding(hq->info), format, e * n_rows, k, seed);
 	ccv_nnc_tensor_t* const gq = ccv_nnc_tensor_new(0, ftq_param(CCV_TENSOR_GPU_MEMORY | 000, datatype, e, n_rows, k, format), 0);
 	ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(hq), TENSOR_LIST(gq), 0);
 	*host = hq;
 	return gq;
+}
+
+// The same with the 16-bit window.
+static ccv_nnc_tensor_t* ftq_weight_new(const int datatype, const int e, const int n_rows, const int k, const int n, const ftq_table_t* const table, const uint32_t seed, ccv_nnc_tensor_t** const host)
+{
+	return ftq_weight_window_new(datatype, e, n_rows, k, n, 0, table, seed, host);
 }
 
 // The int8 codes of the first `rows` rows of an FTQ blob from the CPU codec: the blob (a whole tile row multiple of rows)
@@ -668,11 +675,11 @@ TEST_CASE("ftq container: fp32 base keeps the fp16 blob's size and the scale siz
 // The selected-expert int8 decode: experts 6, 0 and 3 of 7 (bin 3 routes expert 2 with no rows) decode to the bank's
 // int8 rows bit for bit with the CPU decode of the whole (7 x 32) x K blob; their scales are the blob's FP16 scales
 // (FP16 output) or those as FP32; every other expert keeps the sentinel.
-static int selected_decode_case(const int datatype, const int k, const int n, const ftq_table_t* const table, const uint32_t seed)
+static int selected_decode_window_case(const int datatype, const int k, const int n, const int w, const ftq_table_t* const table, const uint32_t seed)
 {
 	const int experts = 7, n_rows = 32, rows = experts * n_rows;
 	ccv_nnc_tensor_t* hq;
-	ccv_nnc_tensor_t* const gq = ftq_weight_new(datatype, experts, n_rows, k, n, table, seed, &hq);
+	ccv_nnc_tensor_t* const gq = ftq_weight_window_new(datatype, experts, n_rows, k, n, w, table, seed, &hq);
 	const int format = hq->info.reserved;
 	int8_t* const q8 = (int8_t*)ccmalloc((size_t)rows * k);
 	ftq_cpu_codes(hq->data.u8, format, rows, k, q8);
@@ -748,6 +755,11 @@ static int selected_decode_case(const int datatype, const int k, const int n, co
 	ccv_nnc_tensor_free(gq);
 	ccv_nnc_tensor_free(hq);
 	return mismatches;
+}
+
+static int selected_decode_case(const int datatype, const int k, const int n, const ftq_table_t* const table, const uint32_t seed)
+{
+	return selected_decode_window_case(datatype, k, n, 0, table, seed);
 }
 
 TEST_CASE("mps ftq selected expert int8 decode is bit exact with the cpu decode")
@@ -1958,8 +1970,8 @@ static ccv_nnc_tensor_t* gpu_copy_of(const ccv_nnc_tensor_t* const host)
 }
 
 // rates: of gate, up and down. inline_codebook: the streamed (file-backed) sources carry their table inline instead of
-// naming its slot; the references still name it.
-static void streaming_ftq_case(const int datatype, const ftq_table_t* const table, const int* const rates, const int inline_codebook, int* const __case_result__)
+// naming its slot; the references still name it. w: the FTQ state window of all three.
+static void streaming_ftq_window_case(const int datatype, const ftq_table_t* const table, const int* const rates, const int w, const int inline_codebook, int* const __case_result__)
 {
 	const int experts = 32, n_rows = 256, k = 512;
 	char paths[3][64] = {
@@ -1973,7 +1985,7 @@ static void streaming_ftq_case(const int datatype, const ftq_table_t* const tabl
 	int i;
 	for (i = 0; i < 3; i++)
 	{
-		references[i] = ftq_weight_new(datatype, experts, i < 2 ? n_rows : k, i < 2 ? k : n_rows, rates[i], table, 0x57e4u + i * 101 + datatype, &hosts[i]);
+		references[i] = ftq_weight_window_new(datatype, experts, i < 2 ? n_rows : k, i < 2 ? k : n_rows, rates[i], w, table, 0x57e4u + i * 101 + datatype, &hosts[i]);
 		// The bank layout of the resident slots is the [slots, N, K] blob.
 		ccv_nnc_tensor_param_t bank = hosts[i]->info;
 		bank.dim[0] = 2;
@@ -2018,6 +2030,11 @@ static void streaming_ftq_case(const int datatype, const ftq_table_t* const tabl
 		ccv_nnc_tensor_free(hosts[i]);
 		unlink(paths[i]);
 	}
+}
+
+static void streaming_ftq_case(const int datatype, const ftq_table_t* const table, const int* const rates, const int inline_codebook, int* const __case_result__)
+{
+	streaming_ftq_window_case(datatype, table, rates, 0, inline_codebook, __case_result__);
 }
 
 TEST_CASE("mps moe weights streaming stages ftq banks, fp16 and fp32, built-in and folded tables")
@@ -2351,6 +2368,227 @@ TEST_CASE("mps moe weights streaming rejects an inline ftq source with a broken 
 			unlink(paths[i]);
 		}
 	}
+}
+
+// Static-rate FTQ with an 18-bit state window (w = 1, CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_SHIFT) on the routed MoE paths,
+// against the CPU codec (which decodes every window): the selected-expert int8 decode bit for bit, the fused FTQ GEMV
+// and the W8A8 segmented scaled GEMM / SwiGLU to the fp32 reference's tolerance, and the register-fused prefill (32- and
+// 64-row tiles) bit for bit with the W8A8 kernel on the CPU decode's int8 rows. The rates take every boundary of the
+// window reads (see the L18 tests in ftq_mps.tests.c): n16, n18, n46 - n56, n62, n64, n76 and n88.
+static const int ftq_l18_rates[] = { 16, 18, 46, 48, 50, 52, 54, 56, 62, 64, 76, 88 };
+
+static int ftq_l18_all_tables_rate(const int n)
+{
+	return n == 18 || n == 54 || n == 64 || n == 88;
+}
+
+// Whether the CPU decode of an L18 weight differs from that of the same bytes with a 16-bit window (it should).
+static int ftq_l18_differs_from_l16(const ccv_nnc_tensor_t* const host)
+{
+	const int format = host->info.reserved;
+	const int rows = host->info.dim[0] * host->info.dim[1], cols = host->info.dim[2];
+	int8_t* const a = (int8_t*)ccmalloc((size_t)rows * cols);
+	int8_t* const b = (int8_t*)ccmalloc((size_t)rows * cols);
+	ftq_cpu_codes(host->data.u8, format, rows, cols, a);
+	ftq_cpu_codes(host->data.u8, format & ~CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_MASK, rows, cols, b);
+	const int differs = memcmp(a, b, (size_t)rows * cols) != 0;
+	ccfree(b);
+	ccfree(a);
+	return differs;
+}
+
+TEST_CASE("mps ftq selected expert int8 decode with an 18-bit window is bit exact with the cpu decode")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_GEMM_FORWARD, CCV_NNC_BACKEND_MPS));
+	static const int ks[] = { 16, 272, 1152 };
+	const ftq_table_t external = ftq_external_table(), folded = ftq_folded_table();
+	REQUIRE(external.slot > 0 && folded.slot > 0, "the external and folded tables register");
+	int ki, ri, d, t, checked = 0;
+	for (ki = 0; ki < 3; ki++)
+		for (ri = 0; ri < (int)(sizeof(ftq_l18_rates) / sizeof(ftq_l18_rates[0])); ri++)
+			for (d = 0; d < 2; d++)
+				for (t = 0; t < 3; t++)
+				{
+					const int datatype = d ? CCV_32F : CCV_16F, n = ftq_l18_rates[ri];
+					if (t > 0 && !ftq_l18_all_tables_rate(n))
+						continue;
+					const ftq_table_t* const table = t == 0 ? &ftq_builtin : t == 1 ? &external : &folded;
+					const int mismatches = selected_decode_window_case(datatype, ks[ki], n, 1, table, 0x18e1ec7u + ki * 131 + ri * 17 + d * 7 + t);
+					REQUIRE_EQ(mismatches, 0, "FTQ L18 selected decode %s K=%d n%d table %d", dtype_name(datatype), ks[ki], n, t);
+					checked++;
+				}
+	REQUIRE(checked > 80, "%d selected decodes checked", checked);
+	// The window matters: the same bytes with the 16-bit window decode to other codes.
+	ccv_nnc_tensor_t* hq;
+	ccv_nnc_tensor_t* const gq = ftq_weight_window_new(CCV_16F, 3, 32, 272, 54, 1, &ftq_builtin, 0x18d1u, &hq);
+	REQUIRE(ftq_l18_differs_from_l16(hq), "an L18 weight decodes differently with the 16-bit window");
+	ccv_nnc_tensor_free(gq);
+	ccv_nnc_tensor_free(hq);
+}
+
+TEST_CASE("mps ftq segmented gemm and swiglu with an 18-bit window match the fp32 reference on the gemv, packed and w8a8 paths")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_GEMM_FORWARD, CCV_NNC_BACKEND_MPS) && ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_SWIGLU_FORWARD, CCV_NNC_BACKEND_MPS));
+	static const int ks[] = { 272, 1152 };
+	const ftq_table_t external = ftq_external_table(), folded = ftq_folded_table();
+	routing_t gemv = routing_of(4, small_gemv_indices, small_gemv_counts);
+	routing_t w8a8 = routing_of(5, small_w8a8_indices, small_w8a8_counts);
+	routing_t direct = routing_of(5, small_w8a8_indices, (const int[]){ 3, 3, 0, 2, 3 });
+	static const int prefill_counts[] = { 30, 41, 0, 25, 33 };
+	routing_t prefill = routing_of(5, small_w8a8_indices, prefill_counts);
+	const int na = ccv_nnc_mfa_has_neural_accelerators(ccv_nnc_default_mfa_context());
+	int ki, ri, d, t, checked = 0;
+	for (ki = 0; ki < 2; ki++)
+		for (ri = 0; ri < (int)(sizeof(ftq_l18_rates) / sizeof(ftq_l18_rates[0])); ri++)
+			for (d = 0; d < 2; d++)
+				for (t = 0; t < 3; t++)
+				{
+					const int datatype = d ? CCV_32F : CCV_16F, n = ftq_l18_rates[ri], k = ks[ki];
+					if (t > 0 && !ftq_l18_all_tables_rate(n))
+						continue;
+					const ftq_table_t* const table = t == 0 ? &ftq_builtin : t == 1 ? &external : &folded;
+					const uint32_t seed = 0x18a900u + ki * 97 + ri * 13 + d * 5 + t;
+					ccv_nnc_tensor_t* gate_host;
+					ccv_nnc_tensor_t* up_host;
+					ccv_nnc_tensor_t* const gate = ftq_weight_window_new(datatype, 6, 48, k, n, 1, table, seed, &gate_host);
+					ccv_nnc_tensor_t* const up = ftq_weight_window_new(datatype, 6, 48, k, n, 1, table, seed + 1000, &up_host);
+					double worst = 0;
+					int m = gemm_case(datatype, 6, 48, k, n, table, &gemv, 0, 0, seed, gate, gate_host, &worst);
+					REQUIRE_EQ(m, 0, "FTQ L18 segmented GEMV %s K=%d n%d table %d (worst %.3g)", dtype_name(datatype), k, n, t, worst);
+					if (na || datatype == CCV_32F)
+					{
+						m = gemm_case(datatype, 6, 48, k, n, table, &w8a8, 1, 0, seed + 1, gate, gate_host, &worst);
+						REQUIRE_EQ(m, 0, "FTQ L18 segmented W8A8 GEMM %s K=%d n%d table %d (worst %.3g)", dtype_name(datatype), k, n, t, worst);
+					}
+					if (datatype == CCV_32F && t != 1)
+					{
+						m = gemm_case(datatype, 6, 48, k, n, table, &w8a8, 1, 1, seed + 2, gate, gate_host, &worst);
+						REQUIRE_EQ(m, 0, "FTQ L18 segmented W8A8 GEMM without neural accelerators %s K=%d n%d table %d (worst %.3g)", dtype_name(datatype), k, n, t, worst);
+					}
+					m = swiglu_case(datatype, gemv.rows, &gemv, 0, 0, seed + 3, gate, gate_host, up, up_host, &worst);
+					REQUIRE_EQ(m, 0, "FTQ L18 packed segmented SwiGLU %s K=%d n%d table %d (worst %.3g)", dtype_name(datatype), k, n, t, worst);
+					m = swiglu_case(datatype, 1, &gemv, 0, 0, seed + 4, gate, gate_host, up, up_host, &worst);
+					REQUIRE_EQ(m, 0, "FTQ L18 packed segmented SwiGLU, broadcast input, %s K=%d n%d table %d (worst %.3g)", dtype_name(datatype), k, n, t, worst);
+					m = swiglu_case(datatype, direct.rows, &direct, 0, 0, seed + 5, gate, gate_host, up, up_host, &worst);
+					REQUIRE_EQ(m, 0, "FTQ L18 packed segmented SwiGLU, 3 rows per bin, %s K=%d n%d table %d (worst %.3g)", dtype_name(datatype), k, n, t, worst);
+					if (na || datatype == CCV_32F)
+					{
+						m = swiglu_case(datatype, prefill.rows, &prefill, 1, 0, seed + 6, gate, gate_host, up, up_host, &worst);
+						REQUIRE_EQ(m, 0, "FTQ L18 segmented W8A8 SwiGLU %s K=%d n%d table %d (worst %.3g)", dtype_name(datatype), k, n, t, worst);
+					}
+					if (datatype == CCV_32F && t != 1)
+					{
+						m = swiglu_case(datatype, prefill.rows, &prefill, 1, 1, seed + 7, gate, gate_host, up, up_host, &worst);
+						REQUIRE_EQ(m, 0, "FTQ L18 segmented W8A8 SwiGLU without neural accelerators %s K=%d n%d table %d (worst %.3g)", dtype_name(datatype), k, n, t, worst);
+					}
+					checked++;
+					ccv_nnc_tensor_free(up);
+					ccv_nnc_tensor_free(up_host);
+					ccv_nnc_tensor_free(gate);
+					ccv_nnc_tensor_free(gate_host);
+				}
+	REQUIRE(checked > 50, "%d weights checked", checked);
+	routing_free(&prefill);
+	routing_free(&direct);
+	routing_free(&w8a8);
+	routing_free(&gemv);
+}
+
+// The 8I_ROWWISE [e, n, k] weight of an FTQ weight (host) from the CPU decode: its int8 codes, then the blob's FP16 row
+// scales in the io type at the 128-byte aligned offset, on the GPU. The expand path's W8A8 kernel on it is the reference
+// of the register-fused prefill.
+static ccv_nnc_tensor_t* ftq_cpu_expanded_new(const int datatype, const ccv_nnc_tensor_t* const host)
+{
+	const int experts = host->info.dim[0], n_rows = host->info.dim[1], k = host->info.dim[2], rows = experts * n_rows;
+	ccv_nnc_tensor_param_t params = CPU_TENSOR_NHWC(32F, experts, n_rows, k);
+	params.datatype = datatype;
+	params = ccv_nnc_tensor_8i_rowwise(params);
+	ccv_nnc_tensor_t* const h = ccv_nnc_tensor_new(0, params, 0);
+	const size_t scale_offset = ((size_t)rows * k + 127) & ~(size_t)127;
+	memset(h->data.u8, 0, scale_offset);
+	ftq_cpu_codes(host->data.u8, host->info.reserved, rows, k, (int8_t*)h->data.u8);
+	const ccv_nnc_8i_rowwise_x_ftq_schedule_t schedule = ccv_nnc_8i_rowwise_x_ftq_schedule(host->info.reserved, rows, k);
+	const uint16_t* const scales = (const uint16_t*)(host->data.u8 + schedule.scale_offset);
+	if (datatype == CCV_16F)
+		memcpy(h->data.u8 + scale_offset, scales, 2 * (size_t)rows);
+	else
+		ccv_half_precision_to_float(scales, (float*)(h->data.u8 + scale_offset), rows);
+	params.type = CCV_TENSOR_GPU_MEMORY | 000;
+	ccv_nnc_tensor_t* const g = ccv_nnc_tensor_new(0, params, 0);
+	ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(h), TENSOR_LIST(g), 0);
+	ccv_nnc_tensor_free(h);
+	return g;
+}
+
+TEST_CASE("mps ftq fused segmented gemm and swiglu with an 18-bit window equal the w8a8 kernel on the cpu decode bit for bit, 32- and 64-row tiles")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_SWIGLU_FORWARD, CCV_NNC_BACKEND_MPS));
+	GUARD_ELSE_RETURN(ccv_nnc_mfa_has_neural_accelerators(ccv_nnc_default_mfa_context()));
+	static const int ks[] = { 320, 1152 };
+	const ftq_table_t external = ftq_external_table(), folded = ftq_folded_table();
+	// 30 - 41 rows a bin (32-row tiles) and 33 - 97 (64 rows per bin on average: 64-row tiles from rate 32).
+	static const int short_counts[] = { 30, 41, 0, 25, 33 };
+	static const int long_counts[] = { 64, 65, 0, 97, 33 };
+	routing_t routings[2] = { routing_of(5, small_w8a8_indices, short_counts), routing_of(5, small_w8a8_indices, long_counts) };
+	const int n_rows = 128;
+	int ki, n, d, t, ro, fused = 0, wide_tiles = 0;
+	for (ki = 0; ki < 2; ki++)
+		for (n = 16; n <= 88; n += 2)
+			for (d = 0; d < 2; d++)
+				for (t = 0; t < 3; t++)
+				{
+					if (t > 0 && !ftq_l18_all_tables_rate(n))
+						continue;
+					// Every rate at K = 1152, the boundary rates at K = 320.
+					int boundary = 0, ri;
+					for (ri = 0; ri < (int)(sizeof(ftq_l18_rates) / sizeof(ftq_l18_rates[0])); ri++)
+						boundary |= ftq_l18_rates[ri] == n;
+					if (ki == 0 && !boundary)
+						continue;
+					const int datatype = d ? CCV_32F : CCV_16F;
+					const ftq_table_t* const table = t == 0 ? &ftq_builtin : t == 1 ? &external : &folded;
+					const uint32_t seed = 0x18f5e00u + ki * 977 + n * 13 + d * 5 + t;
+					ccv_nnc_tensor_t* gate_host;
+					ccv_nnc_tensor_t* up_host;
+					ccv_nnc_tensor_t* const gate = ftq_weight_window_new(datatype, 6, n_rows, ks[ki], n, 1, table, seed, &gate_host);
+					ccv_nnc_tensor_t* const up = ftq_weight_window_new(datatype, 6, n_rows, ks[ki], n, 1, table, seed + 1000, &up_host);
+					ccv_nnc_tensor_t* const gate_expanded = ftq_cpu_expanded_new(datatype, gate_host);
+					ccv_nnc_tensor_t* const up_expanded = ftq_cpu_expanded_new(datatype, up_host);
+					for (ro = 0; ro < 2; ro++)
+					{
+						const routing_t* const r = &routings[ro];
+						REQUIRE(ftq_fuses(gate, r, n_rows, ks[ki]), "FTQ L18 n%d table %d K=%d routing %d should take the fused tile path", n, t, ks[ki], ro);
+						fused++;
+						wide_tiles += ftq_tile_rows(gate, r) == 64;
+						int m = fused_gemm_mismatches(datatype, r, ks[ki], n_rows, gate, gate_expanded, seed + 2 + ro);
+						REQUIRE_EQ(m, 0, "fused FTQ L18 segmented GEMM %s K=%d n%d table %d routing %d should equal the W8A8 GEMM on the CPU decode", dtype_name(datatype), ks[ki], n, t, ro);
+						m = fused_swiglu_mismatches(datatype, r, ks[ki], n_rows, gate, up, gate_expanded, up_expanded, seed + 4 + ro);
+						REQUIRE_EQ(m, 0, "fused FTQ L18 segmented SwiGLU %s K=%d n%d table %d routing %d should equal the W8A8 SwiGLU on the CPU decode", dtype_name(datatype), ks[ki], n, t, ro);
+					}
+					ccv_nnc_tensor_free(up_expanded);
+					ccv_nnc_tensor_free(gate_expanded);
+					ccv_nnc_tensor_free(up);
+					ccv_nnc_tensor_free(up_host);
+					ccv_nnc_tensor_free(gate);
+					ccv_nnc_tensor_free(gate_host);
+				}
+	REQUIRE(fused > 100 && wide_tiles > 20, "%d fused configurations, %d of them on 64-row tiles", fused, wide_tiles);
+	routing_free(&routings[1]);
+	routing_free(&routings[0]);
+}
+
+TEST_CASE("mps moe weights streaming stages ftq banks with an 18-bit window like the resident weights")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_MOE_WEIGHTS_STREAMING_FORWARD, CCV_NNC_BACKEND_MPS));
+	const ftq_table_t folded = ftq_folded_table(), external = ftq_external_table();
+	REQUIRE(folded.slot >= 1 && external.slot >= 1, "the tables register");
+	static const int rates[3] = { 54, 54, 76 };
+	streaming_ftq_window_case(CCV_16F, &ftq_builtin, rates, 1, 0, __case_result__);
+	streaming_ftq_window_case(CCV_32F, &folded, rates, 1, 0, __case_result__);
+	// Sources with the table inline.
+	static const int high_rates[3] = { 62, 62, 88 };
+	streaming_ftq_window_case(CCV_32F, &external, high_rates, 1, 1, __case_result__);
+	streaming_ftq_window_case(CCV_16F, &folded, rates, 1, 1, __case_result__);
 }
 
 #include "case_main.h"

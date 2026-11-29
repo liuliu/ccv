@@ -197,7 +197,8 @@ void ccv_nnc_mps_dequantize_8i_rowwise_x_to_8i_rowwise(const void* input, const 
 	const int payload_format = ccv_nnc_mps_8i_rowwise_x_resolve_inline((id<MTLBuffer>)input, 0, format);
 	assert(payload_format >= 0 && "the inline codebook is invalid or its buffer is not CPU-visible");
 	mtl_buffer_t* codebook = NULL;
-	const uint32_t mfa_format = _ccv_nnc_mps_codebook_format(context, payload_format & (CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK | CCV_NNC_CODEBOOK_SLOT_MASK), &codebook);
+	// The codec, the slot and the FTQ state window (bits 26 - 27).
+	const uint32_t mfa_format = _ccv_nnc_mps_codebook_format(context, payload_format & (CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK | CCV_NNC_CODEBOOK_SLOT_MASK | CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_MASK), &codebook);
 	ccv_nnc_mfa_dequantize_8i_rowwise_x_params_t params = {
 		.data_type = mtl_data_type,
 		.format = mfa_format,
