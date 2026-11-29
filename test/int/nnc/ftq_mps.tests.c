@@ -3382,6 +3382,29 @@ TEST_CASE("mps ftq and ftq_vr reject 20- and 22-bit state windows without assert
 				ccv_nnc_tensor_free(blob);
 			}
 	REQUIRE_EQ(rejected, 24, "every wider window is rejected");
+	// Only FTQ and FTQ-VR have a window: TMCQ or Q4_K naming one is no weight (no tensor is made with it, so the window is
+	// set on one made without), and the commands reject it.
+	static const int others[2] = { CCV_NNC_QX_8I_ROWWISE_TMCQ_N24, CCV_NNC_QX_8I_ROWWISE_Q4_K };
+	int o;
+	for (o = 0; o < 2; o++)
+	{
+		const int format = ftq_window_format(others[o], 1);
+		REQUIRE_EQ(ccv_nnc_8i_rowwise_x_codebook_is_valid(format), 0, "codec %d with a window is not valid", others[o]);
+		ccv_nnc_tensor_param_t params = ftq_params(CCV_TENSOR_GPU_MEMORY, rows, cols);
+		params.datatype = ((CCV_16F >> 12) & 0xff) | CCV_QX | CCV_NNC_QX_8I_ROWWISE_X;
+		params.reserved = others[o];
+		ccv_nnc_tensor_t* const g = ccv_nnc_tensor_new(0, params, 0);
+		g->info.reserved = format;
+		ccv_nnc_tensor_t view;
+		REQUIRE(ccv_nnc_mps_8i_rowwise_x_inline_view(g, &view) == 0, "codec %d with a window: the view rejects it", others[o]);
+		REQUIRE_EQ(ccv_nnc_mps_8i_rowwise_x_resolve_inline(g->data.u8, 0, format), -1, "codec %d with a window: the resolver rejects it", others[o]);
+		static const int ms[] = { 1, 9 };
+		int mi;
+		for (mi = 0; mi < 2; mi++)
+			REQUIRE(ftq_inline_gemm(g, 0, ms[mi], rows, cols, 0) != CCV_NNC_EXEC_SUCCESS, "codec %d with a window: GEMM M=%d is rejected", others[o], ms[mi]);
+		g->info.reserved = others[o];
+		ccv_nnc_tensor_free(g);
+	}
 }
 
 #endif

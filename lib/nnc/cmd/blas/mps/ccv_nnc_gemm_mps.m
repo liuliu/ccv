@@ -437,7 +437,7 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 		ccv_nnc_mfa_context_t* context = ccv_nnc_default_mfa_context();
 		// The format the MFA kernels see: the codec plus, for an external codebook, its log2 entry count, and for FTQ its
 		// state window (bits 26 - 27, which the kernels take at w = 0 and 1).
-		uint32_t w_8i_rowwise_x_codebook_format = w_8i_rowwise_x_format | (w_8i_rowwise_x_flags & CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_MASK);
+		uint32_t w_8i_rowwise_x_codebook_format = w_8i_rowwise_x_format | (w_8i_rowwise_x_ftq ? (w_8i_rowwise_x_flags & CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_MASK) : 0);
 		mtl_buffer_t* w_codebook = NULL;
 		if (!_ccv_nnc_mps_codebook(context, w_codebook_slot, &w_8i_rowwise_x_codebook_format, &w_codebook))
 			return CCV_NNC_EXEC_INVALID;

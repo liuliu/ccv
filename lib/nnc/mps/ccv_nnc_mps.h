@@ -114,7 +114,8 @@ int ccv_nnc_mps_8i_rowwise_x_resolve_inline(id<MTLBuffer> buffer, const off_t of
  * starts after the table and whose reserved field names the table's slot (ccv_nnc_mps_8i_rowwise_x_resolve_inline),
  * which every kernel takes like any slot. An on-demand file-backed tensor reads the table with pread, once per buffer
  * object, offset and reserved field. NULL if the table is invalid, for a tensor view, or for an FTQ state window other
- * than 16 or 18 bits (w > 1, CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_SHIFT), with or without an inline codebook. */
+ * than 16 or 18 bits (w > 1, CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_SHIFT) or any window on another codec, with or without an
+ * inline codebook. */
 const ccv_nnc_tensor_t* ccv_nnc_mps_8i_rowwise_x_inline_view(const ccv_nnc_tensor_t* const tensor, ccv_nnc_tensor_t* const view);
 /** Returns 1 for an on-demand file-backed tensor and 0 for any other tensor. */
 int ccv_nnc_mps_file_backed_region(const ccv_nnc_tensor_t* tensor, ccv_nnc_mps_file_backed_region_t* region);

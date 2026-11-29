@@ -708,9 +708,16 @@ static char ccv_nnc_mps_inline_codebook_key;
 // (ccv_nnc_8i_rowwise_x_inline_codebook_size bytes): the table registered with the prefix's flags
 // (ccv_nnc_8i_rowwise_x_resolve_inline). The kernels then take the table from the resolved slot only. -1 if it is
 // invalid.
+// Whether the Metal kernels take the FTQ state window of format: none, or w = 1 (18 bits) of FTQ / FTQ-VR.
+static int _ccv_nnc_mps_8i_rowwise_x_window_is_supported(const int format)
+{
+	const int window = ccv_nnc_8i_rowwise_x_ftq_window(format);
+	return window == 0 || (window == 1 && ccv_nnc_8i_rowwise_x_is_ftq_any(format));
+}
+
 static int _ccv_nnc_mps_8i_rowwise_x_resolve_inline_head(const uint8_t* const head, const int format)
 {
-	if (ccv_nnc_8i_rowwise_x_ftq_window(format) > 1)
+	if (!_ccv_nnc_mps_8i_rowwise_x_window_is_supported(format))
 		return -1;
 	return ccv_nnc_8i_rowwise_x_resolve_inline(head, ccv_nnc_8i_rowwise_x_inline_codebook_size(format), format);
 }
@@ -718,7 +725,7 @@ static int _ccv_nnc_mps_8i_rowwise_x_resolve_inline_head(const uint8_t* const he
 int ccv_nnc_mps_8i_rowwise_x_resolve_inline(id<MTLBuffer> buffer, const off_t offset, const int format)
 {
 	// The Metal FTQ kernels read 16- and 18-bit state windows only (w = 0 and 1, CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_SHIFT).
-	if (ccv_nnc_8i_rowwise_x_ftq_window(format) > 1)
+	if (!_ccv_nnc_mps_8i_rowwise_x_window_is_supported(format))
 		return -1;
 	if (!ccv_nnc_8i_rowwise_x_inline_codebook_entries(format))
 		return format;
@@ -738,7 +745,7 @@ const ccv_nnc_tensor_t* ccv_nnc_mps_8i_rowwise_x_inline_view(const ccv_nnc_tenso
 		return tensor;
 	// The Metal FTQ kernels read 16- and 18-bit state windows only (w = 0 and 1, CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_SHIFT),
 	// with or without an inline codebook.
-	if (ccv_nnc_8i_rowwise_x_ftq_window(tensor->info.reserved) > 1)
+	if (!_ccv_nnc_mps_8i_rowwise_x_window_is_supported(tensor->info.reserved))
 		return 0;
 	if (!ccv_nnc_8i_rowwise_x_inline_codebook_entries(tensor->info.reserved))
 		return tensor;
