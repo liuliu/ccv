@@ -256,9 +256,14 @@ static inline const char* tmcq_w3_decode_source()
 // every window from offset 64 has (offset & 31) <= 16, so none reads past f[2].
 // window: the FTQ state window w (ftq_window); w = 0 is the source above as it is, w = 1 (L = 18) its rewrite by
 // ftq_window_rewrite_w3: the windows start 2 bits earlier (bit r N + floor(N / 8) - 18, same offsets), a window at
-// offset k takes one funnel when (k & 31) + 18 <= 32, the fourth word is read when 31 + N - floor(N / 8) + 18 > 96, and
-// the 18-bit state s is premixed to s + (s >> 16) before the pair (CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_SHIFT). The last
+// offset k takes one funnel when (k & 31) + 18 <= 32, else (from N = 26) one 64-bit shift of its two funnels, the fourth
+// word is read only by a row whose windows end past bit 96 (sh + N - floor(N / 8) + 18 > 96, none at n54, n56 and n64),
+// and the 18-bit state s is premixed to s + (s >> 16) before the pair (CCV_NNC_QX_8I_ROWWISE_FTQ_WINDOW_SHIFT). The last
 // window ends at N - floor(N / 8) + 18 <= 95 bits too, and every window from offset 64 has (offset & 31) <= 13.
+// On M5 Ultra (Inkling Mini routed shapes, E128 top-8, 128 and 512 tokens) the two-funnel form with the premix took
+// 10 - 16% longer than the L16 prefill at n34 - n40 and n44 - n50, and the fourth word 16 - 20% at n54; the 64-bit shift
+// and the per-row fourth word take the L18 prefill to within 1 - 5% of L16 from n26 on (most rates from n56 up are faster
+// than L16's). The shift was slower at n18 - n24 (by 4 - 16%), so those keep the two funnels.
 static inline void ftq_window_rewrite_w3(std::string& shader);
 static inline std::string ccv_nnc_mfa_ftq_w3_source(const uint32_t log2Entries, const bool fold, const uint32_t window = 0)
 {
@@ -613,10 +618,10 @@ static inline void ftq_window_rewrite_w3(std::string& shader)
     "  const uint lane_bit = (r == 0u ? 16u * N : r * N) + (N >> 3) - 18u;\n");
   ftq_window_replace_one(shader,
     "    const uint w3 = 31u + N - (N >> 3) + 16u > 96u ?",
-    "    const uint w3 = 31u + N - (N >> 3) + 18u > 96u ?");
+    "    const uint w3 = 31u + N - (N >> 3) + 18u > 96u && sh + N - (N >> 3) + 18u > 96u ?");
   ftq_window_replace_one(shader,
     "    const uint state = (sub <= 16u ? (f[k >> 5] >> sub) : ((f[k >> 5] >> sub) | (f[(k >> 5) + 1u] << (32u - sub)))) & 0xffffu;\n",
-    "    const uint s = (sub <= 14u ? (f[k >> 5] >> sub) : ((f[k >> 5] >> sub) | (f[(k >> 5) + 1u] << (32u - sub)))) & 0x3ffffu;\n"
+    "    const uint s = (sub <= 14u ? (f[k >> 5] >> sub) : N > 24u ? uint(as_type<ulong>(uint2(f[k >> 5], f[(k >> 5) + 1u])) >> sub) : ((f[k >> 5] >> sub) | (f[(k >> 5) + 1u] << (32u - sub)))) & 0x3ffffu;\n"
     "    const uint state = s + (s >> 16);\n");
 }
 
