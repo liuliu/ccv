@@ -2641,14 +2641,15 @@ static int ftq_gemv_onehot_mismatches(const int datatype, const routing_t* const
 	return mismatches;
 }
 
-TEST_CASE("mps ftq with a coset64 table matches the cpu decode at n72, n80 and n88 and at n80 with an 18-bit window on the selected decode, gemv, swiglu and fused prefill paths")
+TEST_CASE("mps ftq with a coset64 table matches the cpu decode at every even rate n72 - n88 with the 16- and 18-bit windows on the selected decode, gemv, swiglu and fused prefill paths")
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_SWIGLU_FORWARD, CCV_NNC_BACKEND_MPS) && ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_GEMM_FORWARD, CCV_NNC_BACKEND_MPS));
 	const ftq_table_t coset = ftq_coset64_table(), folded = ftq_folded_table();
 	REQUIRE(coset.slot > 0 && folded.slot > 0 && coset.slot != folded.slot, "the coset64 and folded tables register as two slots");
 	REQUIRE_EQ(ccv_nnc_codebook_flags(coset.slot), CCV_NNC_CODEBOOK_FOLD | CCV_NNC_CODEBOOK_COSET64, "coset64 slot flags");
-	// (rate, state window): L16 at n72, n80 and n88, L18 at n80.
-	static const int rates[][2] = { { 72, 0 }, { 80, 0 }, { 88, 0 }, { 80, 1 } };
+	// (rate, state window): every even rate n72 - n88, L16 and L18.
+	static const int rates[][2] = { { 72, 0 }, { 74, 0 }, { 76, 0 }, { 78, 0 }, { 80, 0 }, { 82, 0 }, { 84, 0 }, { 86, 0 }, { 88, 0 },
+		{ 72, 1 }, { 74, 1 }, { 76, 1 }, { 78, 1 }, { 80, 1 }, { 82, 1 }, { 84, 1 }, { 86, 1 }, { 88, 1 } };
 	static const int ks[] = { 1152, 2304 };
 	routing_t gemv = routing_of(4, small_gemv_indices, small_gemv_counts);
 	routing_t direct = routing_of(5, small_w8a8_indices, (const int[]){ 3, 3, 0, 2, 3 });
@@ -2658,7 +2659,7 @@ TEST_CASE("mps ftq with a coset64 table matches the cpu decode at n72, n80 and n
 	routing_t prefill[2] = { routing_of(5, small_w8a8_indices, prefill_counts), routing_of(5, small_w8a8_indices, long_counts) };
 	const int na = ccv_nnc_mfa_has_neural_accelerators(ccv_nnc_default_mfa_context());
 	int ri, d, ki, ci, ro, fused = 0;
-	for (ri = 0; ri < 4; ri++)
+	for (ri = 0; ri < (int)(sizeof(rates) / sizeof(rates[0])); ri++)
 		for (d = 0; d < 2; d++)
 		{
 			const int n = rates[ri][0], w = rates[ri][1];
@@ -2746,7 +2747,7 @@ TEST_CASE("mps ftq with a coset64 table matches the cpu decode at n72, n80 and n
 				ccv_nnc_tensor_free(gate_host);
 			}
 		}
-	REQUIRE(!na || fused == 16, "%d fused coset64 configurations", fused);
+	REQUIRE(!na || fused == 4 * (int)(sizeof(rates) / sizeof(rates[0])), "%d fused coset64 configurations", fused);
 	// With a 20-bit state window (w = 2), coset64 is rejected on Metal without asserting.
 	{
 		ccv_nnc_tensor_t* hq;

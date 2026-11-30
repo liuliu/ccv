@@ -43,9 +43,10 @@ bool is_ftq_any(const uint32_t format)
   return is_ftq(format) || is_ftq_vr(format);
 }
 
-uint8_t coset_tile_config(const uint32_t format, const uint32_t mrows, const uint32_t nrows, const uint32_t ncols)
+uint8_t ftq_fold_tile_config(const uint32_t format, const uint32_t mrows, const uint32_t nrows, const uint32_t ncols)
 {
-  if (!is_ftq(format) || !tmcq_codebook_coset64(format) || mrows != 1)
+  // COSET64 and FOLD (COSET64 is FOLD with its bit) take the same SIMD group counts.
+  if (!is_ftq(format) || !tmcq_codebook_fold(format) || mrows != 1)
     return 0;
   const uint32_t tiles = ncols / 16;
   // Small-grid wide-K (e.g. 1152x2304): S = 24 (48 streams, exact divisor of 144 tiles, 1 wave on 80 cores).
@@ -175,7 +176,7 @@ uint32_t Int8GemvDescriptor::rowsPerThreadgroup() const noexcept {
 
 uint32_t Int8GemvDescriptor::threadsPerThreadgroup() const noexcept {
   if (is_tmcq(format) || is_ftq_any(format)) {
-    const uint8_t cfg = coset_tile_config(format, mrows, nrows, ncols);
+    const uint8_t cfg = ftq_fold_tile_config(format, mrows, nrows, ncols);
     if (cfg == 1)
       return 24 * 32;
     if (cfg == 2)
@@ -233,7 +234,7 @@ std::pair<Int8GemvKernelDescriptor, PipelineValue<Int8GemvKernel>*> Int8GemvDesc
   kernelDesc.format = format;
   kernelDesc.memoryPrecision = memoryPrecision;
   kernelDesc.levelMask = levelMask;
-  kernelDesc.tileConfig = coset_tile_config(format, mrows, nrows, ncols);
+  kernelDesc.tileConfig = ftq_fold_tile_config(format, mrows, nrows, ncols);
 
   auto createPipeline =
   [=](MTL::Library* library) -> MTL::ComputePipelineState* {

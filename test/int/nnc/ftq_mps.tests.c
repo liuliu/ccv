@@ -3450,11 +3450,11 @@ TEST_CASE("mps ftq and ftq_vr reject 20- and 22-bit state windows without assert
 	}
 }
 
-// COSET64 (CCV_NNC_CODEBOOK_FOLD | CCV_NNC_CODEBOOK_COSET64) at n72, n80 and n88 against the independent
+// COSET64 (CCV_NNC_CODEBOOK_FOLD | CCV_NNC_CODEBOOK_COSET64) at every even rate n72 - n88 against the independent
 // reference: CPU decode, GPU int8 codes, the fused GEMV (one-hot, bit for bit), the GEMM equal to the GEMM on resident
 // 8I_ROWWISE of the reference codes; COSET64 needs FOLD, decodes otherwise than the fold, and Metal rejects it with a
 // state window.
-TEST_CASE("ftq with a coset64 folded table is exact at n72, n80 and n88, at n80 with an 18-bit window, and metal rejects a 20-bit window")
+TEST_CASE("ftq with a coset64 folded table is exact at every even rate n72 - n88 with the 16- and 18-bit windows, and metal rejects a 20-bit window")
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_GEMM_FORWARD, CCV_NNC_BACKEND_MPS));
 	int8_t* const base = ftq_fold_base_new(0x0c64u);
@@ -3463,7 +3463,8 @@ TEST_CASE("ftq with a coset64 folded table is exact at n72, n80 and n88, at n80 
 	REQUIRE(slot >= 1 && fold_slot >= 1 && slot != fold_slot, "the same base registers folded and coset64 as two slots");
 	REQUIRE_EQ(ccv_nnc_codebook_flags(slot), CCV_NNC_CODEBOOK_FOLD | CCV_NNC_CODEBOOK_COSET64, "coset64 slot flags");
 	REQUIRE_EQ(ccv_nnc_codebook_register_with_flags(base, 512, CCV_NNC_CODEBOOK_COSET64), -1, "coset64 without the fold");
-	static const int rates[] = { 72, 80, 88 };
+	static const int rates[] = { 72, 74, 76, 78, 80, 82, 84, 86, 88 };
+	const int rate_count = (int)(sizeof(rates) / sizeof(rates[0]));
 	int i;
 	// The same code decodes otherwise with coset64 than with the fold, and the clamp is taken.
 	{
@@ -3488,9 +3489,9 @@ TEST_CASE("ftq with a coset64 folded table is exact at n72, n80 and n88, at n80 
 		ccv_nnc_tensor_free(hq);
 	}
 	ftq_ref_coset64 = 1;
-	for (i = 0; i < 3; i++)
+	for (i = 0; i < rate_count; i++)
 		REQUIRE_EQ(ftq_fold_rate_checks(slot, base, 48, 512, rates[i], 1, 0x6400u + rates[i]), 0, "coset64 48x512 n%d", rates[i]);
-	for (i = 0; i < 3; i++)
+	for (i = 0; i < rate_count; i++)
 		REQUIRE_EQ(ftq_fold_rate_checks(slot, base, 1152, 2304, rates[i], 0, 0x6500u + rates[i]), 0, "coset64 1152x2304 n%d", rates[i]);
 	ftq_ref_coset64 = 0;
 	// The 18-bit window at n80: GPU int8, GEMV and GEMM against the CPU decode, which differs from L16's and the fold's.
@@ -3516,7 +3517,8 @@ TEST_CASE("ftq with a coset64 folded table is exact at n72, n80 and n88, at n80 
 			ccfree(o[j]);
 		ccv_nnc_tensor_free(hq);
 		ftq_rate_checks_window = 1;
-		REQUIRE_EQ(ftq_fold_rate_checks(slot, base, 48, 512, 80, 1, 0x6480u), 0, "coset64 L18 48x512 n80");
+		for (i = 0; i < rate_count; i++)
+			REQUIRE_EQ(ftq_fold_rate_checks(slot, base, 48, 512, rates[i], 1, 0x6480u + rates[i]), 0, "coset64 L18 48x512 n%d", rates[i]);
 		REQUIRE_EQ(ftq_fold_rate_checks(slot, base, 1152, 2304, 80, 0, 0x6481u), 0, "coset64 L18 1152x2304 n80");
 		ftq_rate_checks_window = 0;
 	}

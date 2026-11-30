@@ -142,7 +142,7 @@ void ccv_nnc_mfa_encode_segmented_int8_swiglu(
 
   const MTL::Size gridSize(routedThreadgroups + sharedThreadgroups, 1, 1);
   // 128 threads, or for TMCQ one SIMD group per K split and for FTQ its kSegmentedInt8SwiGLUFTQSIMDGroups splitting K.
-  const NS::UInteger ftqSimdGroups = tmcq_codebook_coset64(params.format) ? 9 : kSegmentedInt8SwiGLUFTQSIMDGroups;
+  const NS::UInteger ftqSimdGroups = tmcq_codebook_fold(params.format) ? 9 : kSegmentedInt8SwiGLUFTQSIMDGroups;
   const NS::UInteger threadgroupThreads = segmentedTMCQRate(params.format) ?
     32 * segmentedInt8SwiGLUTMCQSIMDGroups(params.shared_rows > 0) :
     segmentedFTQRate(params.format) ? 32 * ftqSimdGroups : 128;

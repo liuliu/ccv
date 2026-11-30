@@ -1729,7 +1729,7 @@ kernel void segmented_int8_swiglu(
 )";
     return shader;
   }
-  shader += "constant constexpr uint S = " + std::to_string(kSegmentedInt8SwiGLUFTQSIMDGroups) + ";\n";
+  shader += "constant constexpr uint S = " + std::to_string(fold ? 9u : kSegmentedInt8SwiGLUFTQSIMDGroups) + ";\n";
   shader += R"(
 inline float stable_sigmoid(const float value)
 {
