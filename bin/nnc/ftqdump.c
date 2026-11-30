@@ -25,7 +25,7 @@
 //   rate        n<n> for static rate (n50); vr<nm>: and the distinct tile row rates of off[] ascending, comma-separated,
 //               for FTQ-VR (vr32:24,32,40)
 //   window      the state window L in bits: 16, 18, 20 or 22
-//   codebook    builtin, or inline:<P>:<crc32 as 8 lowercase hex>:<fold 0 or 1>
+//   codebook    builtin, or inline:<P>:<crc32 as 8 lowercase hex>:<flags: 0 plain, 1 FOLD, 3 FOLD | COSET64>
 //   blob_bytes  the bytes after any inline prefix, S + 2 rows
 //   file        the .npy, relative to <outdir>
 // A weight that fails has no row (the failure goes to stderr). Shapes off the FTQ rules (fewer than 2 dimensions, rows or
@@ -412,7 +412,7 @@ int main(int argc, char** argv)
 		if (prefix)
 		{
 			const uint32_t entries = _ftqdump_u32(data + 8);
-			snprintf(codebook, sizeof(codebook), "inline:%u:%08x:%u", entries, _ftqdump_u32(data + 12), _ftqdump_u32(data + 16 + 2 * (size_t)entries) & CCV_NNC_CODEBOOK_FOLD);
+			snprintf(codebook, sizeof(codebook), "inline:%u:%08x:%u", entries, _ftqdump_u32(data + 12), _ftqdump_u32(data + 16 + 2 * (size_t)entries));
 		}
 		const int base = (info.datatype & 0xff) << 12;
 		uint16_t* const out = (uint16_t*)ccmalloc(sizeof(uint16_t) * count);
