@@ -372,7 +372,7 @@ kernel void segmented_scaled_gemm_plan(
     std::string lookup = ccv_nnc_mfa_ftq_w3_source(log2 ? log2 : 9, tmcq_codebook_fold(format), ftq_window(format));
     // COSET64: the folded lookup rewritten.
     if (tmcq_codebook_coset64(format))
-      ftq_coset64_rewrite_w3(lookup, ftq_window(format));
+      ftq_coset64_rewrite_w3(lookup, ftq_window(format), ftq_window(format) == 1 && blockDimensions[0] == 64);
     source += lookup;
   } else if (format && format != CCV_NNC_QX_8I_ROWWISE_Q2_K)
     source += Dequantize8iRowwiseXKernel::createDecodeGroupSource(format);
@@ -872,7 +872,7 @@ inline void multiply_register(const device int8_t* A, const device uchar* B, dec
         ftq_fold_rewrite_w3(shader, executionSIMDGroups, blockDimensions[0] == 32);
       if (tmcq_codebook_coset64(format)) {
         const uint32_t w = ftq_window(format);
-        const uint32_t byte_off = (w == 0) ? CCV_NNC_MFA_COSET64_STATE_OFFSET : CCV_NNC_MFA_COSET64_GS16_OFFSET;
+        const uint32_t byte_off = (w == 0) ? CCV_NNC_MFA_COSET64_STATE_OFFSET : blockDimensions[0] == 64 ? CCV_NNC_MFA_COSET64_FOLD15_OFFSET : CCV_NNC_MFA_COSET64_GS16_OFFSET;
         const std::string simdgroups = std::to_string(executionSIMDGroups);
         CCV_NNC_MFA_PRECONDITION(tmcq_codebook_replace(shader,
           "struct decode_tables {\n  threadgroup const ushort* table;\n};",

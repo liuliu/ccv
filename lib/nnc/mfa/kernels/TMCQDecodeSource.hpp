@@ -934,10 +934,21 @@ static inline void ftq_coset64_rewrite_w1_body(std::string& shader)
 
 // COSET64 fused prefill decode: device const ushort* L1-resident tables (zero TG copy / barrier).
 //   L16 (window == 0): 128 KB direct state_u16[65536] -> single load, zero hash/sign ALU.
-//   L18 (window == 1): 128 KB global-sign gs16_u16[65536] -> branchless index + batched 8-load burst + 1 sign bit.
-static inline void ftq_coset64_rewrite_w3(std::string& shader, const uint32_t window = 0)
+//   L18 (window == 1), fold15: the 64 KB fold15 table (also read by the int8 dequant), one load per pair indexed
+//     by the hash with both signs folded out: a negative component flips its 2-bit offset index (o(3 - t) = -o(t))
+//     and is negated after the load (the clamp is symmetric). Faster than gs16 with tile64, slower with tile32.
+//   L18 (window == 1), otherwise: 128 KB global-sign gs16_u16[65536] -> branchless index + batched 8-load burst +
+//     1 sign bit.
+static inline void ftq_coset64_rewrite_w3(std::string& shader, const uint32_t window = 0, const bool fold15 = false)
 {
-  if (window == 0) {
+  if (window == 0 || fold15) {
+    const std::string pair = window == 0 ?
+      "  return table[state];\n" :
+      "  const uint h = state * 0x83DCD12Du;\n"
+      "  const bool2 neg = as_type<short2>(h) < short2(0);\n"
+      "  const uint idx = (h >> 16) ^ (neg.x ? 0x0600u : 0u) ^ (neg.y ? 0x9800u : 0u);\n"
+      "  const char2 v = as_type<char2>(table[idx]);\n"
+      "  return as_type<ushort>(select(v, -v, neg));\n";
     ftq_window_replace_one(shader,
       "inline uint ftq_w3_pair(threadgroup const ushort* table, uint state)\n"
       "{\n"
@@ -947,8 +958,7 @@ static inline void ftq_coset64_rewrite_w3(std::string& shader, const uint32_t wi
       "  return as_type<ushort>(char2((h & 0x8000u) ? -v.x : v.x, (h & 0x80000000u) ? -v.y : v.y));\n",
       "inline uint ftq_w3_pair(device const ushort* table, uint state)\n"
       "{\n"
-      "#if FTQ_W3_FOLD\n"
-      "  return table[state];\n");
+      "#if FTQ_W3_FOLD\n" + pair);
     ftq_window_replace_one(shader,
       "inline uint4 ftq_w3_decode_row16_words(device const uint* tile, uint r, threadgroup const ushort* table)",
       "inline uint4 ftq_w3_decode_row16_words(device const uint* tile, uint r, device const ushort* table)");
