@@ -206,7 +206,7 @@ std::pair<Int8GemvKernelDescriptor, PipelineValue<Int8GemvKernel>*> Int8GemvDesc
     // Bits 16 - 23: log2 of an external codebook's entry count, 0 for the built-in table (TMCQDecodeSource.hpp).
     // Bit 24 (FTQ only): a quadrant-folded codebook.
     CCV_NNC_MFA_PRECONDITION(tmcq_codebook_format_ok(format, is_ftq_any(format)));
-    CCV_NNC_MFA_PRECONDITION(mrows >= 1 && mrows <= 3);
+    CCV_NNC_MFA_PRECONDITION(mrows >= 1 && mrows <= (is_ftq(format) ? 8 : 3));
     // The 16 x 16 tile grid: one threadgroup per tile row, the tile loop runs over any ncols / 16 tiles.
     CCV_NNC_MFA_PRECONDITION((nrows % 16) == 0 && (ncols % 16) == 0 && ncols > 0);
   }

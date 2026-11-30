@@ -376,7 +376,11 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 		const int is_scaled_gemv_rows =
 			(scaled_gemv_rows >= 1 && scaled_gemv_rows <= 3) ||
 			(!w_8i_rowwise_x_format && scaled_gemv_rows >= 4 && scaled_gemv_rows * (a_datatype == CCV_32F ? 4 : 2) <= 16) ||
-			((w_8i_rowwise_x_format == CCV_NNC_QX_8I_ROWWISE_Q5_K || w_8i_rowwise_x_format == CCV_NNC_QX_8I_ROWWISE_Q6_K) && scaled_gemv_rows >= 4 && scaled_gemv_rows <= 8);
+			((w_8i_rowwise_x_format == CCV_NNC_QX_8I_ROWWISE_Q5_K || w_8i_rowwise_x_format == CCV_NNC_QX_8I_ROWWISE_Q6_K) && scaled_gemv_rows >= 4 && scaled_gemv_rows <= 8) ||
+			// Static-rate FTQ on a folded (not COSET64) table with FP16 activations: the fused GEMV decodes the code once
+			// for 4 to 8 rows, 0.2 - 0.76x the decode + scaled GEMM on M5 (output head, MLP and expert shapes, n20 - n88).
+			(ccv_nnc_8i_rowwise_x_is_ftq((int)w_8i_rowwise_x_format) && ccv_nnc_codebook_flags(w_codebook_slot) == CCV_NNC_CODEBOOK_FOLD &&
+			 a_datatype == CCV_16F && !is_interleaved_batched_scaled_gemm && scaled_gemv_rows >= 4 && scaled_gemv_rows <= 8);
 		const int is_interleaved_batched_scaled_gemv =
 			is_interleaved_batched_scaled_gemm && is_scaled_gemv_rows &&
 			(!w_8i_rowwise_x_format || (interleaved_scaled_gemv_w_batch_payload_bits % 8) == 0) &&

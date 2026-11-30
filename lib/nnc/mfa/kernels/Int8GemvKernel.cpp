@@ -1395,7 +1395,7 @@ Int8GemvKernel::Int8GemvKernel(Int8GemvKernelDescriptor descriptor, MTL::Device*
   tileConfig = descriptor.tileConfig;
   memoryPrecision = descriptor.memoryPrecision;
   CCV_NNC_MFA_PRECONDITION(!batched || !fusedBias);
-  CCV_NNC_MFA_PRECONDITION(mrows <= 3 || format == 0 || format == CCV_NNC_QX_8I_ROWWISE_Q5_K || format == CCV_NNC_QX_8I_ROWWISE_Q6_K);
+  CCV_NNC_MFA_PRECONDITION(mrows <= 3 || format == 0 || format == CCV_NNC_QX_8I_ROWWISE_Q5_K || format == CCV_NNC_QX_8I_ROWWISE_Q6_K || (is_ftq(format) && mrows <= 8));
 
   source = createSource();
   if (batched)
@@ -1433,7 +1433,8 @@ std::string Int8GemvKernel::createSource() const noexcept {
     return shader;
   }
   if (is_ftq(format) || is_ftq_vr(format)) {
-    CCV_NNC_MFA_PRECONDITION(mrows >= 1 && mrows <= 3);
+    // Static-rate FTQ takes 1 to 8 rows (one decode of the code for all of them); variable rate keeps 1 to 3.
+    CCV_NNC_MFA_PRECONDITION(mrows >= 1 && mrows <= (is_ftq(format) ? 8 : 3));
     // The FTQ kernel takes an external codebook natively (log2Entries / externalTable).
     const uint32_t log2 = tmcq_codebook_log2(format);
     CCV_NNC_MFA_PRECONDITION(log2 == 0 || (log2 >= 9 && log2 <= 11));

@@ -1146,10 +1146,11 @@ TEST_CASE("ftq quadrant-folded tables match the explicit 2048-pair reference on 
 		ccv_half_precision_to_float((uint16_t*)hbias->data.u8, bias, rows);
 		ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(hbias), TENSOR_LIST(gbias), 0);
 		int m;
+		// The fused GEMV takes 1 to 8 rows of a folded table.
 		if (onehot)
-			for (m = 1; m <= 3; m++)
+			for (m = 1; m <= 8; m++)
 				REQUIRE_EQ(ftq_onehot_mismatches(gq, gbias, q8, scales, bias, rows, cols, m), 0, "FTQ fold %dx%d n%d GEMV M=%d one-hot", rows, cols, n, m);
-		// GEMV (M = 1 .. 3, the 4B shapes) and GEMM from 4 rows against resident 8I_ROWWISE of the reference codes;
+		// GEMV (M = 1 .. 8, the 4B shapes) and GEMM from 9 rows against resident 8I_ROWWISE of the reference codes;
 		// GEMV rows sum in another order, so the GEMV is compared within FP16 rounding.
 		ccv_nnc_tensor_t* const hr = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise(ftq_params(CCV_TENSOR_CPU_MEMORY, rows, cols)), 0);
 		memset(hr->data.u8, 0, out_scale_offset);
@@ -1186,7 +1187,7 @@ TEST_CASE("ftq quadrant-folded tables match the explicit 2048-pair reference on 
 				REQUIRE_EQ(ccv_nnc_cmd_exec(CMD_GEMM_FORWARD(NO_TRANSPOSE, TRANSPOSE(0, 1)), ccv_nnc_no_hint, 0, TENSOR_LIST(ga, gq, gbias), TENSOR_LIST(gb1), 0), CCV_NNC_EXEC_SUCCESS, "FTQ fold GEMM M=%d runs", mm);
 				REQUIRE_EQ(ccv_nnc_cmd_exec(CMD_GEMM_FORWARD(NO_TRANSPOSE, TRANSPOSE(0, 1)), ccv_nnc_no_hint, 0, TENSOR_LIST(gar, gr, gbias), TENSOR_LIST(gb2), 0), CCV_NNC_EXEC_SUCCESS, "8I_ROWWISE GEMM M=%d runs", mr);
 				ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(gb1, gb2), TENSOR_LIST(hb1, hb2), 0);
-				if (mm >= 4) {
+				if (mm >= 9) {
 					REQUIRE_EQ(memcmp(hb1->data.u8, hb2->data.u8, (size_t)mm * rows * 2), 0, "FTQ fold %dx%d n%d pass %d GEMM M=%d equals 8I_ROWWISE", rows, cols, n, pass, mm);
 				} else {
 					// The fused GEMV against an FP64 sum of the reference codes: within two FP16 roundings of the
@@ -1239,6 +1240,98 @@ TEST_CASE("ftq quadrant-folded tables match the explicit 2048-pair reference on 
 		ccv_nnc_tensor_free(gq);
 		ccv_nnc_tensor_free(hq);
 	}
+	ccfree(base);
+}
+
+TEST_CASE("mps ftq fused gemv takes 4 to 8 rows of a folded table, also with a bias and an activation view at a row offset")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_GEMM_FORWARD, CCV_NNC_BACKEND_MPS));
+	int8_t* const base = ftq_fold_base_new(0x0f18u);
+	const int slot = ccv_nnc_codebook_register_with_flags(base, 512, CCV_NNC_CODEBOOK_FOLD);
+	REQUIRE(slot >= 1, "folded table registers");
+	const int rows = 272, cols = 512, n = 40;
+	const int format = ftq_format(n) | (slot << CCV_NNC_CODEBOOK_SLOT_SHIFT);
+	ccv_nnc_tensor_t* const hq = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_CPU_MEMORY, rows, cols), format), 0);
+	ccv_nnc_tensor_t* const gq = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_params(CCV_TENSOR_GPU_MEMORY, rows, cols), format), 0);
+	ftq_fill(hq->data.u8, ccv_nnc_tensor_data_size_without_padding(hq->info), format, rows, cols, 0xf1f1u);
+	ccv_nnc_tensor_param_t bias_params = ftq_params(CCV_TENSOR_CPU_MEMORY, rows, 0);
+	bias_params.dim[1] = 0;
+	ccv_nnc_tensor_t* const hbias = ccv_nnc_tensor_new(0, bias_params, 0);
+	bias_params.type = CCV_TENSOR_GPU_MEMORY;
+	ccv_nnc_tensor_t* const gbias = ccv_nnc_tensor_new(0, bias_params, 0);
+	int i, k;
+	for (i = 0; i < rows; i++)
+	{
+		const float v = ftq_bias_value(i);
+		ccv_float_to_half_precision(&v, (uint16_t*)hbias->data.u8 + i, 1);
+	}
+	// 10 activation rows; the GEMMs below take rows 1 .. M, as a view (dataof > 0) and as a copy.
+	ccv_nnc_tensor_t* const ha = ccv_nnc_tensor_new(0, ftq_params(CCV_TENSOR_CPU_MEMORY, 10, cols), 0);
+	for (i = 0; i < 10; i++)
+		for (k = 0; k < cols; k++)
+		{
+			const float v = ftq_activation_value(i, k);
+			ccv_float_to_half_precision(&v, (uint16_t*)ha->data.u8 + (size_t)i * cols + k, 1);
+		}
+	ccv_nnc_tensor_t* const ga = ccv_nnc_tensor_new(0, ftq_params(CCV_TENSOR_GPU_MEMORY, 10, cols), 0);
+	ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(hq, hbias, ha), TENSOR_LIST(gq, gbias, ga), 0);
+	int m, with_bias;
+	for (m = 4; m <= 9; m++)
+		for (with_bias = 0; with_bias < 2; with_bias++)
+		{
+			ccv_nnc_tensor_view_t* const av = ccv_nnc_tensor_view_new(ga, ftq_params(CCV_TENSOR_GPU_MEMORY, m, cols), DIM_ALLOC(1, 0), DIM_ALLOC(cols, 1));
+			ccv_nnc_tensor_t* const hc = ccv_nnc_tensor_new(0, ftq_params(CCV_TENSOR_CPU_MEMORY, m, cols), 0);
+			memcpy(hc->data.u8, ha->data.u8 + (size_t)cols * 2, (size_t)m * cols * 2);
+			ccv_nnc_tensor_t* const gc = ccv_nnc_tensor_new(0, ftq_params(CCV_TENSOR_GPU_MEMORY, m, cols), 0);
+			ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(hc), TENSOR_LIST(gc), 0);
+			ccv_nnc_tensor_t* const gb1 = ccv_nnc_tensor_new(0, ftq_params(CCV_TENSOR_GPU_MEMORY, m, rows), 0);
+			ccv_nnc_tensor_t* const gb2 = ccv_nnc_tensor_new(0, ftq_params(CCV_TENSOR_GPU_MEMORY, m, rows), 0);
+			ccv_nnc_tensor_t* const hb1 = ccv_nnc_tensor_new(0, ftq_params(CCV_TENSOR_CPU_MEMORY, m, rows), 0);
+			ccv_nnc_tensor_t* const hb2 = ccv_nnc_tensor_new(0, ftq_params(CCV_TENSOR_CPU_MEMORY, m, rows), 0);
+			REQUIRE_EQ(ccv_nnc_cmd_exec(CMD_GEMM_FORWARD(NO_TRANSPOSE, TRANSPOSE(0, 1)), ccv_nnc_no_hint, 0, TENSOR_LIST((ccv_nnc_tensor_t*)av, gq, with_bias ? gbias : 0), TENSOR_LIST(gb1), 0), CCV_NNC_EXEC_SUCCESS, "M=%d bias=%d view runs", m, with_bias);
+			REQUIRE_EQ(ccv_nnc_cmd_exec(CMD_GEMM_FORWARD(NO_TRANSPOSE, TRANSPOSE(0, 1)), ccv_nnc_no_hint, 0, TENSOR_LIST(gc, gq, with_bias ? gbias : 0), TENSOR_LIST(gb2), 0), CCV_NNC_EXEC_SUCCESS, "M=%d bias=%d copy runs", m, with_bias);
+			ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(gb1, gb2), TENSOR_LIST(hb1, hb2), 0);
+			REQUIRE_EQ(memcmp(hb1->data.u8, hb2->data.u8, (size_t)m * rows * 2), 0, "M=%d bias=%d: the activation view at row 1 equals its copy", m, with_bias);
+			// Up to 8 rows (the fused GEMV), each output row is the same row's GEMV alone within FP16 rounding; 9 rows
+			// take the scaled GEMM, which quantizes the activations.
+			if (m <= 8) {
+			float* const f = (float*)ccmalloc(sizeof(float) * m * rows);
+			ccv_half_precision_to_float((uint16_t*)hb1->data.u8, f, (size_t)m * rows);
+			int bad = 0;
+			for (i = 0; i < m; i++)
+			{
+				ccv_nnc_tensor_view_t* const a1 = ccv_nnc_tensor_view_new(ga, ftq_params(CCV_TENSOR_GPU_MEMORY, 1, cols), DIM_ALLOC(1 + i, 0), DIM_ALLOC(cols, 1));
+				ccv_nnc_tensor_t* const g1 = ccv_nnc_tensor_new(0, ftq_params(CCV_TENSOR_GPU_MEMORY, 1, rows), 0);
+				ccv_nnc_tensor_t* const h1 = ccv_nnc_tensor_new(0, ftq_params(CCV_TENSOR_CPU_MEMORY, 1, rows), 0);
+				REQUIRE_EQ(ccv_nnc_cmd_exec(CMD_GEMM_FORWARD(NO_TRANSPOSE, TRANSPOSE(0, 1)), ccv_nnc_no_hint, 0, TENSOR_LIST((ccv_nnc_tensor_t*)a1, gq, with_bias ? gbias : 0), TENSOR_LIST(g1), 0), CCV_NNC_EXEC_SUCCESS, "row %d runs", i);
+				ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(g1), TENSOR_LIST(h1), 0);
+				float* const f1 = (float*)ccmalloc(sizeof(float) * rows);
+				ccv_half_precision_to_float((uint16_t*)h1->data.u8, f1, rows);
+				for (k = 0; k < rows; k++)
+					if (fabsf(f1[k] - f[(size_t)i * rows + k]) > fabsf(f1[k]) * (2.0f / 1024) + 1e-3f)
+						bad++;
+				ccfree(f1);
+				ccv_nnc_tensor_free(h1);
+				ccv_nnc_tensor_free(g1);
+				ccv_nnc_tensor_view_free(a1);
+			}
+			ccfree(f);
+			REQUIRE_EQ(bad, 0, "M=%d bias=%d: each row within FP16 rounding of its one-row GEMV", m, with_bias);
+			}
+			ccv_nnc_tensor_free(hb2);
+			ccv_nnc_tensor_free(hb1);
+			ccv_nnc_tensor_free(gb2);
+			ccv_nnc_tensor_free(gb1);
+			ccv_nnc_tensor_free(gc);
+			ccv_nnc_tensor_free(hc);
+			ccv_nnc_tensor_view_free(av);
+		}
+	ccv_nnc_tensor_free(ga);
+	ccv_nnc_tensor_free(ha);
+	ccv_nnc_tensor_free(gbias);
+	ccv_nnc_tensor_free(hbias);
+	ccv_nnc_tensor_free(gq);
+	ccv_nnc_tensor_free(hq);
 	ccfree(base);
 }
 
@@ -2166,8 +2259,10 @@ static int ftq_fold_rate_checks(const int slot, const int8_t* const base, const 
 	}
 	ccv_half_precision_to_float((uint16_t*)hbias->data.u8, bias, rows);
 	ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(hbias), TENSOR_LIST(gbias), 0);
+	// The fused GEMV takes 1 to 8 rows of a folded table, 1 to 3 of a COSET64 one.
+	const int gemv_rows = ccv_nnc_codebook_flags(slot) == CCV_NNC_CODEBOOK_FOLD ? 8 : 3;
 	if (onehot)
-		for (m = 1; m <= 3; m++)
+		for (m = 1; m <= gemv_rows; m++)
 			FTQ_VR_EXPECT(ftq_onehot_mismatches(gq, gbias, q8, scales, bias, rows, cols, m) == 0, "fold %dx%d n%d GEMV M=%d one-hot", rows, cols, n, m);
 	ccv_nnc_tensor_t* const hr = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise(ftq_params(CCV_TENSOR_CPU_MEMORY, rows, cols)), 0);
 	memset(hr->data.u8, 0, out_scale_offset);
@@ -2175,7 +2270,7 @@ static int ftq_fold_rate_checks(const int slot, const int8_t* const base, const 
 	memcpy(hr->data.u8 + out_scale_offset, hq->data.u8 + schedule.scale_offset, rows * 2);
 	ccv_nnc_tensor_t* const gr = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise(ftq_params(CCV_TENSOR_GPU_MEMORY, rows, cols)), 0);
 	ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(hr), TENSOR_LIST(gr), 0);
-	// M = 1 .. 3 without onehot: the fused GEMV within rounding of an FP64 sum; M = 4, 8, 64: the GEMM equals the GEMM on
+	// M up to gemv_rows without onehot: the fused GEMV within rounding of an FP64 sum; above: the GEMM equals the GEMM on
 	// the resident reference codes, both passes. The reference GEMM takes at least 9 rows (the first M are the same), so
 	// it never runs the 8I_ROWWISE vector kernel, which sums in another order.
 	static const int ms[] = { 1, 2, 3, 4, 8, 64 };
@@ -2187,7 +2282,7 @@ static int ftq_fold_rate_checks(const int slot, const int8_t* const base, const 
 		for (mi = 0; mi < (int)(sizeof(ms) / sizeof(ms[0])); mi++)
 		{
 			const int mm = ms[mi];
-			if (mm < 4 && (onehot || pass == 1))
+			if (mm <= gemv_rows && (onehot || pass == 1))
 				continue;
 			const int mr = mm < 9 ? 9 : mm;
 			ccv_nnc_tensor_t* const har = ccv_nnc_tensor_new(0, ftq_params(CCV_TENSOR_CPU_MEMORY, mr, cols), 0);
@@ -2207,7 +2302,7 @@ static int ftq_fold_rate_checks(const int slot, const int8_t* const base, const 
 			ccv_nnc_tensor_t* const hb2 = ccv_nnc_tensor_new(0, ftq_params(CCV_TENSOR_CPU_MEMORY, mr, rows), 0);
 			ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(ha, har), TENSOR_LIST(ga, gar), 0);
 			FTQ_VR_EXPECT(ccv_nnc_cmd_exec(CMD_GEMM_FORWARD(NO_TRANSPOSE, TRANSPOSE(0, 1)), ccv_nnc_no_hint, 0, TENSOR_LIST(ga, gq, gbias), TENSOR_LIST(gb1), 0) == CCV_NNC_EXEC_SUCCESS, "fold %dx%d n%d GEMM M=%d runs", rows, cols, n, mm);
-			if (mm >= 4)
+			if (mm > gemv_rows)
 			{
 				FTQ_VR_EXPECT(ccv_nnc_cmd_exec(CMD_GEMM_FORWARD(NO_TRANSPOSE, TRANSPOSE(0, 1)), ccv_nnc_no_hint, 0, TENSOR_LIST(gar, gr, gbias), TENSOR_LIST(gb2), 0) == CCV_NNC_EXEC_SUCCESS, "8I_ROWWISE GEMM M=%d runs", mr);
 				ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(gb1, gb2), TENSOR_LIST(hb1, hb2), 0);

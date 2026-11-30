@@ -60,8 +60,8 @@ void ccv_nnc_mfa_encode_scaled_gemv(ccv_nnc_mfa_context_t* context, ccv_nnc_mfa_
   }
   CCV_NNC_MFA_PRECONDITION(num_tensors == 3 || num_tensors == 4);
   CCV_NNC_MFA_PRECONDITION((params.fused_bias && num_tensors == 4) || (!params.fused_bias && num_tensors == 3));
-  // Packed formats have kernels up to 3 rows; Q8_0, Q5_K and Q6_K rowwise weights take up to 8.
-  CCV_NNC_MFA_PRECONDITION(params.mrows >= 1 && params.mrows <= ((params.format == 0 || params.format == CCV_NNC_QX_8I_ROWWISE_Q5_K || params.format == CCV_NNC_QX_8I_ROWWISE_Q6_K) ? 8 : 3));
+  // Packed formats have kernels up to 3 rows; Q8_0, Q5_K, Q6_K rowwise and static-rate FTQ weights take up to 8.
+  CCV_NNC_MFA_PRECONDITION(params.mrows >= 1 && params.mrows <= ((params.format == 0 || params.format == CCV_NNC_QX_8I_ROWWISE_Q5_K || params.format == CCV_NNC_QX_8I_ROWWISE_Q6_K || is_ftq(params.format)) ? 8 : 3));
   const uint32_t batchDimension = params.batch_dimension > 1 ? params.batch_dimension : 1;
   const uint32_t vectorRowStride = params.vector_row_stride ? params.vector_row_stride : params.ncols;
   const uint32_t outputRowStride = params.output_row_stride ? params.output_row_stride : params.nrows;
