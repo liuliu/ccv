@@ -1455,7 +1455,7 @@ void ccv_bfloat_to_half_precision(const uint16_t* h, uint16_t* f, size_t len)
 		union {
 			uint16_t h[2];
 			uint32_t p;
-		} u = { .h = { 0, f[i] } };
+		} u = { .h = { 0, h[i] } };
 		f[i] = _ccv_base_table[(u.p >> 23) & 0x1ff] + ((u.p & 0x007fffff) >> _ccv_shift_table[(u.p >> 23) & 0x1ff]);
 	}
 }
@@ -1824,7 +1824,7 @@ void ccv_bfloat_to_double(const uint16_t* h, double* f, size_t len)
 		union {
 			float v;
 			uint16_t h[2];
-		} u = { .h = { 0, h[1] } };
+		} u = { .h = { 0, h[i] } };
 		f[i] = u.v;
 	}
 }

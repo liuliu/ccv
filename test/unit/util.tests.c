@@ -442,4 +442,26 @@ TEST_CASE("half precision and float-point conversion")
 	ccfree(c);
 }
 
+TEST_CASE("bfloat to half precision and double conversion")
+{
+	float f[64], hf[64];
+	uint16_t bf[64], h[64], h_ref[64];
+	double d[64];
+	int i;
+	for (i = 0; i < 64; i++)
+		f[i] = (i - 32) * 0.5f;
+	ccv_float_to_bfloat(f, bf, 64);
+	ccv_bfloat_to_float(bf, f, 64);
+	ccv_float_to_half_precision(f, h_ref, 64);
+	memset(h, 0xa5, sizeof(h));
+	ccv_bfloat_to_half_precision(bf, h, 64);
+	REQUIRE_ARRAY_EQ(uint16_t, h_ref, h, 64, "bfloat to half precision should match converting via float");
+	ccv_half_precision_to_float(h, hf, 64);
+	REQUIRE_ARRAY_EQ_WITH_TOLERANCE(float, f, hf, 64, 1e-5, "bfloat to half precision values should round-trip");
+	memset(d, 0, sizeof(d));
+	ccv_bfloat_to_double(bf, d, 64);
+	for (i = 0; i < 64; i++)
+		REQUIRE_EQ_WITH_TOLERANCE(d[i], (double)f[i], 1e-12, "bfloat to double should match element %d", i);
+}
+
 #include "case_main.h"
