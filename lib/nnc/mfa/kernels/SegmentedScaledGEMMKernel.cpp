@@ -165,6 +165,13 @@ SegmentedScaledGEMMKernel::SegmentedScaledGEMMKernel(
     options->setLanguageVersion(MTL::LanguageVersion(0x40000));
   library = NS::TransferPtr(device->newLibrary(string, options.get(), &error));
   CCV_NNC_MFA_CHECK_ERROR(error);
+  if (ccv_nnc_mfa_ftq_rate(format)) {
+    auto fnName = NS::String::string("segmented_scaled_gemm_expand_ftq_fold", NS::UTF8StringEncoding);
+    auto fn = NS::TransferPtr(library->newFunction(fnName));
+    CCV_NNC_MFA_PRECONDITION(fn.get() != nullptr);
+    foldTablePipeline = NS::TransferPtr(device->newComputePipelineState(fn.get(), &error));
+    CCV_NNC_MFA_CHECK_ERROR(error);
+  }
 }
 
 uint16_t SegmentedScaledGEMMKernel::threadgroupSize(MTL::ComputePipelineState* const pipelineState) const noexcept
@@ -182,6 +189,8 @@ bool SegmentedScaledGEMMKernel::fusesPackedFormat(uint32_t format, uint64_t M, u
 {
   if (format == 0 || (format & ~CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK) != 0)
     return false;
+  if (ccv_nnc_mfa_ftq_rate(format))
+    return (N % 64) == 0 && (K % 64) == 0 && M <= (uint64_t)binCount * 1024;
   // Whole decoder blocks: TMCQ's register tiles are 32 x 64 x 64 (BLOCK_N = 64 columns, K in steps of 64); the other
   // packed decoders assume every packed row is whole 256-weight groups and every 128 or 256 column tile is full.
   if (ccv_nnc_mfa_tmcq_rate(format) ? ((N % 64) != 0 || (K % 64) != 0) : ((N % 256) != 0 || (K % 256) != 0))
@@ -201,6 +210,13 @@ bool SegmentedScaledGEMMKernel::fusesPackedFormat(uint32_t format, uint64_t M, u
   return M <= (uint64_t)binCount * 64;
 }
 
+uint16_t SegmentedScaledGEMMKernel::registerTileRows(uint32_t format, uint64_t M, uint32_t binCount) noexcept
+{
+  if (ccv_nnc_mfa_ftq_rate(format) >= 32 && M >= (uint64_t)binCount * 32)
+    return 64;
+  return 32;
+}
+
 std::string SegmentedScaledGEMMKernel::createSource() const noexcept
 {
   CodeWriter source;
@@ -210,15 +226,17 @@ std::string SegmentedScaledGEMMKernel::createSource() const noexcept
   source.SetValue("SIMDGROUPS", std::to_string(executionSIMDGroups));
   source.SetValue("IO_TYPE", ioPrecision.name());
   const uint32_t tmcqRate = ccv_nnc_mfa_tmcq_rate(format);
+  const uint32_t ftqRate = ccv_nnc_mfa_ftq_rate(format);
+  const uint32_t tileRate = tmcqRate ? tmcqRate : ftqRate;
   std::string packedRowBytes;
-  if (tmcqRate) {
+  if (tileRate) {
     // The weight is a grid of 16 x 16 tiles, 2n bytes each, row-major over the grid. An expert's
     // rows and a SIMD group's first row are multiples of 16, so their byte offset is still rows times
     // the average row size K / 16 tiles x 2n bytes / 16 rows = K n / 128 bytes, a whole number since the fused
     // path takes K % 64 == 0 (fusesPackedFormat): K / 64 * n / 2. Only addressing inside a SIMD group's rows is by
     // tile.
-    packedRowBytes = "(K / 64u * " + std::to_string(tmcqRate / 2) + "u)";
-    source.SetValue("TMCQ_RATE", std::to_string(tmcqRate));
+    packedRowBytes = "(K / 64u * " + std::to_string(tileRate / 2) + "u)";
+    source.SetValue("TMCQ_RATE", std::to_string(tileRate));
   } else if (format) {
     Dequantize8iRowwiseXDescriptor packed = {};
     packed.format = format;
@@ -230,10 +248,10 @@ std::string SegmentedScaledGEMMKernel::createSource() const noexcept
   }
   if (format) {
     source.SetValue("PACKED_ROW_BYTES", packedRowBytes);
-    // TMCQ takes the weight's pair table at buffer(7).
-    source.SetValue("TMCQ_CODEBOOK_ARGUMENT", tmcqRate ? "    device const ushort* codebook [[buffer(7)]],\n" : "");
-    source.SetValue("REGISTER_WEIGHT_ROW_OFFSET", tmcqRate ?
-      "  // B stays at the SIMD group's first row: TMCQ tiles are addressed in decode_weight_tiles." :
+    // TMCQ takes the raw 512-pair table at buffer(7); FTQ takes the expanded 2048-entry fold LUT in scratch at buffer(7).
+    source.SetValue("TMCQ_CODEBOOK_ARGUMENT", tileRate ? "    device const ushort* codebook [[buffer(7)]],\n" : "");
+    source.SetValue("REGISTER_WEIGHT_ROW_OFFSET", tileRate ?
+      "  // B stays at the SIMD group's first row: TMCQ / FTQ tiles are addressed in decode_weight_tiles." :
       "  B += uint(origin.y) * " + packedRowBytes + ";");
   }
   source.SetValue("MAX_TILE_RECORDS_CONSTANT", loadM ? "" : "constant uint max_tile_records [[function_constant(6)]];\n");
@@ -369,16 +387,73 @@ inline uint4 tmcq_decode_row_bytes(device const uint* tile, uint n, uint r, thre
   return uint4(t[0] | (t[1] << 16), t[2] | (t[3] << 16), t[4] | (t[5] << 16), t[6] | (t[7] << 16));
 }
 )";
+  } else if (ftqRate) {
+    source += R"(
+// Expands the 512 non-negative int8 base pairs into the 2048-entry sparse fold LUT in scratch:
+// entry (h >> 15) & 0x103ff gives the signed int8 pair (q0 low byte, q1 high byte) for h = state * 0x83DCD12D.
+[[kernel, max_total_threads_per_threadgroup(256)]] void segmented_scaled_gemm_expand_ftq_fold(
+    device const char* pairs [[buffer(0)]],
+    device ushort* table [[buffer(1)]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+  for (uint i = tid; i < 2048u; i += 256u) {
+    const uint k = (i >> 1) & 511u;
+    const int x = (i & 1u) ? -int(pairs[2u * k]) : int(pairs[2u * k]);
+    const int y = (i >> 10) ? -int(pairs[2u * k + 1u]) : int(pairs[2u * k + 1u]);
+    table[(i & 1023u) | ((i >> 10) << 16)] = ushort((uchar)x) | (ushort((uchar)y) << 8);
+  }
+}
+
+inline uint tmcq_funnel(uint lo, uint hi, uint o)
+{
+  return (lo >> o) | ((hi << 1) << (31u - o));
+}
+
+inline uint4 ftq_decode_row_bytes(device const uint* tile, uint n, uint r, device const ushort* table)
+{
+  const int words = int(n >> 1);
+  const int first = int(r * n + (n >> 3)) - 16;
+  const int w = first >> 5; // -1 only for row 0
+  const uint s0 = uint(first) & 31u;
+  const int i0 = w < 0 ? w + words : w;
+  const int i1 = w + 1 >= words ? w + 1 - words : w + 1;
+  const int i2 = w + 2 >= words ? w + 2 - words : w + 2;
+  const uint w0 = tile[i0];
+  const uint w1 = tile[i1];
+  const uint w2 = tile[i2];
+  const uint a = tmcq_funnel(w0, w1, s0);
+  const uint b = tmcq_funnel(w1, w2, s0);
+  const ulong lo = ((ulong)b << 32) | a;
+)";
+    if (ftqRate > 48) {
+      source += R"(  const int i3 = w + 3 >= words ? w + 3 - words : w + 3;
+  const uint c3 = tmcq_funnel(w2, tile[i3], s0);
+  const ulong hi = ((ulong)c3 << 32) | b;
+)";
+    } else {
+      source += "  const ulong hi = 0;\n";
+    }
+    source += R"(  uint t[8];
+  #pragma clang loop unroll(full)
+  for (uint i = 0; i < 8u; ++i)
+  {
+    const uint k = (((i + 1u) * n) >> 3) - (n >> 3);
+    const uint state = (k <= 48u ? uint(lo >> k) : uint(hi >> (k - 32u))) & 0xffffu;
+    t[i] = table[((state * 0x83DCD12Du) >> 15) & 0x103ffu];
+  }
+  return uint4(t[0] | (t[1] << 16), t[2] | (t[3] << 16), t[4] | (t[5] << 16), t[6] | (t[7] << 16));
+}
+)";
   } else if (format && format != CCV_NNC_QX_8I_ROWWISE_Q2_K)
     source += Dequantize8iRowwiseXKernel::createDecodeGroupSource(format);
   if (blockDimensions[2] == 64) {
-    // Register operands: each SIMD group owns 32 rows x 32 columns of the output and the
+    // Register operands: each SIMD group owns 32 (or 64 for FTQ) rows x 32 columns of the output and the
     // SIMD groups sit side by side along N. A SIMD group loads its activation fragments and
     // expands its own weight fragments straight into registers, so no tile goes through
     // threadgroup memory or waits on a threadgroup barrier per K step. Fragment layout and
     // MPP register assembly follow NAInt8MatMulKernel's register path.
-    CCV_NNC_MFA_PRECONDITION(format == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS || format == CCV_NNC_QX_8I_ROWWISE_Q2_K || format == CCV_NNC_QX_8I_ROWWISE_IQ3_XXS || tmcqRate);
-    CCV_NNC_MFA_PRECONDITION(blockDimensions[0] == 32 && blockDimensions[1] == 32 * executionSIMDGroups);
+    CCV_NNC_MFA_PRECONDITION(format == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS || format == CCV_NNC_QX_8I_ROWWISE_Q2_K || format == CCV_NNC_QX_8I_ROWWISE_IQ3_XXS || tileRate);
+    CCV_NNC_MFA_PRECONDITION((blockDimensions[0] == 32 || (blockDimensions[0] == 64 && ftqRate)) && blockDimensions[1] == 32 * executionSIMDGroups);
     source += R"(
 // A 16x16 fragment has eight values per lane: four adjacent columns in each of
 // two rows eight apart. A SIMD group owns a 2x2 array of fragments, where
@@ -539,6 +614,25 @@ __attribute__((always_inline)) inline void decode_weight_tiles(thread register_t
   }
 }
 )";
+    } else if (ftqRate) {
+      source += R"(
+// FTQ reads the pre-expanded 2048-entry fold table from device memory (4 KB active footprint in L1):
+// no threadgroup copy and no barrier before the K loop.
+struct decode_tables {
+  device const ushort* table;
+};
+
+__attribute__((always_inline)) inline void decode_weight_tiles(thread register_tile (&tiles)[2],
+    const device uchar* B, decode_tables tables, uint k, short2 origin) {
+  const device uint* tile = (const device uint*)B + (k + uint(origin.x) * 4u) / 16u * ({{TMCQ_RATE}}u / 2u);
+  #pragma clang loop unroll(full)
+  for (short n = 0; n < 2; ++n) {
+    #pragma clang loop unroll(full)
+    for (short r = 0; r < 2; ++r)
+      set_fragments(tiles, n, r, ftq_decode_row_bytes(tile + uint(n) * (K / 16u) * ({{TMCQ_RATE}}u / 2u), {{TMCQ_RATE}}u, uint(origin.y) + uint(r) * 8u, tables.table));
+  }
+}
+)";
     } else {
       CCV_NNC_MFA_PRECONDITION(format == CCV_NNC_QX_8I_ROWWISE_Q2_K);
       source += R"(
@@ -612,7 +706,9 @@ __attribute__((always_inline)) inline void multiply_register_tiles(thread accumu
     }
   }
 }
-
+)";
+    if (blockDimensions[0] == 32) {
+      source += R"(
 template<bool full_rows>
 inline void multiply_register(const device int8_t* A, const device uchar* B, decode_tables tables,
     device {{IO_TYPE}}* C, const device {{IO_TYPE}}* A_scale, const device {{IO_TYPE}}* B_scale,
@@ -629,20 +725,40 @@ inline void multiply_register(const device int8_t* A, const device uchar* B, dec
   for (uint block = 0; block < K / 512u; ++block) {
     threadgroup_barrier(mem_flags::mem_none);
     for (uint k = block * 512u; k < block * 512u + 512u; k += 64u) {
-      register_tile a[2], b[2];
+)";
+      if (ftqRate) {
+        source += R"(      register_tile b[2];
+      decode_weight_tiles(b, B, tables, k, origin);
+      register_tile a[2];
+      load_activation_tiles<full_rows>(a, A + k, rows, origin);
+)";
+      } else {
+        source += R"(      register_tile a[2], b[2];
       load_activation_tiles<full_rows>(a, A + k, rows, origin);
       decode_weight_tiles(b, B, tables, k, origin);
-      multiply_register_tiles(accum, a[0], b[0]);
+)";
+      }
+      source += R"(      multiply_register_tiles(accum, a[0], b[0]);
       multiply_register_tiles(accum, a[1], b[1]);
     }
   }
-  // K is a multiple of 64 (TMCQ) or 256 (other packed formats).
+  // K is a multiple of 64 (TMCQ / FTQ) or 256 (other packed formats).
   #pragma clang loop unroll(disable)
   for (uint k = K / 512u * 512u; k < K; k += 64u) {
-    register_tile a[2], b[2];
+)";
+      if (ftqRate) {
+        source += R"(    register_tile b[2];
+    decode_weight_tiles(b, B, tables, k, origin);
+    register_tile a[2];
+    load_activation_tiles<full_rows>(a, A + k, rows, origin);
+)";
+      } else {
+        source += R"(    register_tile a[2], b[2];
     load_activation_tiles<full_rows>(a, A + k, rows, origin);
     decode_weight_tiles(b, B, tables, k, origin);
-    multiply_register_tiles(accum, a[0], b[0]);
+)";
+      }
+      source += R"(    multiply_register_tiles(accum, a[0], b[0]);
     multiply_register_tiles(accum, a[1], b[1]);
   }
   C += size_t(origin.y) * N + origin.x;
@@ -661,7 +777,76 @@ inline void multiply_register(const device int8_t* A, const device uchar* B, dec
     }
   }
 }
+)";
+    } else {
+      source += R"(
+// 64-row register tile: decodes weights once per K64 step and multiplies two 32-row activation tiles.
+template<bool full_rows, bool two_halves>
+__attribute__((always_inline)) inline void multiply_register_k64(thread accumulator_tile (&accum)[2],
+    const device int8_t* A, const device uchar* B, decode_tables tables, uint k, short rows, short2 origin) {
+  register_tile b[2];
+  decode_weight_tiles(b, B, tables, k, origin);
+  {
+    register_tile a[2];
+    load_activation_tiles<full_rows || two_halves>(a, A + k, rows, origin);
+    multiply_register_tiles(accum[0], a[0], b[0]);
+    multiply_register_tiles(accum[0], a[1], b[1]);
+  }
+  if (two_halves) {
+    register_tile a[2];
+    load_activation_tiles<full_rows>(a, A + 32u * K + k, rows - 32, origin);
+    multiply_register_tiles(accum[1], a[0], b[0]);
+    multiply_register_tiles(accum[1], a[1], b[1]);
+  }
+}
 
+template<bool full_rows, bool two_halves>
+inline void multiply_register(const device int8_t* A, const device uchar* B, decode_tables tables,
+    device {{IO_TYPE}}* C, const device {{IO_TYPE}}* A_scale, const device {{IO_TYPE}}* B_scale,
+    short rows, ushort lane) {
+  const short2 origin = register_fragment_coordinate(lane);
+  A += origin.y * K + origin.x * 4;
+{{REGISTER_WEIGHT_ROW_OFFSET}}
+  accumulator_tile accum[2];
+  #pragma clang loop unroll(full)
+  for (short h = 0; h < 2; ++h) {
+    #pragma clang loop unroll(full)
+    for (short i = 0; i < 4; ++i)
+      accum[h].fragments[i] = vec<int32_t, 8>(0);
+  }
+  // Keep the SIMD groups in step every K512 so they share activation lines in cache.
+  #pragma clang loop unroll(disable)
+  for (uint block = 0; block < K / 512u; ++block) {
+    threadgroup_barrier(mem_flags::mem_none);
+    for (uint k = block * 512u; k < block * 512u + 512u; k += 64u)
+      multiply_register_k64<full_rows, two_halves>(accum, A, B, tables, k, rows, origin);
+  }
+  // K is a multiple of 64.
+  #pragma clang loop unroll(disable)
+  for (uint k = K / 512u * 512u; k < K; k += 64u)
+    multiply_register_k64<full_rows, two_halves>(accum, A, B, tables, k, rows, origin);
+  C += size_t(origin.y) * N + origin.x;
+  #pragma clang loop unroll(full)
+  for (short h = 0; h < (two_halves ? 2 : 1); ++h) {
+    #pragma clang loop unroll(full)
+    for (short m = 0; m < 2; ++m) {
+      #pragma clang loop unroll(full)
+      for (short n = 0; n < 2; ++n) {
+        #pragma clang loop unroll(full)
+        for (short i = 0; i < 8; ++i) {
+          const short row = h * 32 + m * 16 + (i / 4) * 8;
+          const short col = n * 16 + i % 4;
+          if ((h == 0 && two_halves) || full_rows || row < rows - origin.y)
+            C[size_t(row) * N + col] = ({{IO_TYPE}})(float(accum[h].fragments[m * 2 + n][i]) *
+              float(A_scale[origin.y + row]) * float(B_scale[origin.x + col]));
+        }
+      }
+    }
+  }
+}
+)";
+    }
+    source += R"(
 [[kernel, max_total_threads_per_threadgroup({{SIMDGROUPS}} * 32)]] void segmented_scaled_gemm(
     device int8_t* A_buf [[buffer(0)]],
     device const uchar* B_buf [[buffer(1)]],
@@ -678,7 +863,7 @@ inline void multiply_register(const device int8_t* A, const device uchar* B, dec
   const uint local_row = record.local_row;
   if (n_start >= N || local_row >= record.count)
     return;
-  // Register-tile formats need N % 64 == 0 (TMCQ) or N % 256 == 0, so every column tile is full.
+  // Register-tile formats need N % 64 == 0 (TMCQ / FTQ) or N % 256 == 0, so every column tile is full.
   const uint m_count = min(M_block, record.count - local_row);
   const uint col = sgid * 32u;
   const short rows = m_count;
@@ -717,12 +902,17 @@ inline void multiply_register(const device int8_t* A, const device uchar* B, dec
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const decode_tables tables = { table };
 )";
+    } else if (ftqRate) {
+      source += R"(
+  const decode_tables tables = { codebook };
+)";
     } else {
       source += R"(
   const decode_tables tables = {};
 )";
     }
-    source += R"(
+    if (blockDimensions[0] == 32) {
+      source += R"(
   // The row check uses the whole threadgroup tile, because multiply_register
   // contains threadgroup barriers.
   if (m_count == M_block)
@@ -731,6 +921,19 @@ inline void multiply_register(const device int8_t* A, const device uchar* B, dec
     multiply_register<false>(A_buf, B_buf, tables, C_buf, A_scale_buf, B_scale_buf, rows, lane);
 }
 )";
+    } else {
+      source += R"(
+  if (m_count == 64u)
+    multiply_register<true, true>(A_buf, B_buf, tables, C_buf, A_scale_buf, B_scale_buf, rows, lane);
+  else if (m_count > 32u)
+    multiply_register<false, true>(A_buf, B_buf, tables, C_buf, A_scale_buf, B_scale_buf, rows, lane);
+  else if (m_count == 32u)
+    multiply_register<true, false>(A_buf, B_buf, tables, C_buf, A_scale_buf, B_scale_buf, rows, lane);
+  else
+    multiply_register<false, false>(A_buf, B_buf, tables, C_buf, A_scale_buf, B_scale_buf, rows, lane);
+}
+)";
+    }
     return source.ToString();
   }
   if (format) {

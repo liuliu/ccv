@@ -38,8 +38,8 @@ void ccv_nnc_mfa_encode_scaled_gemv(ccv_nnc_mfa_context_t* context, ccv_nnc_mfa_
   }
   CCV_NNC_MFA_PRECONDITION(num_tensors == 3 || num_tensors == 4);
   CCV_NNC_MFA_PRECONDITION((params.fused_bias && num_tensors == 4) || (!params.fused_bias && num_tensors == 3));
-  // Packed formats have kernels up to 3 rows; Q8_0, Q5_K and Q6_K rowwise weights take up to 8.
-  CCV_NNC_MFA_PRECONDITION(params.mrows >= 1 && params.mrows <= ((params.format == 0 || params.format == CCV_NNC_QX_8I_ROWWISE_Q5_K || params.format == CCV_NNC_QX_8I_ROWWISE_Q6_K) ? 8 : 3));
+  // Packed formats have kernels up to 3 rows; Q8_0, Q5_K, Q6_K rowwise and static-rate FTQ weights take up to 8.
+  CCV_NNC_MFA_PRECONDITION(params.mrows >= 1 && params.mrows <= ((params.format == 0 || params.format == CCV_NNC_QX_8I_ROWWISE_Q5_K || params.format == CCV_NNC_QX_8I_ROWWISE_Q6_K || ccv_nnc_mfa_ftq_rate(params.format)) ? 8 : 3));
   const uint32_t batchDimension = params.batch_dimension > 1 ? params.batch_dimension : 1;
   const uint32_t vectorRowStride = params.vector_row_stride ? params.vector_row_stride : params.ncols;
   const uint32_t outputRowStride = params.output_row_stride ? params.output_row_stride : params.nrows;
@@ -51,9 +51,9 @@ void ccv_nnc_mfa_encode_scaled_gemv(ccv_nnc_mfa_context_t* context, ccv_nnc_mfa_
     CCV_NNC_MFA_PRECONDITION(params.batch_stride_output > 0);
     CCV_NNC_MFA_PRECONDITION(params.batch_stride_scale > 0);
   }
-  // TMCQ tiles span 16 rows and 16 columns, so TMCQ needs N % 16 and K % 16; its kernel reads the payload as 32-bit
-  // words.
-  if (ccv_nnc_mfa_tmcq_rate(params.format)) {
+  // TMCQ / FTQ tiles span 16 rows and 16 columns, so they need N % 16 and K % 16; their kernels read the payload as
+  // 32-bit words.
+  if (ccv_nnc_mfa_tiled_rate(params.format)) {
     CCV_NNC_MFA_PRECONDITION((params.ncols % 16) == 0 && (params.nrows % 16) == 0);
     CCV_NNC_MFA_PRECONDITION((tensor_offsets[0] % 4) == 0 && (batchDimension == 1 || (params.batch_stride_weights % 4) == 0));
   } else {

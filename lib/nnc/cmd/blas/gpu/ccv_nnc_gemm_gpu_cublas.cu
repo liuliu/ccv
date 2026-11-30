@@ -296,8 +296,13 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 	const int w_qx_subtype = CCV_GET_DATA_TYPE(w->info.datatype) == CCV_QX ? (w->info.datatype & 0xf00) : 0;
 	const int w_8i_rowwise_x_format = w_qx_subtype == CCV_NNC_QX_8I_ROWWISE_X ? w->info.reserved : 0;
 	const int w_hadamard_256 = !!(w_8i_rowwise_x_format & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256);
-	// TMCQ defines no rotation (see CCV_NNC_QX_8I_ROWWISE_TMCQ_N16).
-	if (ccv_nnc_8i_rowwise_x_is_tmcq(w_8i_rowwise_x_format) && w_hadamard_256)
+	// TMCQ defines no rotation (see CCV_NNC_QX_8I_ROWWISE_TMCQ_N16); FTQ has no CUDA decoder yet.
+	if (w_qx_subtype == CCV_NNC_QX_8I_ROWWISE_X &&
+		(ccv_nnc_8i_rowwise_x_is_ftq(w_8i_rowwise_x_format) ||
+		 (ccv_nnc_8i_rowwise_x_is_tmcq(w_8i_rowwise_x_format) && w_hadamard_256)))
+		return CCV_NNC_EXEC_INVALID;
+	if (CCV_GET_DATA_TYPE(a->info.datatype) == CCV_QX && (a->info.datatype & 0xf00) == CCV_NNC_QX_8I_ROWWISE_X &&
+		ccv_nnc_8i_rowwise_x_is_ftq(a->info.reserved))
 		return CCV_NNC_EXEC_INVALID;
 	if ((w_qx_subtype == CCV_NNC_QX_8I_ROWWISE || w_qx_subtype == CCV_NNC_QX_8I_ROWWISE_X) &&
 		transpose_w && !transpose_a &&
@@ -687,6 +692,10 @@ static int _ccv_nnc_gemm_back(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 	const ccv_nnc_tensor_view_t* g = (const ccv_nnc_tensor_view_t*)inputs[0];
 	ccv_nnc_tensor_view_t* dw = (ccv_nnc_tensor_view_t*)outputs[1];
 	ccv_nnc_tensor_view_t* bias = output_size > 2 ? (ccv_nnc_tensor_view_t*)outputs[2] : 0;
+	ccv_nnc_tensor_view_t* h = (ccv_nnc_tensor_view_t*)outputs[0];
+	if ((dw && inputs[1] && CCV_GET_DATA_TYPE(inputs[1]->info.datatype) == CCV_QX && (inputs[1]->info.datatype & 0xf00) == CCV_NNC_QX_8I_ROWWISE_X && ccv_nnc_8i_rowwise_x_is_ftq(inputs[1]->info.reserved)) ||
+		(h && input_size > 2 && inputs[2] && CCV_GET_DATA_TYPE(inputs[2]->info.datatype) == CCV_QX && (inputs[2]->info.datatype & 0xf00) == CCV_NNC_QX_8I_ROWWISE_X && ccv_nnc_8i_rowwise_x_is_ftq(inputs[2]->info.reserved)))
+		return CCV_NNC_EXEC_INVALID;
 	assert(!bias || (bias->info.dim[1] == 0 || bias->info.dim[2] == 0 || bias->info.dim[3] == 0)); // It is a 2-d or 3-d array.
 	cublasHandle_t cublas = ccv_nnc_stream_context_get_cublas(stream_context);
 	const size_t cublas_size = ccv_nnc_cublas_workspace_size_in_bytes(inputs, input_size, outputs, output_size);
@@ -732,7 +741,6 @@ static int _ccv_nnc_gemm_back(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 	}
 	size_t w_data_size = 0;
 	int w_datatype = inputs[2] ? inputs[2]->info.datatype : 0;
-	ccv_nnc_tensor_view_t* h = (ccv_nnc_tensor_view_t*)outputs[0];
 	if (h && CCV_GET_DATA_TYPE(inputs[2]->info.datatype) == CCV_QX)
 	{
 		ccv_nnc_tensor_param_t w_params = inputs[2]->info;

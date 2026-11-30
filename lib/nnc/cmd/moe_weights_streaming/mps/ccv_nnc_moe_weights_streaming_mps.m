@@ -201,8 +201,8 @@ static int _ccv_nnc_moe_weight_layout(const ccv_nnc_tensor_param_t source_info, 
 	if (subtype == CCV_NNC_QX_8I_ROWWISE)
 		payload_per_expert = (size_t)source_info.dim[1] * source_info.dim[2];
 	else if (subtype == CCV_NNC_QX_8I_ROWWISE_X) {
-		// An expert slot of TMCQ holds whole tile rows over whole tiles (N % 16, K % 16), with no modifier bits.
-		if (ccv_nnc_8i_rowwise_x_is_tmcq(source_info.reserved) &&
+		// An expert slot of TMCQ / FTQ holds whole tile rows over whole tiles (N % 16, K % 16), with no modifier bits.
+		if (ccv_nnc_8i_rowwise_x_is_tiled(source_info.reserved) &&
 			((source_info.dim[1] % 16) != 0 || (source_info.dim[2] % 16) != 0 || (source_info.reserved & ~CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK)))
 			return 0;
 		const size_t payload_bits = (size_t)ccv_nnc_8i_rowwise_x_payload_bits(source_info.reserved, (uint64_t)source_info.dim[1], (uint64_t)source_info.dim[2]);

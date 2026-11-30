@@ -30,9 +30,9 @@ uint32_t Dequantize8iRowwiseXDescriptor::rowCount() const noexcept {
 }
 
 uint32_t Dequantize8iRowwiseXDescriptor::groupSize() const noexcept {
-	// A TMCQ group is one 16 x 16 tile of 256 weights; it spans 16 rows, so the tiles are counted by totalGroups()
+	// A TMCQ / FTQ group is one 16 x 16 tile of 256 weights; it spans 16 rows, so the tiles are counted by totalGroups()
 	// (ccv_nnc_mfa_tmcq_tile_count), not by groupsPerRow() * rowCount().
-	if (ccv_nnc_mfa_tmcq_rate(format))
+	if (ccv_nnc_mfa_tiled_rate(format))
 		return 256;
 	switch (format) {
 		case CCV_NNC_QX_8I_ROWWISE_Q5_K:
@@ -62,7 +62,7 @@ uint32_t Dequantize8iRowwiseXDescriptor::groupsPerRow() const noexcept {
 }
 
 uint32_t Dequantize8iRowwiseXDescriptor::groupBits() const noexcept {
-	if (const uint32_t rate = ccv_nnc_mfa_tmcq_rate(format))
+	if (const uint32_t rate = ccv_nnc_mfa_tiled_rate(format))
 		return 16 * rate;
 	switch (format) {
 		case CCV_NNC_QX_8I_ROWWISE_Q5_K:
@@ -93,8 +93,8 @@ uint32_t Dequantize8iRowwiseXDescriptor::groupBits() const noexcept {
 }
 
 uint32_t Dequantize8iRowwiseXDescriptor::totalGroups() const noexcept {
-	// TMCQ: the tiles of the 16 x 16 grid, (rows / 16) (K / 16) for any K % 16 == 0 (the kernels index tiles).
-	if (ccv_nnc_mfa_tmcq_rate(format))
+	// TMCQ / FTQ: the tiles of the 16 x 16 grid, (rows / 16) (K / 16) for any K % 16 == 0 (the kernels index tiles).
+	if (ccv_nnc_mfa_tiled_rate(format))
 		return (uint32_t)ccv_nnc_mfa_tmcq_tile_count(rowCount(), rowLength);
 	return rowCount() * groupsPerRow();
 }
@@ -114,9 +114,9 @@ uint32_t Dequantize8iRowwiseXDescriptor::scaleBytes() const noexcept {
 }
 
 uint32_t Dequantize8iRowwiseXDescriptor::dispatchItems() const noexcept {
-	// TMCQ decodes one tile row segment (16 weights of one row inside one tile) per thread, see
+	// TMCQ / FTQ decodes one tile row segment (16 weights of one row inside one tile) per thread, see
 	// Dequantize8iRowwiseXKernel::createSource.
-	if (ccv_nnc_mfa_tmcq_rate(format))
+	if (ccv_nnc_mfa_tiled_rate(format))
 		return std::max(rowCount() * (rowLength / 16), scaleBytes());
 	return std::max(totalGroups(), scaleBytes());
 }
@@ -134,7 +134,7 @@ std::pair<Dequantize8iRowwiseXKernelDescriptor, PipelineValue<Dequantize8iRowwis
 	(void)binaryArchivesToRead;
 	(void)binaryArchiveToWrite;
 	(void)pathToWrite;
-	if (ccv_nnc_mfa_tmcq_rate(format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK)) {
+	if (ccv_nnc_mfa_tiled_rate(format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK)) {
 		CCV_NNC_MFA_PRECONDITION((format & ~CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK) == 0);
 		// The 16 x 16 tile grid: whole tiles in both directions.
 		CCV_NNC_MFA_PRECONDITION(rowLength > 0 && (rowLength % 16) == 0 && (length % rowLength) == 0 && (rowCount() % 16) == 0);
@@ -227,8 +227,8 @@ uint32_t Dequantize8iRowwiseXSelectedDescriptor::groupBits() const noexcept {
 }
 
 uint32_t Dequantize8iRowwiseXSelectedDescriptor::groupsPerExpert() const noexcept {
-	// TMCQ: the expert's tiles (rowsPerExpert % 16 == 0), see Dequantize8iRowwiseXDescriptor::totalGroups.
-	if (ccv_nnc_mfa_tmcq_rate(format))
+	// TMCQ / FTQ: the expert's tiles (rowsPerExpert % 16 == 0), see Dequantize8iRowwiseXDescriptor::totalGroups.
+	if (ccv_nnc_mfa_tiled_rate(format))
 		return (uint32_t)ccv_nnc_mfa_tmcq_tile_count(rowsPerExpert, rowLength);
 	return rowsPerExpert * groupsPerRow();
 }
@@ -248,7 +248,7 @@ uint32_t Dequantize8iRowwiseXSelectedDescriptor::scaleBytesPerExpert() const noe
 }
 
 uint32_t Dequantize8iRowwiseXSelectedDescriptor::dispatchItemsPerExpert() const noexcept {
-	if (ccv_nnc_mfa_tmcq_rate(format))
+	if (ccv_nnc_mfa_tiled_rate(format))
 		return std::max(rowsPerExpert * (rowLength / 16), scaleBytesPerExpert());
 	return std::max(groupsPerExpert(), scaleBytesPerExpert());
 }
@@ -267,7 +267,7 @@ std::pair<Dequantize8iRowwiseXKernelDescriptor, PipelineValue<Dequantize8iRowwis
 	(void)binaryArchivesToRead;
 	(void)binaryArchiveToWrite;
 	(void)pathToWrite;
-	if (ccv_nnc_mfa_tmcq_rate(format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK)) {
+	if (ccv_nnc_mfa_tiled_rate(format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK)) {
 		// Tiles span 16 rows, so every expert must start on a tile row.
 		CCV_NNC_MFA_PRECONDITION((format & ~CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK) == 0);
 		CCV_NNC_MFA_PRECONDITION(rowLength > 0 && (rowLength % 16) == 0 && (rowsPerExpert % 16) == 0);

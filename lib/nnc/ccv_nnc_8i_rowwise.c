@@ -33,7 +33,7 @@ static size_t _ccv_nnc_8i_rowwise_packed_scale_offset(const int format, const si
 	assert(row_length > 0);
 	assert(input_length % row_length == 0);
 	const size_t row_count = input_length / row_length;
-	// TMCQ: whole 16 x 16 tiles, (row_count / 16) (row_length / 16) of them (ccv_nnc_8i_rowwise_x_payload_bits).
+	// TMCQ / FTQ: whole 16 x 16 tiles, (row_count / 16) (row_length / 16) of them (ccv_nnc_8i_rowwise_x_payload_bits).
 	const size_t payload_size = (size_t)((ccv_nnc_8i_rowwise_x_payload_bits(format, row_count, row_length) + 7) / 8);
 	return (payload_size + 127) & -128;
 }
@@ -43,8 +43,8 @@ CCV_WARN_UNUSED(size_t) ccv_nnc_8i_rowwise_x_data_size(const int format, const i
 	if (input_length == 0 || row_length == 0 || input_length % row_length != 0 ||
 		((format & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256) && row_length % 256 != 0))
 		return 0;
-	if (ccv_nnc_8i_rowwise_x_is_tmcq(format) &&
-		(row_length % 16 != 0 || (input_length / row_length) % 16 != 0 || (format & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256)))
+	if (ccv_nnc_8i_rowwise_x_is_tiled(format) &&
+		(row_length % 16 != 0 || (input_length / row_length) % 16 != 0 || (format & ~CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK)))
 		return 0;
 	assert(datatype == CCV_16F || datatype == CCV_16BF || datatype == CCV_32F || datatype == CCV_64F);
 	assert(row_length > 0);
@@ -1462,6 +1462,35 @@ static void _ccv_nnc_8i_rowwise_tmcq_decode_tile(const uint8_t* const input, con
 	}
 }
 
+// Decode the 256 int8 codes of FTQ tile g (16-bit LSB-first tail-biting window ending at floor((j + 1) n / 8),
+// quadrant-folded 512-pair non-negative base table).
+static void _ccv_nnc_8i_rowwise_ftq_decode_tile(const uint8_t* const input, const size_t g, const int n, const int8_t* const table, int8_t* const q8)
+{
+	const int T = 16 * n;
+	assert(T >= 256 && T <= 1408);
+	uint8_t bits[1408 + 16];
+	const size_t bit_offset = g * (size_t)T;
+	int p;
+	for (p = 0; p < T; p++)
+		bits[16 + p] = (input[(bit_offset + p) >> 3] >> ((bit_offset + p) & 7)) & 1;
+	// bits[16 + p] is bit p; bits[0..15] repeat the tail so a 16-bit window ending at E reads bits[E .. E + 15].
+	for (p = 0; p < 16; p++)
+		bits[p] = bits[16 + (T - 16 + p)];
+	int pj;
+	for (pj = 0; pj < 128; pj++)
+	{
+		const int end = ((pj + 1) * n) >> 3;
+		uint32_t state = 0;
+		int j;
+		for (j = 0; j < 16; j++)
+			state |= (uint32_t)bits[end + j] << j;
+		const uint32_t h = state * 0x83DCD12Du;
+		const int k = (int)((h >> 16) & 511u);
+		q8[2 * pj] = (int8_t)((h & 0x8000u) ? -(int)table[2 * k] : (int)table[2 * k]);
+		q8[2 * pj + 1] = (int8_t)((h & 0x80000000u) ? -(int)table[2 * k + 1] : (int)table[2 * k + 1]);
+	}
+}
+
 static void _ccv_nnc_8i_rowwise_packed_quant_group(const int format, const double* const y, const double* const w, const int16_t* const iq1_map, ccv_nnc_8i_rowwise_packed_group_t* const group)
 {
 	switch (format)
@@ -2041,11 +2070,11 @@ static void _ccv_nnc_8i_rowwise_x_feedback_init(ccv_nnc_8i_rowwise_x_feedback_t*
 	}
 }
 
-// Trellis encoder for TMCQ with the built-in table. Each 16 x 16 tile is one tail-biting bitshift trellis
-// of 16 n bits fitted by Viterbi on the squared error, one step per weight pair. Pair j reads the W-bit window
-// (W = 15) ending at E_j = floor((j + 1) n / 8), LSB-first, so its newest bit E_j - 1 is bit
-// W - 1 of the state, and takes pair k = (state * 0x83DCD12D) >> 23 of the table. Everything is computed in double
-// and every sum accumulates in increasing index order.
+// Trellis encoder for TMCQ (W = 15, signed 512-pair table) and FTQ (W = 16, quadrant-folded 512-pair
+// non-negative base table). Each 16 x 16 tile is one tail-biting bitshift trellis of 16 n bits fitted
+// by Viterbi on the squared error, one step per weight pair. Pair j reads the W-bit window ending at
+// E_j = floor((j + 1) n / 8), LSB-first, so its newest bit E_j - 1 is bit W - 1 of the state.
+// Everything is computed in double and every sum accumulates in increasing index order.
 enum {
 	CCV_NNC_8I_ROWWISE_TRELLIS_PAIRS = 128,
 	CCV_NNC_8I_ROWWISE_TRELLIS_TILE = 16,
@@ -2056,31 +2085,37 @@ static inline int _ccv_nnc_8i_rowwise_trellis_pair(const uint32_t state)
 	return (int)((state * 0x83DCD12Du) >> 23);
 }
 
+static inline int _ccv_nnc_8i_rowwise_ftq_fold_index(const uint32_t state)
+{
+	const uint32_t h = state * 0x83DCD12Du;
+	return (int)(((h >> 15) & 0x3ffu) | ((h >> 21) & 0x400u));
+}
+
 // E_j, the end (exclusive) of pair j's window.
 static inline int _ccv_nnc_8i_rowwise_trellis_end(const int pj, const int n)
 {
 	return ((pj + 1) * n) >> 3;
 }
 
-// f_j = E_j - E_{j-1} with E_{-1} = 0, the fresh bits of pair j: 2 .. 4 for n = 16 .. 32. For even n,
+// f_j = E_j - E_{j-1} with E_{-1} = 0, the fresh bits of pair j: 2 .. 11 for n = 16 .. 88. For even n,
 // E_{j+4} = E_j + n / 2, so f has period 4 pairs (it divides 64).
 static inline int _ccv_nnc_8i_rowwise_trellis_fresh(const int pj, const int n)
 {
 	return _ccv_nnc_8i_rowwise_trellis_end(pj, n) - (pj > 0 ? _ccv_nnc_8i_rowwise_trellis_end(pj - 1, n) : 0);
 }
 
-// cb_rms = sqrt(sum_s (T[2 k(s)]^2 + T[2 k(s) + 1]^2) / (2 * 2^W)), the code rms over all W-bit states and both
+// cb_rms = sqrt(sum_s (q0(s)^2 + q1(s)^2) / (2 * 2^W)), the code rms over all W-bit states and both
 // weights of a pair.
-static double _ccv_nnc_8i_rowwise_trellis_cb_rms(const int window)
+static double _ccv_nnc_8i_rowwise_trellis_cb_rms(const int window, const int fold, const int8_t* const table)
 {
 	const int states = 1 << window;
 	double sum = 0;
 	int s;
 	for (s = 0; s < states; s++)
 	{
-		const int k = _ccv_nnc_8i_rowwise_trellis_pair((uint32_t)s);
-		const double q0 = ccv_nnc_trellis_builtin_table[2 * k];
-		const double q1 = ccv_nnc_trellis_builtin_table[2 * k + 1];
+		const int k = fold ? (int)(((uint32_t)s * 0x83DCD12Du >> 16) & 511u) : _ccv_nnc_8i_rowwise_trellis_pair((uint32_t)s);
+		const double q0 = table[2 * k];
+		const double q1 = table[2 * k + 1];
 		sum += q0 * q0;
 		sum += q1 * q1;
 	}
@@ -2088,25 +2123,28 @@ static double _ccv_nnc_8i_rowwise_trellis_cb_rms(const int window)
 }
 
 typedef struct {
-	int window; // W, the state width.
+	int window; // W, the state width (15 for TMCQ, 16 for FTQ).
 	int n; // The rate: 16 n bits per tile.
+	int fold; // 0: TMCQ 512-pair signed table, 1: FTQ quadrant-folded 512-pair base table.
+	const int8_t* table; // 1024-byte pair table.
 	double* cost; // Path cost per state, 2^W.
 	double* next; // Next step's path cost per state.
 	double* low_min; // min_h cost[(low << f) | h] per low, up to 2^(W - 2).
-	uint8_t* bp; // Back pointers h, CCV_NNC_8I_ROWWISE_TRELLIS_PAIRS x 2^(W - 2).
+	uint8_t* bp; // Back pointers h (< 2^f) for n <= 64 (f <= 8), CCV_NNC_8I_ROWWISE_TRELLIS_PAIRS x 2^(W - 2).
+	uint16_t* bp16; // Back pointers h (< 2^f) for n > 64 (f <= 11), 0 otherwise.
 } ccv_nnc_8i_rowwise_trellis_t;
 
 // One Viterbi pass over the 128 pairs of a tile, processed in the order j' = 0..127 with original pair
-// j = (j' + rotation) mod 128 (targets, weights and f all taken at j). The step cost of state s is
-// w_{2j} (y_{2j} - T[2k])^2 + w_{2j+1} (y_{2j+1} - T[2k+1])^2 with k = k(s). State s at pair j follows the
+// j = (j' + rotation) mod 128 (targets, weights and f all taken at j). State s at pair j follows the
 // states (low << f) | h, low = s mod 2^(W - f). With start < 0 both ends are free and the cheapest end state is
-// returned; otherwise both ends are fixed to start. Back pointers are recorded at bp[j' * 2^(W - 2)] for
-// j' >= bp_from only, when bp is set.
-static int _ccv_nnc_8i_rowwise_trellis_viterbi_pass(const ccv_nnc_8i_rowwise_trellis_t* const ws, const double* const y, const double* const w, const int rotation, const int start, uint8_t* const bp, const int bp_from)
+// returned; otherwise both ends are fixed to start. Back pointers are recorded at bp[j' * 2^(W - 2)]
+// (bp16 when wide) for j' >= bp_from only.
+static inline __attribute__((always_inline)) int _ccv_nnc_8i_rowwise_trellis_viterbi_pass_of(const ccv_nnc_8i_rowwise_trellis_t* const ws, const double* const y, const double* const w, const int rotation, const int start, uint8_t* const bp, uint16_t* const bp16, const int bp_from, const int wide, const int fold)
 {
 	const int window = ws->window;
 	const int states = 1 << window;
 	const size_t bp_stride = (size_t)1 << (window - 2);
+	const int8_t* const table = ws->table;
 	double* cost = ws->cost;
 	double* next = ws->next;
 	double* const low_min = ws->low_min;
@@ -2118,20 +2156,38 @@ static int _ccv_nnc_8i_rowwise_trellis_viterbi_pass(const ccv_nnc_8i_rowwise_tre
 	{
 		const int pj = (step + rotation) & (CCV_NNC_8I_ROWWISE_TRELLIS_PAIRS - 1);
 		const int f = _ccv_nnc_8i_rowwise_trellis_fresh(pj, ws->n);
-		assert(f >= 2 && f <= 4);
+		assert(f >= 2 && f <= 11);
 		assert(f == _ccv_nnc_8i_rowwise_trellis_fresh(step, ws->n)); // Rotating by 64 pairs keeps the f sequence.
 		const int lows = 1 << (window - f);
 		const int hs = 1 << f;
-		// The step cost only depends on k(s), so tabulate it per pair code.
-		double code_cost[512];
+		// The step cost only depends on the pair entry, so tabulate it before scanning states.
+		double code_cost[2048];
 		int k;
-		for (k = 0; k < 512; k++)
+		if (fold)
 		{
-			const double d0 = y[2 * pj] - (double)ccv_nnc_trellis_builtin_table[2 * k];
-			const double d1 = y[2 * pj + 1] - (double)ccv_nnc_trellis_builtin_table[2 * k + 1];
-			code_cost[k] = w[2 * pj] * (d0 * d0) + w[2 * pj + 1] * (d1 * d1);
+			for (k = 0; k < 512; k++)
+			{
+				const double a0 = (double)table[2 * k];
+				const double a1 = (double)table[2 * k + 1];
+				const double dp0 = y[2 * pj] - a0, dn0 = y[2 * pj] + a0;
+				const double dp1 = y[2 * pj + 1] - a1, dn1 = y[2 * pj + 1] + a1;
+				const double cp0 = w[2 * pj] * (dp0 * dp0), cn0 = w[2 * pj] * (dn0 * dn0);
+				const double cp1 = w[2 * pj + 1] * (dp1 * dp1), cn1 = w[2 * pj + 1] * (dn1 * dn1);
+				code_cost[(k << 1) | 0] = cp0 + cp1;
+				code_cost[(k << 1) | 1] = cn0 + cp1;
+				code_cost[1024 | (k << 1) | 0] = cp0 + cn1;
+				code_cost[1024 | (k << 1) | 1] = cn0 + cn1;
+			}
+		} else {
+			for (k = 0; k < 512; k++)
+			{
+				const double d0 = y[2 * pj] - (double)table[2 * k];
+				const double d1 = y[2 * pj + 1] - (double)table[2 * k + 1];
+				code_cost[k] = w[2 * pj] * (d0 * d0) + w[2 * pj + 1] * (d1 * d1);
+			}
 		}
-		uint8_t* const bpt = (bp && step >= bp_from) ? bp + (size_t)step * bp_stride : 0;
+		uint8_t* const bpt = (!wide && bp && step >= bp_from) ? bp + (size_t)step * bp_stride : 0;
+		uint16_t* const bpt16 = (wide && bp16 && step >= bp_from) ? bp16 + (size_t)step * bp_stride : 0;
 		int low;
 		for (low = 0; low < lows; low++)
 		{
@@ -2146,12 +2202,20 @@ static int _ccv_nnc_8i_rowwise_trellis_viterbi_pass(const ccv_nnc_8i_rowwise_tre
 					best_h = h;
 				}
 			low_min[low] = best;
-			if (bpt)
+			if (wide)
+			{
+				if (bpt16)
+					bpt16[low] = (uint16_t)best_h;
+			} else if (bpt)
 				bpt[low] = (uint8_t)best_h;
 		}
 		const int mask = lows - 1;
-		for (s = 0; s < states; s++)
-			next[s] = low_min[s & mask] + code_cost[_ccv_nnc_8i_rowwise_trellis_pair((uint32_t)s)];
+		if (fold)
+			for (s = 0; s < states; s++)
+				next[s] = low_min[s & mask] + code_cost[_ccv_nnc_8i_rowwise_ftq_fold_index((uint32_t)s)];
+		else
+			for (s = 0; s < states; s++)
+				next[s] = low_min[s & mask] + code_cost[_ccv_nnc_8i_rowwise_trellis_pair((uint32_t)s)];
 		double* const swap = cost;
 		cost = next;
 		next = swap;
@@ -2169,6 +2233,17 @@ static int _ccv_nnc_8i_rowwise_trellis_viterbi_pass(const ccv_nnc_8i_rowwise_tre
 	return best_s;
 }
 
+static int _ccv_nnc_8i_rowwise_trellis_viterbi_pass(const ccv_nnc_8i_rowwise_trellis_t* const ws, const double* const y, const double* const w, const int rotation, const int start, const int bp_from)
+{
+	if (ws->fold)
+	{
+		if (ws->bp16)
+			return _ccv_nnc_8i_rowwise_trellis_viterbi_pass_of(ws, y, w, rotation, start, 0, ws->bp16, bp_from, 1, 1);
+		return _ccv_nnc_8i_rowwise_trellis_viterbi_pass_of(ws, y, w, rotation, start, ws->bp, 0, bp_from, 0, 1);
+	}
+	return _ccv_nnc_8i_rowwise_trellis_viterbi_pass_of(ws, y, w, rotation, start, ws->bp, 0, bp_from, 0, 0);
+}
+
 // Walk the back pointers of processing steps last .. first (inclusive, descending) from state s, storing
 // the state of each step at states[(step + rotation) mod 128] when states is set. Returns the state before
 // step first.
@@ -2183,7 +2258,7 @@ static int _ccv_nnc_8i_rowwise_trellis_backtrack(const ccv_nnc_8i_rowwise_trelli
 			states[pj] = (uint16_t)s;
 		const int f = _ccv_nnc_8i_rowwise_trellis_fresh(pj, ws->n);
 		const int low = s & ((1 << (ws->window - f)) - 1);
-		s = (low << f) | ws->bp[(size_t)step * bp_stride + low];
+		s = (low << f) | (ws->bp ? ws->bp[(size_t)step * bp_stride + low] : ws->bp16[(size_t)step * bp_stride + low]);
 	}
 	return s;
 }
@@ -2195,9 +2270,9 @@ static int _ccv_nnc_8i_rowwise_trellis_backtrack(const ccv_nnc_8i_rowwise_trelli
 static void _ccv_nnc_8i_rowwise_trellis_viterbi(const ccv_nnc_8i_rowwise_trellis_t* const ws, const double* const y, const double* const w, uint16_t* const states)
 {
 	enum { P = CCV_NNC_8I_ROWWISE_TRELLIS_PAIRS, H = CCV_NNC_8I_ROWWISE_TRELLIS_PAIRS / 2 };
-	const int s_end = _ccv_nnc_8i_rowwise_trellis_viterbi_pass(ws, y, w, 0, -1, ws->bp, H);
+	const int s_end = _ccv_nnc_8i_rowwise_trellis_viterbi_pass(ws, y, w, 0, -1, H);
 	const int s_star = _ccv_nnc_8i_rowwise_trellis_backtrack(ws, 0, P - 1, H, s_end, 0);
-	_ccv_nnc_8i_rowwise_trellis_viterbi_pass(ws, y, w, H, s_star, ws->bp, 0);
+	_ccv_nnc_8i_rowwise_trellis_viterbi_pass(ws, y, w, H, s_star, 0);
 	const int s = _ccv_nnc_8i_rowwise_trellis_backtrack(ws, H, P - 1, 0, s_star, states);
 	assert(s == s_star); // The state before pair 64 is s_63 = s*.
 	(void)s;
@@ -2225,10 +2300,12 @@ typedef struct {
 	int datatype;
 	int window;
 	int n;
+	int fold;
+	const int8_t* table;
 	size_t row_length;
 	uint8_t* u8;
 	uint8_t* scales;
-	double cb_rms; // _ccv_nnc_8i_rowwise_trellis_cb_rms(window).
+	double cb_rms; // _ccv_nnc_8i_rowwise_trellis_cb_rms(window, fold, table).
 } ccv_nnc_8i_rowwise_trellis_rows_t;
 
 // Fit tile row tr (rows 16 tr .. 16 tr + 15) strip by strip with the row scales s = rms(row) / cb_rms. The
@@ -2243,10 +2320,13 @@ static void _ccv_nnc_8i_rowwise_trellis_quantize_tile_row(const ccv_nnc_8i_rowwi
 	ccv_nnc_8i_rowwise_trellis_t ws;
 	ws.window = window;
 	ws.n = ctx->n;
+	ws.fold = ctx->fold;
+	ws.table = ctx->table;
 	ws.cost = (double*)ccmalloc(sizeof(double) << window);
 	ws.next = (double*)ccmalloc(sizeof(double) << window);
 	ws.low_min = (double*)ccmalloc(sizeof(double) << (window - 2));
-	ws.bp = (uint8_t*)ccmalloc((size_t)CCV_NNC_8I_ROWWISE_TRELLIS_PAIRS << (window - 2));
+	ws.bp = ctx->n <= 64 ? (uint8_t*)ccmalloc((size_t)CCV_NNC_8I_ROWWISE_TRELLIS_PAIRS << (window - 2)) : 0;
+	ws.bp16 = ctx->n > 64 ? (uint16_t*)ccmalloc(sizeof(uint16_t) * ((size_t)CCV_NNC_8I_ROWWISE_TRELLIS_PAIRS << (window - 2))) : 0;
 	const size_t row_begin = tr * R;
 	size_t i, j, k;
 	for (i = 0; i < R; i++)
@@ -2278,14 +2358,17 @@ static void _ccv_nnc_8i_rowwise_trellis_quantize_tile_row(const ccv_nnc_8i_rowwi
 		_ccv_nnc_8i_rowwise_trellis_viterbi(&ws, y, w, states);
 		_ccv_nnc_8i_rowwise_trellis_pack_tile(ctx->u8, (tr * strips + tc) * (size_t)(16 * ctx->n), window, ctx->n, states);
 	}
-	ccfree(ws.bp);
+	if (ws.bp)
+		ccfree(ws.bp);
+	if (ws.bp16)
+		ccfree(ws.bp16);
 	ccfree(ws.low_min);
 	ccfree(ws.next);
 	ccfree(ws.cost);
 	ccfree(x);
 }
 
-// TMCQ writes the built-in table, then the code, and zeroes the padding up to the scales.
+// TMCQ / FTQ writes the 1024-byte pair table, then the code, and zeroes the padding up to the scales.
 static size_t _ccv_nnc_quantize_8i_rowwise_x_trellis(const void* input, const int datatype, const size_t input_length, const size_t row_length, const int format, void* output, const size_t output_length)
 {
 	const size_t row_count = input_length / row_length;
@@ -2293,20 +2376,30 @@ static size_t _ccv_nnc_quantize_8i_rowwise_x_trellis(const void* input, const in
 	const size_t output_size = sizeof(ccv_nnc_trellis_builtin_table) + scale_offset + row_count * CCV_GET_DATA_TYPE_SIZE(datatype);
 	if (output_length < output_size)
 		return 0;
-	memcpy(output, ccv_nnc_trellis_builtin_table, sizeof(ccv_nnc_trellis_builtin_table));
+	const int ftq = ccv_nnc_8i_rowwise_x_is_ftq(format);
+	int8_t* const table = (int8_t*)output;
+	if (ftq)
+	{
+		size_t i;
+		for (i = 0; i < sizeof(ccv_nnc_trellis_builtin_table); i++)
+			table[i] = (int8_t)(ccv_nnc_trellis_builtin_table[i] < 0 ? -ccv_nnc_trellis_builtin_table[i] : ccv_nnc_trellis_builtin_table[i]);
+	} else
+		memcpy(table, ccv_nnc_trellis_builtin_table, sizeof(ccv_nnc_trellis_builtin_table));
 	uint8_t* const u8 = (uint8_t*)output + sizeof(ccv_nnc_trellis_builtin_table);
 	memset(u8, 0, scale_offset);
-	const int n = ccv_nnc_8i_rowwise_x_tmcq_rate(format);
-	const int window = 15;
+	const int n = ftq ? ccv_nnc_8i_rowwise_x_ftq_rate(format) : ccv_nnc_8i_rowwise_x_tmcq_rate(format);
+	const int window = ftq ? 16 : 15;
 	ccv_nnc_8i_rowwise_trellis_rows_t rows_data = {
 		.input = input,
 		.datatype = datatype,
 		.window = window,
 		.n = n,
+		.fold = ftq,
+		.table = table,
 		.row_length = row_length,
 		.u8 = u8,
 		.scales = u8 + scale_offset,
-		.cb_rms = _ccv_nnc_8i_rowwise_trellis_cb_rms(window),
+		.cb_rms = _ccv_nnc_8i_rowwise_trellis_cb_rms(window, ftq, table),
 	};
 	const ccv_nnc_8i_rowwise_trellis_rows_t* const ctx = &rows_data;
 	const size_t tile_rows = row_count / CCV_NNC_8I_ROWWISE_TRELLIS_TILE;
@@ -2675,7 +2768,7 @@ static void _ccv_nnc_8i_rowwise_x_quantize_rows_feedback(const ccv_nnc_8i_rowwis
 
 static size_t _ccv_nnc_quantize_8i_rowwise_x(const void* input, const int datatype, const size_t input_length, const size_t row_length, const int format, const float* const imatrix, const size_t imatrix_length, const float* const hessian, const size_t hessian_length, void* output, const size_t output_length)
 {
-	if (ccv_nnc_8i_rowwise_x_is_tmcq(format))
+	if (ccv_nnc_8i_rowwise_x_is_tiled(format))
 		return _ccv_nnc_quantize_8i_rowwise_x_trellis(input, datatype, input_length, row_length, format, output, output_length);
 	const int codec = format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK;
 	const size_t row_count = input_length / row_length;
@@ -2833,11 +2926,11 @@ CCV_WARN_UNUSED(size_t) ccv_nnc_quantize_8i_rowwise_x(const void* input, const i
 		if (hessian_length < matrix_length || hessian_length % matrix_length != 0 || row_count % (hessian_length / matrix_length) != 0)
 			return 0;
 	}
-	if (ccv_nnc_8i_rowwise_x_is_tmcq(format))
+	if (ccv_nnc_8i_rowwise_x_is_tiled(format))
 	{
-		// TMCQ: whole 16 x 16 tiles, unweighted (no imatrix or Hessian).
+		// TMCQ / FTQ: whole 16 x 16 tiles, unweighted (no imatrix or Hessian).
 		if (imatrix || imatrix_length || hessian || hessian_length || row_length % 16 != 0 || row_count == 0 || row_count % 16 != 0 ||
-			(format & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256))
+			(format & ~CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK))
 			return 0;
 	}
 	return _ccv_nnc_quantize_8i_rowwise_x(input, datatype, input_length, row_length, format, imatrix, imatrix_length, hessian, hessian_length, output, output_length);
@@ -2866,18 +2959,19 @@ void ccv_nnc_dequantize_8i_rowwise_x(const void* input, const int datatype, cons
 	const size_t group_size = ccv_nnc_8i_rowwise_x_group_size(format);
 	const size_t groups_per_row = (row_length + group_size - 1) / group_size;
 	const size_t scale_offset = _ccv_nnc_8i_rowwise_packed_scale_offset(format, output_length, row_length);
-	// TMCQ starts with the pair table.
+	// TMCQ / FTQ starts with the 1024-byte pair table.
 	const int8_t* const table = (const int8_t*)input;
 	const size_t codebook_size = ccv_nnc_8i_rowwise_x_codebook_size(format);
 	assert(input_length >= codebook_size + scale_offset + row_count * CCV_GET_DATA_TYPE_SIZE(datatype));
 	const uint8_t* const u8 = (const uint8_t*)input + codebook_size;
 	const uint8_t* const scales = u8 + scale_offset;
-	if (ccv_nnc_8i_rowwise_x_is_tmcq(format))
+	if (ccv_nnc_8i_rowwise_x_is_tiled(format))
 	{
 		// Each tile writes 16 rows x 16 columns back to row-major output.
-		assert(!(format & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256));
+		assert(!(format & ~CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK));
 		assert(row_length % 16 == 0 && row_count % 16 == 0);
-		const int n = ccv_nnc_8i_rowwise_x_tmcq_rate(format);
+		const int ftq = ccv_nnc_8i_rowwise_x_is_ftq(format);
+		const int n = ftq ? ccv_nnc_8i_rowwise_x_ftq_rate(format) : ccv_nnc_8i_rowwise_x_tmcq_rate(format);
 		const size_t strips = row_length / 16;
 		parallel_for(tr, (int)(row_count / 16)) {
 			double scale[16];
@@ -2888,7 +2982,10 @@ void ccv_nnc_dequantize_8i_rowwise_x(const void* input, const int datatype, cons
 			for (tc = 0; tc < strips; tc++)
 			{
 				int8_t q8[256];
-				_ccv_nnc_8i_rowwise_tmcq_decode_tile(u8, (size_t)tr * strips + tc, n, table, q8);
+				if (ftq)
+					_ccv_nnc_8i_rowwise_ftq_decode_tile(u8, (size_t)tr * strips + tc, n, table, q8);
+				else
+					_ccv_nnc_8i_rowwise_tmcq_decode_tile(u8, (size_t)tr * strips + tc, n, table, q8);
 				int t;
 				for (t = 0; t < 256; t++)
 					_ccv_nnc_8i_rowwise_packed_write_value(output, datatype, ((size_t)tr * 16 + t / 16) * row_length + tc * 16 + t % 16, scale[t / 16] * q8[t]);

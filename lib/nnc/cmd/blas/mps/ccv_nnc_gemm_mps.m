@@ -308,10 +308,20 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 		const uint32_t w_8i_rowwise_x_format = w_8i_rowwise_x_flags & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK;
 		if (activation_hadamard_256 && (w->info.dim[w_nd - 1] <= 0 || w->info.dim[w_nd - 1] % 256 != 0))
 			return CCV_NNC_EXEC_INVALID;
-		// TMCQ tiles span 16 weight rows and 16 columns and never combine with H256; every path reads them as 32-bit words.
-		const int w_8i_rowwise_x_tmcq = ccv_nnc_8i_rowwise_x_is_tmcq(w_8i_rowwise_x_format);
-		if (w_8i_rowwise_x_tmcq && (activation_hadamard_256 || (w->dataof % 4) != 0 || w->info.dim[w_nd - 1] % 16 != 0 || (ccv_nnc_tensor_count(w->info) / w->info.dim[w_nd - 1]) % 16 != 0))
+		// TMCQ / FTQ tiles span 16 weight rows and 16 columns and take no modifier bits; every path reads them as 32-bit words.
+		const int w_8i_rowwise_x_tiled = ccv_nnc_8i_rowwise_x_is_tiled(w_8i_rowwise_x_format);
+		const int w_8i_rowwise_x_ftq = ccv_nnc_8i_rowwise_x_is_ftq(w_8i_rowwise_x_format);
+		if (w_8i_rowwise_x_tiled && ((w_8i_rowwise_x_flags & ~CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK) || (w->dataof % 4) != 0 || w->info.dim[w_nd - 1] % 16 != 0 || (ccv_nnc_tensor_count(w->info) / w->info.dim[w_nd - 1]) % 16 != 0))
 			return CCV_NNC_EXEC_INVALID;
+		if (a_qx_subtype == CCV_NNC_QX_8I_ROWWISE_X)
+		{
+			const uint32_t a_8i_rowwise_x_flags = (uint32_t)a->info.reserved;
+			const uint32_t a_8i_rowwise_x_format = a_8i_rowwise_x_flags & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK;
+			if (ccv_nnc_8i_rowwise_x_is_tiled(a_8i_rowwise_x_format) &&
+				((a_8i_rowwise_x_flags & ~CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK) || (a->dataof % 4) != 0 ||
+				 a->info.dim[a_nd - 1] % 16 != 0 || (ccv_nnc_tensor_count(a->info) / a->info.dim[a_nd - 1]) % 16 != 0))
+				return CCV_NNC_EXEC_INVALID;
+		}
 		const int is_same_dtype =
 			(a_datatype == w_datatype) &&
 			(a_datatype == b->info.datatype) &&
@@ -342,7 +352,9 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 		const int is_scaled_gemv_rows =
 			(scaled_gemv_rows >= 1 && scaled_gemv_rows <= 3) ||
 			(!w_8i_rowwise_x_format && scaled_gemv_rows >= 4 && scaled_gemv_rows * (a_datatype == CCV_32F ? 4 : 2) <= 16) ||
-			((w_8i_rowwise_x_format == CCV_NNC_QX_8I_ROWWISE_Q5_K || w_8i_rowwise_x_format == CCV_NNC_QX_8I_ROWWISE_Q6_K) && scaled_gemv_rows >= 4 && scaled_gemv_rows <= 8);
+			((w_8i_rowwise_x_format == CCV_NNC_QX_8I_ROWWISE_Q5_K || w_8i_rowwise_x_format == CCV_NNC_QX_8I_ROWWISE_Q6_K) && scaled_gemv_rows >= 4 && scaled_gemv_rows <= 8) ||
+			// Static-rate FTQ with FP16 activations decodes the code once across 4 to 8 rows in the fused GEMV.
+			(w_8i_rowwise_x_ftq && a_datatype == CCV_16F && !is_interleaved_batched_scaled_gemm && scaled_gemv_rows >= 4 && scaled_gemv_rows <= 8);
 		const int is_interleaved_batched_scaled_gemv =
 			is_interleaved_batched_scaled_gemm && is_scaled_gemv_rows &&
 			(!w_8i_rowwise_x_format || (interleaved_scaled_gemv_w_batch_payload_bits % 8) == 0) &&
@@ -475,7 +487,7 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 			!is_transpose_a &&
 			is_transpose_w &&
 			(w_rows % 4) == 0 &&
-			(!w_8i_rowwise_x_format || (w_8i_rowwise_x_tmcq ? ((w_rows % 16) == 0 && (w_cols % 16) == 0) : ((w_rows % 256) == 0 && (w_cols % 256) == 0))) &&
+			(!w_8i_rowwise_x_format || (w_8i_rowwise_x_tiled ? ((w_rows % 16) == 0 && (w_cols % 16) == 0) : ((w_rows % 256) == 0 && (w_cols % 256) == 0))) &&
 			(!is_batched || is_interleaved_batched_scaled_gemv) &&
 			is_contiguous &&
 			is_same_dtype &&

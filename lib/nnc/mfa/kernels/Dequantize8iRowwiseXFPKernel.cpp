@@ -165,8 +165,8 @@ MTL::Size Dequantize8iRowwiseXFPKernel::gridSize(uint32_t groups, uint32_t group
 {
 	// Each SIMD group recovers one H256 block; ordinary decode uses one
 	// thread per packed group. Derive dispatch from the current descriptor.
-	// TMCQ uses 16 threads per tile (one per row segment), so 16 tiles per threadgroup.
-	if (ccv_nnc_mfa_tmcq_rate(format))
+	// TMCQ / FTQ uses 16 threads per tile (one per row segment), so 16 tiles per threadgroup.
+	if (ccv_nnc_mfa_tiled_rate(format))
 		return MTL::Size((groups + 15) / 16, 1, 1);
 	const uint32_t groupsPerThreadgroup = (format & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256) ? 8 * (256 / groupSize) : 256;
 	return MTL::Size((groups + groupsPerThreadgroup - 1) / groupsPerThreadgroup, 1, 1);
@@ -176,14 +176,11 @@ std::string Dequantize8iRowwiseXFPKernel::createSource() const noexcept
 {
 	const uint32_t codec = format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK;
 	std::string shader = createConstants() + "\n";
-	if (const uint32_t rate = ccv_nnc_mfa_tmcq_rate(format)) {
-		// TMCQ, the fallback for paths that take floating-point weights. Same thread mapping as the
+	if (const uint32_t rate = ccv_nnc_mfa_tiled_rate(format)) {
+		const bool isFTQ = ccv_nnc_mfa_ftq_rate(format) != 0;
+		// TMCQ / FTQ, the fallback for paths that take floating-point weights. Same thread mapping as the
 		// int8 decode in Dequantize8iRowwiseXKernel.cpp: one thread per row segment (16 weights of one
-		// row inside one tile), consecutive threads on consecutive tile columns of the same row. The
-		// weight is the exact float product q8 * scale (q8 has at most 8 significant bits), converted
-		// once to the output type with Metal's rounding to nearest, like this kernel's other formats
-		// and the CUDA decode (the CPU decode narrows through ccv_float_to_half_precision /
-		// ccv_float_to_bfloat).
+		// row inside one tile), consecutive threads on consecutive tile columns of the same row.
 		shader += R"(
 #include <metal_stdlib>
 using namespace metal;
@@ -209,7 +206,54 @@ inline void tmcq_codebook_load(threadgroup half2* table, device const uint* code
     table[2u * i + 1u] = half2(pairs.zw);
   }
 }
-
+)";
+		if (isFTQ) {
+			shader += R"(
+inline void tmcq_decode_row(device const uint* tile, uint r, thread int4* q, threadgroup const half2* table)
+{
+  const int words = int(TileWords);
+  const int first = int(r * Rate + (Rate >> 3)) - 16;
+  const int w = first >> 5; // -1 only for row 0
+  const uint s0 = uint(first) & 31u;
+  const int i0 = w < 0 ? w + words : w;
+  const int i1 = w + 1 >= words ? w + 1 - words : w + 1;
+  const int i2 = w + 2 >= words ? w + 2 - words : w + 2;
+  const uint w0 = tile[i0];
+  const uint w1 = tile[i1];
+  const uint w2 = tile[i2];
+  const uint a = tmcq_funnel(w0, w1, s0);
+  const uint b = tmcq_funnel(w1, w2, s0);
+  const ulong lo = ((ulong)b << 32) | a;
+)";
+			if (rate > 48) {
+				shader += R"(  const int i3 = w + 3 >= words ? w + 3 - words : w + 3;
+  const uint c3 = tmcq_funnel(w2, tile[i3], s0);
+  const ulong hi = ((ulong)c3 << 32) | b;
+)";
+			} else {
+				shader += "  const ulong hi = 0;\n";
+			}
+			shader += R"(  int c[16];
+  #pragma clang loop unroll(full)
+  for (uint i = 0; i < 8u; ++i)
+  {
+    const uint k = (((i + 1u) * Rate) >> 3) - (Rate >> 3);
+    const uint state = (k <= 48u ? uint(lo >> k) : uint(hi >> (k - 32u))) & 0xffffu;
+    const uint h = state * 0x83DCD12Du;
+    uint packed = as_type<uint>(table[(h >> 16) & 511u]);
+    packed ^= h & 0x80008000u;
+    const char2 v = char2(as_type<half2>(packed));
+    c[2u * i] = v.x;
+    c[2u * i + 1u] = v.y;
+  }
+  q[0] = int4(c[0], c[1], c[2], c[3]);
+  q[1] = int4(c[4], c[5], c[6], c[7]);
+  q[2] = int4(c[8], c[9], c[10], c[11]);
+  q[3] = int4(c[12], c[13], c[14], c[15]);
+}
+)";
+		} else {
+			shader += R"(
 // int8 codes of row r (weights 16 r ... 16 r + 15) of a tile, as q[0 .. 3] = columns 0-3, ..., 12-15,
 // the same as the int8 decode's tmcq_decode_row (see Dequantize8iRowwiseXKernel.cpp for the windows).
 inline void tmcq_decode_row(device const uint* tile, uint r, thread int4* q, threadgroup const half2* table)
@@ -241,6 +285,9 @@ inline void tmcq_decode_row(device const uint* tile, uint r, thread int4* q, thr
   q[2] = int4(c[8], c[9], c[10], c[11]);
   q[3] = int4(c[12], c[13], c[14], c[15]);
 }
+)";
+		}
+		shader += R"(
 
 kernel void dequantize_8i_rowwise_x_fp(
   device const uchar* source [[buffer(0)]],

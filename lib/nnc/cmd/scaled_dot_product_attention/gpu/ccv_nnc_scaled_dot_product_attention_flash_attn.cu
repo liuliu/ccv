@@ -54,6 +54,8 @@ static int _ccv_nnc_scaled_dot_product_attention_forw(const ccv_nnc_cmd_t cmd, c
 	assert(q_nd == k_nd && k_nd == v_nd && v_nd == o_nd);
 	if (is_varlen && q_nd != 4)
 		return CCV_NNC_EXEC_INVALID;
+	if (weights && CCV_GET_DATA_TYPE(weights->info.datatype) == CCV_QX && (weights->info.datatype & 0xf00) == CCV_NNC_QX_8I_ROWWISE_X && ccv_nnc_8i_rowwise_x_is_ftq(weights->info.reserved))
+		return CCV_NNC_EXEC_INVALID;
 
 	int qdim[CCV_NNC_MAX_DIM_ALLOC];
 	int kdim[CCV_NNC_MAX_DIM_ALLOC];

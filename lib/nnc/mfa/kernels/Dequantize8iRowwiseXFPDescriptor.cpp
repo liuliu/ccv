@@ -28,8 +28,8 @@ uint32_t Dequantize8iRowwiseXFPDescriptor::rowCount() const noexcept {
 }
 
 uint32_t Dequantize8iRowwiseXFPDescriptor::groupSize() const noexcept {
-	// A TMCQ group is one 16 x 16 tile, so totalGroups() counts tiles.
-	if (ccv_nnc_mfa_tmcq_rate(format))
+	// A TMCQ / FTQ group is one 16 x 16 tile, so totalGroups() counts tiles.
+	if (ccv_nnc_mfa_tiled_rate(format))
 		return 256;
 	switch (format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK) {
 		case CCV_NNC_QX_8I_ROWWISE_Q5_K:
@@ -59,7 +59,7 @@ uint32_t Dequantize8iRowwiseXFPDescriptor::groupsPerRow() const noexcept {
 }
 
 uint32_t Dequantize8iRowwiseXFPDescriptor::groupBits() const noexcept {
-	if (const uint32_t rate = ccv_nnc_mfa_tmcq_rate(format))
+	if (const uint32_t rate = ccv_nnc_mfa_tiled_rate(format))
 		return 16 * rate;
 	switch (format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK) {
 		case CCV_NNC_QX_8I_ROWWISE_Q5_K:
@@ -90,8 +90,8 @@ uint32_t Dequantize8iRowwiseXFPDescriptor::groupBits() const noexcept {
 }
 
 uint32_t Dequantize8iRowwiseXFPDescriptor::totalGroups() const noexcept {
-	// TMCQ: the tiles of the 16 x 16 grid for any K % 16 == 0 (ccv_nnc_mfa_tmcq_tile_count).
-	if (ccv_nnc_mfa_tmcq_rate(format))
+	// TMCQ / FTQ: the tiles of the 16 x 16 grid for any K % 16 == 0 (ccv_nnc_mfa_tmcq_tile_count).
+	if (ccv_nnc_mfa_tiled_rate(format))
 		return (uint32_t)ccv_nnc_mfa_tmcq_tile_count(rowCount(), rowLength);
 	return rowCount() * groupsPerRow();
 }
@@ -115,8 +115,8 @@ std::pair<Dequantize8iRowwiseXFPKernelDescriptor, PipelineValue<Dequantize8iRoww
 	CCV_NNC_MFA_PRECONDITION((format & ~(CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256)) == 0);
 	CCV_NNC_MFA_PRECONDITION(rowLength > 0 && length % rowLength == 0);
 	CCV_NNC_MFA_PRECONDITION(!(format & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256) || rowLength % 256 == 0);
-	// TMCQ tiles span 16 rows and 16 columns, and the codec does not combine with H256.
-	CCV_NNC_MFA_PRECONDITION(!ccv_nnc_mfa_tmcq_rate(format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK) || (!(format & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256) && rowLength % 16 == 0 && rowCount() % 16 == 0));
+	// TMCQ / FTQ tiles span 16 rows and 16 columns, and the codec does not combine with H256.
+	CCV_NNC_MFA_PRECONDITION(!ccv_nnc_mfa_tiled_rate(format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK) || (!(format & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256) && rowLength % 16 == 0 && rowCount() % 16 == 0));
 	(void)dprops;
 	(void)binaryArchivesToRead;
 	(void)binaryArchiveToWrite;

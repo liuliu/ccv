@@ -990,7 +990,7 @@ Int8GemvKernel::Int8GemvKernel(Int8GemvKernelDescriptor descriptor, MTL::Device*
   format = descriptor.format;
   memoryPrecision = descriptor.memoryPrecision;
   CCV_NNC_MFA_PRECONDITION(!batched || !fusedBias);
-  CCV_NNC_MFA_PRECONDITION(mrows <= 3 || format == 0 || format == CCV_NNC_QX_8I_ROWWISE_Q5_K || format == CCV_NNC_QX_8I_ROWWISE_Q6_K);
+  CCV_NNC_MFA_PRECONDITION(mrows <= 3 || format == 0 || format == CCV_NNC_QX_8I_ROWWISE_Q5_K || format == CCV_NNC_QX_8I_ROWWISE_Q6_K || (ccv_nnc_mfa_ftq_rate(format) && mrows <= 8));
 
   source = createSource();
   if (batched)
@@ -1006,33 +1006,14 @@ Int8GemvKernel::Int8GemvKernel(Int8GemvKernelDescriptor descriptor, MTL::Device*
 
 std::string Int8GemvKernel::createSource() const noexcept {
   std::string shader = createConstants() + "\n";
-  if (const uint32_t rate = ccv_nnc_mfa_tmcq_rate(format)) {
-    // TMCQ for one to three activation rows. A TMCQ tile covers 16 weight rows x 16 columns, and
-    // the tiles of one tile row (16 output rows) are contiguous in memory, Rate / 2 words each.
-    //
-    // Thread mapping: one threadgroup per tile row (16 outputs) with S SIMD groups. Each half SIMD
-    // group is one stream over the tile columns (the 2 S streams take tile columns stream,
-    // stream + 2 S, ...), and lane r = tiisg & 15 of a half takes row r of the tile, i.e. tile
-    // weights 16 r .. 16 r + 15, whose codeword windows span about Rate + 15 consecutive bits of the
-    // tile. The 16 lanes of a half read the Rate / 2 words of one tile between them and the same 16
-    // activations (a broadcast load), shared by the tile's 16 rows, and each lane keeps only M
-    // accumulators per tile in flight.
-    //
-    // Why 16 SIMD groups per tile row (512 threads) rather than 4: the grid is only nrows / 16
-    // threadgroups, so at 5120 x 17408 (320 tile rows) 4 SIMD groups leave the GPU short of work and
-    // each lane walks 136 tiles; with 16 the same shape runs in 0.088 ms instead of 0.123 ms (half2
-    // table, FP16, M = 1, M5 Ultra; IQ2_XXS 0.086 ms), and 17408 x 5120 in 0.090 instead of 0.097 ms.
-    // Several tile rows per threadgroup went the other way (2 tile rows: 0.24 ms at 5120 x 17408).
-    //
-    // The pair table is a threadgroup copy in half2 (values -128 .. 127 are exact), so each entry is
-    // one 32-bit bank word and the decoded weights reach the float dot products without int-to-float
-    // converts: with a char2 copy the same kernel takes 0.12 - 0.14 ms at both shapes.
-    //
-    // Each lane reads the words of two tiles before decoding either, with separate accumulators per
-    // tile. Reduction: add the two halves of a SIMD group (xor 16), stage the S SIMD groups' 16 x M
-    // partials in threadgroup memory, then SIMD group 0 adds them and applies the row scale (and
-    // bias) after the full sum.
-    CCV_NNC_MFA_PRECONDITION(mrows >= 1 && mrows <= 3);
+  if (const uint32_t rate = ccv_nnc_mfa_tiled_rate(format)) {
+    const bool isFTQ = ccv_nnc_mfa_ftq_rate(format) != 0;
+    const bool wideWords = isFTQ && rate > 48;
+    const bool twoTilesInFlight = !wideWords && mrows <= 3;
+    // TMCQ (1 to 3 rows) / static-rate FTQ (1 to 8 rows). Each tile covers 16 weight rows x 16 columns,
+    // contiguous per tile row, Rate / 2 words each. One threadgroup per tile row with 16 SIMD groups
+    // (32 streams over tile columns), reading the 512-pair table into threadgroup half2 memory.
+    CCV_NNC_MFA_PRECONDITION(mrows >= 1 && mrows <= (isFTQ ? 8 : 3));
     shader += R"(
 #include <metal_stdlib>
 using namespace metal;
@@ -1058,7 +1039,94 @@ inline void tmcq_codebook_load(threadgroup half2* table, device const uint* code
     table[2u * i + 1u] = half2(pairs.zw);
   }
 }
+)";
+    if (isFTQ) {
+      shader += wideWords ? R"(
+struct tmcq_row_words
+{
+  uint i0, i1, i2, i3, s0;
+};
 
+inline tmcq_row_words tmcq_row_layout(uint r)
+{
+  const int words = int(TileWords);
+  const int first = int(r * Rate + (Rate >> 3)) - 16;
+  const int w = first >> 5;
+  tmcq_row_words l;
+  l.s0 = uint(first) & 31u;
+  l.i0 = uint(w < 0 ? w + words : w);
+  l.i1 = uint(w + 1 >= words ? w + 1 - words : w + 1);
+  l.i2 = uint(w + 2 >= words ? w + 2 - words : w + 2);
+  l.i3 = uint(w + 3 >= words ? w + 3 - words : w + 3);
+  return l;
+}
+
+inline void ftq_decode_row(uint w0, uint w1, uint w2, uint w3, uint s0, thread float4* q, threadgroup const half2* table)
+{
+  const uint a = tmcq_funnel(w0, w1, s0);
+  const uint b = tmcq_funnel(w1, w2, s0);
+  const uint c3 = tmcq_funnel(w2, w3, s0);
+  const ulong lo = ((ulong)b << 32) | a;
+  const ulong hi = ((ulong)c3 << 32) | b;
+  float2 c[8];
+  #pragma clang loop unroll(full)
+  for (uint i = 0; i < 8u; ++i)
+  {
+    const uint k = (((i + 1u) * Rate) >> 3) - (Rate >> 3);
+    const uint state = (k <= 48u ? uint(lo >> k) : uint(hi >> (k - 32u))) & 0xffffu;
+    const uint h = state * 0x83DCD12Du;
+    uint v = as_type<uint>(table[(h >> 16) & 511u]);
+    v ^= h & 0x80008000u;
+    c[i] = float2(as_type<half2>(v));
+  }
+  q[0] = float4(c[0], c[1]);
+  q[1] = float4(c[2], c[3]);
+  q[2] = float4(c[4], c[5]);
+  q[3] = float4(c[6], c[7]);
+}
+)" : R"(
+struct tmcq_row_words
+{
+  uint i0, i1, i2, s0;
+};
+
+inline tmcq_row_words tmcq_row_layout(uint r)
+{
+  const int words = int(TileWords);
+  const int first = int(r * Rate + (Rate >> 3)) - 16;
+  const int w = first >> 5;
+  tmcq_row_words l;
+  l.s0 = uint(first) & 31u;
+  l.i0 = uint(w < 0 ? w + words : w);
+  l.i1 = uint(w + 1 >= words ? w + 1 - words : w + 1);
+  l.i2 = uint(w + 2 >= words ? w + 2 - words : w + 2);
+  return l;
+}
+
+inline void tmcq_decode_row(uint w0, uint w1, uint w2, uint s0, thread float4* q, threadgroup const half2* table)
+{
+  const uint a = tmcq_funnel(w0, w1, s0);
+  const uint b = tmcq_funnel(w1, w2, s0);
+  const ulong lo = ((ulong)b << 32) | a;
+  float2 c[8];
+  #pragma clang loop unroll(full)
+  for (uint i = 0; i < 8u; ++i)
+  {
+    const uint k = (((i + 1u) * Rate) >> 3) - (Rate >> 3);
+    const uint state = uint(lo >> k) & 0xffffu;
+    const uint h = state * 0x83DCD12Du;
+    uint v = as_type<uint>(table[(h >> 16) & 511u]);
+    v ^= h & 0x80008000u;
+    c[i] = float2(as_type<half2>(v));
+  }
+  q[0] = float4(c[0], c[1]);
+  q[1] = float4(c[2], c[3]);
+  q[2] = float4(c[4], c[5]);
+  q[3] = float4(c[6], c[7]);
+}
+)";
+    } else {
+      shader += R"(
 // Weight t of a tile reads the 15-bit window ending at bit floor((t + 1) Rate / 16) of the tile,
 // wrapping from the tile's end for weight 0; weights 2 j and 2 j + 1 take the window of weight
 // 2 j + 1, cw, as the pair (cw * 0x83DCD12D) >> 23 of the table. Row r's windows start at bit
@@ -1103,6 +1171,7 @@ inline void tmcq_decode_row(uint w0, uint w1, uint w2, uint s0, thread float4* q
   q[3] = float4(c[6], c[7]);
 }
 )";
+    }
     shader += "\n[[kernel, max_total_threads_per_threadgroup(" + std::to_string(kInt8GemvTMCQSIMDGroupsPerThreadgroup * 32) + ")]] void int8_gemv(\n";
     shader += R"(  device const uchar *src0 [[buffer(0)]],
   device const real *src1 [[buffer(1)]],
@@ -1134,8 +1203,7 @@ inline void tmcq_decode_row(uint w0, uint w1, uint w2, uint s0, thread float4* q
   const uint r = tiisg & 15u;
   const uint stream = sgitg * 2u + (tiisg >> 4);
   const uint tiles_per_row = ncols >> 4;
-  // rb is a multiple of 16; tile row rb / 16 starts after rb / 16 * tiles_per_row whole tiles. A
-  // tile row is ncols words, so the tile offsets inside it stay 32-bit.
+  // rb is a multiple of 16; tile row rb / 16 starts after rb / 16 * tiles_per_row whole tiles.
   device const uint* tiles = reinterpret_cast<device const uint*>(src0) + (ulong)(rb >> 4) * tiles_per_row * TileWords;
   const tmcq_row_words layout = tmcq_row_layout(r);
   threadgroup float partials[S * M * 16];
@@ -1146,7 +1214,9 @@ inline void tmcq_decode_row(uint w0, uint w1, uint w2, uint s0, thread float4* q
   float acc0[M];
   for (uint m = 0; m < M; m++)
     acc0[m] = 0;
-  float acc1[M];
+)";
+    if (twoTilesInFlight) {
+      shader += R"(  float acc1[M];
   for (uint m = 0; m < M; m++)
     acc1[m] = 0;
   uint tc = stream;
@@ -1191,7 +1261,31 @@ inline void tmcq_decode_row(uint w0, uint w1, uint w2, uint s0, thread float4* q
     if (tiisg < 16)
       partials[(sgitg * M + m) * 16 + r] = value;
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+)";
+    } else {
+      shader += R"(  for (uint tc = stream; tc < tiles_per_row; tc += Streams) {
+    device const uint* tile0 = tiles + tc * TileWords;
+    float4 q0[4];
+)";
+      if (wideWords) {
+        shader += "    ftq_decode_row(tile0[layout.i0], tile0[layout.i1], tile0[layout.i2], tile0[layout.i3], layout.s0, q0, table);\n";
+      } else {
+        shader += "    tmcq_decode_row(tile0[layout.i0], tile0[layout.i1], tile0[layout.i2], layout.s0, q0, table);\n";
+      }
+      shader += R"(    for (uint m = 0; m < M; m++) {
+      device const real4* y = (device const real4*)(src1 + (ulong)vector_row_stride * m) + tc * 4;
+      acc0[m] += dot(q0[0], float4(y[0])) + dot(q0[1], float4(y[1])) + dot(q0[2], float4(y[2])) + dot(q0[3], float4(y[3]));
+    }
+  }
+  for (uint m = 0; m < M; m++) {
+    const float sum = acc0[m];
+    const float value = sum + simd_shuffle_xor(sum, 16);
+    if (tiisg < 16)
+      partials[(sgitg * M + m) * 16 + r] = value;
+  }
+)";
+    }
+    shader += R"(  threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint row = rb + r;
   if (sgitg == 0 && tiisg < 16 && row < nrows) {
     const float scale = (float)scales[row];

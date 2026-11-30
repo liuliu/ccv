@@ -42,6 +42,7 @@ typedef struct {
 typedef struct {
   size_t records_offset;
   size_t dispatch_offset;
+  size_t fold_table_offset;
   size_t scratch_bytes;
 } ccv_nnc_mfa_segmented_scaled_swiglu_plan_layout_t;
 
@@ -88,16 +89,21 @@ static ccv_nnc_mfa_segmented_scaled_swiglu_plan_layout_t plan_layout(
     activation_layout(params);
   const size_t records_offset = align_up(a_layout.scratch_bytes, 256);
   // Packed kernels may use 16-row tiles; keep the existing unpacked allocation.
-  const uint32_t block_m = SegmentedScaledGEMMKernel::fusesPackedFormat(params.format, params.M, params.bincount, params.N, params.K) ? 16 : kSegmentedScaledSwiGLUBlockM;
+  const bool fuses_packed = SegmentedScaledGEMMKernel::fusesPackedFormat(params.format, params.M, params.bincount, params.N, params.K);
+  const uint32_t block_m = fuses_packed ? 16 : kSegmentedScaledSwiGLUBlockM;
   const size_t records_per_bin = (params.M + block_m - 1) / block_m;
   const size_t records = (size_t)params.bincount *
     (records_per_bin > 0 ? records_per_bin : (size_t)1);
   const size_t records_bytes = align_up(records * sizeof(simd::uint4), 256);
   const size_t dispatch_offset = records_offset + records_bytes;
+  const size_t fold_table_offset = align_up(dispatch_offset + sizeof(simd::uint4), 256);
+  const size_t fold_table_bytes = (fuses_packed && ccv_nnc_mfa_ftq_rate(params.format)) ?
+    align_up(SegmentedScaledGEMMKernel::kFTQFoldTableBytes, 256) : 0;
   return (ccv_nnc_mfa_segmented_scaled_swiglu_plan_layout_t){
     .records_offset = records_offset,
     .dispatch_offset = dispatch_offset,
-    .scratch_bytes = align_up(dispatch_offset + sizeof(simd::uint4), 256),
+    .fold_table_offset = fold_table_offset,
+    .scratch_bytes = fold_table_offset + fold_table_bytes,
   };
 }
 
@@ -234,6 +240,20 @@ static void encode_projection(
   auto segmented_kernel = execution.segmented_pipeline_value->kernel;
   auto segmented_pipeline = execution.segmented_pipeline_value->pipeline;
 
+  const bool is_ftq = ccv_nnc_mfa_ftq_rate(execution.segmented_desc.format) != 0;
+  if (is_ftq) {
+    auto encoder = command_batch->startCommand();
+    encoder->setComputePipelineState(segmented_kernel->foldTablePipeline.get());
+    if (weight != scratch)
+      encoder->useResource(weight, MTL::ResourceUsageRead);
+    encoder->useResource(scratch, weight == scratch ?
+      MTL::ResourceUsageRead | MTL::ResourceUsageWrite : MTL::ResourceUsageWrite);
+    encoder->setBuffer(weight, weight_offset, 0);
+    encoder->setBuffer(scratch, p_layout.fold_table_offset, 1);
+    encoder->dispatchThreadgroups(MTL::Size(1, 1, 1), MTL::Size(256, 1, 1));
+    command_batch->finishCommand(encoder);
+  }
+
   auto encoder = command_batch->startCommand();
   encoder->setComputePipelineState(segmented_pipeline.get());
   encoder->useResource(scratch, destination == scratch ?
@@ -243,8 +263,11 @@ static void encode_projection(
   if (destination != scratch)
     encoder->useResource(destination, MTL::ResourceUsageWrite);
   // A TMCQ weight of the fused tile decode as stored: its pair table at buffer(7), then the tiles.
+  // An FTQ weight uses the GPU-expanded sparse fold LUT in scratch at buffer(7).
   const size_t codebook_size = (size_t)ccv_nnc_mfa_tmcq_codebook_size(execution.segmented_desc.format);
-  if (codebook_size)
+  if (is_ftq)
+    encoder->setBuffer(scratch, p_layout.fold_table_offset, 7);
+  else if (codebook_size)
     encoder->setBuffer(weight, weight_offset, 7);
   encoder->setBuffer(scratch, 0, 0);
   encoder->setBuffer(weight, weight_offset + codebook_size, 1);
@@ -282,11 +305,11 @@ void ccv_nnc_mfa_encode_segmented_scaled_swiglu(
   CCV_NNC_MFA_PRECONDITION(
     params.M > 0 && params.N > 0 && params.K > 0 &&
     params.expert_count > 0 && params.bincount > 0);
-  // TMCQ is a 16 x 16 tile grid: the selected-expert decode takes N % 16 and K % 16, and the fused tile path is taken
-  // only for the shapes SegmentedScaledGEMMKernel::fusesPackedFormat accepts. The other codecs take whole 256-weight
-  // blocks.
+  // TMCQ / FTQ is a 16 x 16 tile grid: the selected-expert decode takes N % 16 and K % 16, and the fused tile path is
+  // taken only for the shapes SegmentedScaledGEMMKernel::fusesPackedFormat accepts. The other codecs take whole
+  // 256-weight blocks.
   CCV_NNC_MFA_PRECONDITION(
-    params.format == 0 || (ccv_nnc_mfa_tmcq_rate(params.format) ?
+    params.format == 0 || (ccv_nnc_mfa_tiled_rate(params.format) ?
       ((params.N % 16) == 0 && (params.K % 16) == 0) : ((params.N % 256) == 0 && (params.K % 256) == 0)));
 
   if (!params.use_neural_accelerators) {

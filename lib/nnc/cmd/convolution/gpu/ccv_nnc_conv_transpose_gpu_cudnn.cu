@@ -23,6 +23,8 @@ static int _ccv_nnc_conv_transpose_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_h
 {
 	assert(input_size >= 2);
 	assert(output_size == 1);
+	if (CCV_GET_DATA_TYPE(inputs[1]->info.datatype) == CCV_QX && (inputs[1]->info.datatype & 0xf00) == CCV_NNC_QX_8I_ROWWISE_X && ccv_nnc_8i_rowwise_x_is_ftq(inputs[1]->info.reserved))
+		return CCV_NNC_EXEC_INVALID;
 	cudnnHandle_t cudnn = ccv_nnc_stream_context_get_cudnn(stream_context);
 	const ccv_nnc_cudnn_tensor_view_descriptor_t a = ccv_nnc_cudnn_get_tensor_view_descriptor(stream_context, (const ccv_nnc_tensor_view_t*)inputs[0]);
 	const int is_w_nhwc = inputs[1]->info.format == CCV_TENSOR_FORMAT_NHWC;
@@ -151,6 +153,8 @@ static int _ccv_nnc_conv_transpose_forw_autotune(const ccv_nnc_cmd_t cmd, size_t
 {
 	assert(input_size >= 2);
 	assert(output_size == 1);
+	if (CCV_GET_DATA_TYPE(inputs[1]->info.datatype) == CCV_QX && (inputs[1]->info.datatype & 0xf00) == CCV_NNC_QX_8I_ROWWISE_X && ccv_nnc_8i_rowwise_x_is_ftq(inputs[1]->info.reserved))
+		return -1;
 	cudnnHandle_t cudnn = ccv_nnc_stream_context_get_cudnn(stream_context);
 	void* workmem = ccv_nnc_stream_context_get_workspace(stream_context, max_workspace_size, CCV_TENSOR_GPU_MEMORY);
 	if (max_workspace_size && !workmem)

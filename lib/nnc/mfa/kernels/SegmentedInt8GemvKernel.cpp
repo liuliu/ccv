@@ -1094,15 +1094,13 @@ SegmentedInt8GemvKernel::SegmentedInt8GemvKernel(SegmentedInt8GemvKernelDescript
 std::string SegmentedInt8GemvKernel::createSource() const noexcept {
   std::string shader = createConstants() + "\n";
   if (format != 0) {
-    if (const uint32_t rate = ccv_nnc_mfa_tmcq_rate(format)) {
-      // TMCQ, one activation row per route. The weight is a grid of 16 x 16 tiles (row-major over
+    if (const uint32_t rate = ccv_nnc_mfa_tiled_rate(format)) {
+      const bool isFTQ = ccv_nnc_mfa_ftq_rate(format) != 0;
+      const bool wideWords = isFTQ && rate > 48;
+      // TMCQ / FTQ, one activation row per route. The weight is a grid of 16 x 16 tiles (row-major over
       // the grid, Rate / 2 words each), and each threadgroup owns one 16-row tile row of the routed
-      // expert: its 2 S half SIMD groups are streams over the tile columns (tile columns stream,
-      // stream + 2 S, ...), and lane r = tiisg & 15 of a half takes row r of each tile. The 16 lanes
-      // of a half read the same 16 activations and the same tile words, so every activation load
-      // serves 16 rows, and each lane reads the words of two tiles before decoding either. The pair
-      // table is a half2 threadgroup copy, which drops the int-to-float converts of the decoded
-      // weights. Row scales multiply the reduced integer-code sums, as for the other formats.
+      // expert: its 2 S half SIMD groups are streams over the tile columns, and lane r = tiisg & 15
+      // of a half takes row r of each tile.
       shader += R"(
 #include <metal_stdlib>
 using namespace metal;
@@ -1129,7 +1127,94 @@ inline void tmcq_codebook_load(threadgroup half2* table, device const uint* code
     table[2u * i + 1u] = half2(pairs.zw);
   }
 }
+)";
+      if (isFTQ) {
+        shader += wideWords ? R"(
+struct tmcq_row_words
+{
+  uint i0, i1, i2, i3, s0;
+};
 
+inline tmcq_row_words tmcq_row_layout(uint r)
+{
+  const int words = int(TileWords);
+  const int first = int(r * Rate + (Rate >> 3)) - 16;
+  const int w = first >> 5;
+  tmcq_row_words l;
+  l.s0 = uint(first) & 31u;
+  l.i0 = uint(w < 0 ? w + words : w);
+  l.i1 = uint(w + 1 >= words ? w + 1 - words : w + 1);
+  l.i2 = uint(w + 2 >= words ? w + 2 - words : w + 2);
+  l.i3 = uint(w + 3 >= words ? w + 3 - words : w + 3);
+  return l;
+}
+
+inline void ftq_decode_row(uint w0, uint w1, uint w2, uint w3, uint s0, thread float4* q, threadgroup const half2* table)
+{
+  const uint a = tmcq_funnel(w0, w1, s0);
+  const uint b = tmcq_funnel(w1, w2, s0);
+  const uint c3 = tmcq_funnel(w2, w3, s0);
+  const ulong lo = ((ulong)b << 32) | a;
+  const ulong hi = ((ulong)c3 << 32) | b;
+  float2 c[8];
+  #pragma clang loop unroll(full)
+  for (uint i = 0; i < 8u; ++i)
+  {
+    const uint k = (((i + 1u) * Rate) >> 3) - (Rate >> 3);
+    const uint state = (k <= 48u ? uint(lo >> k) : uint(hi >> (k - 32u))) & 0xffffu;
+    const uint h = state * 0x83DCD12Du;
+    uint v = as_type<uint>(table[(h >> 16) & 511u]);
+    v ^= h & 0x80008000u;
+    c[i] = float2(as_type<half2>(v));
+  }
+  q[0] = float4(c[0], c[1]);
+  q[1] = float4(c[2], c[3]);
+  q[2] = float4(c[4], c[5]);
+  q[3] = float4(c[6], c[7]);
+}
+)" : R"(
+struct tmcq_row_words
+{
+  uint i0, i1, i2, s0;
+};
+
+inline tmcq_row_words tmcq_row_layout(uint r)
+{
+  const int words = int(TileWords);
+  const int first = int(r * Rate + (Rate >> 3)) - 16;
+  const int w = first >> 5;
+  tmcq_row_words l;
+  l.s0 = uint(first) & 31u;
+  l.i0 = uint(w < 0 ? w + words : w);
+  l.i1 = uint(w + 1 >= words ? w + 1 - words : w + 1);
+  l.i2 = uint(w + 2 >= words ? w + 2 - words : w + 2);
+  return l;
+}
+
+inline void tmcq_decode_row(uint w0, uint w1, uint w2, uint s0, thread float4* q, threadgroup const half2* table)
+{
+  const uint a = tmcq_funnel(w0, w1, s0);
+  const uint b = tmcq_funnel(w1, w2, s0);
+  const ulong lo = ((ulong)b << 32) | a;
+  float2 c[8];
+  #pragma clang loop unroll(full)
+  for (uint i = 0; i < 8u; ++i)
+  {
+    const uint k = (((i + 1u) * Rate) >> 3) - (Rate >> 3);
+    const uint state = uint(lo >> k) & 0xffffu;
+    const uint h = state * 0x83DCD12Du;
+    uint v = as_type<uint>(table[(h >> 16) & 511u]);
+    v ^= h & 0x80008000u;
+    c[i] = float2(as_type<half2>(v));
+  }
+  q[0] = float4(c[0], c[1]);
+  q[1] = float4(c[2], c[3]);
+  q[2] = float4(c[4], c[5]);
+  q[3] = float4(c[6], c[7]);
+}
+)";
+      } else {
+        shader += R"(
 // Weight t of a tile reads the 15-bit window ending at bit floor((t + 1) Rate / 16) of the tile,
 // wrapping from the tile's end for weight 0; weights 2 j and 2 j + 1 take the window of weight
 // 2 j + 1, cw, as the pair (cw * 0x83DCD12D) >> 23 of the table. Row r's windows start at bit
@@ -1173,7 +1258,9 @@ inline void tmcq_decode_row(uint w0, uint w1, uint w2, uint s0, thread float4* q
   q[2] = float4(c[4], c[5]);
   q[3] = float4(c[6], c[7]);
 }
-
+)";
+      }
+      shader += R"(
 kernel void segmented_int8_gemv(
   device const uchar *src0 [[buffer(0)]],
   device const real *src1 [[buffer(1)]],
@@ -1225,8 +1312,7 @@ kernel void segmented_int8_gemv(
   const uint tile_row = tgpig_position - route * threadgroups_per_route;
 
   // An expert is nrows / 16 whole tile rows, so weight_expert_stride (bytes) is a multiple of the
-  // 2 Rate-byte tile and every tile starts on a word. A tile row is ncols words, so the tile
-  // offsets inside it stay 32-bit.
+  // 2 Rate-byte tile and every tile starts on a word.
   const uint tiles_per_row = ncols / 16u;
   device const uint* tiles = (device const uint*)(src0 + (ulong)expert * weight_expert_stride) +
     (ulong)tile_row * tiles_per_row * TileWords;
@@ -1236,7 +1322,18 @@ kernel void segmented_int8_gemv(
   const uint stream = sgitg * 2u + (tiisg >> 4);
   const tmcq_row_words layout = tmcq_row_layout(r);
   float acc0 = 0;
-  float acc1 = 0;
+)";
+      if (wideWords) {
+        shader += R"(  for (uint tc = stream; tc < tiles_per_row; tc += Streams) {
+    device const uint* tile0 = tiles + tc * TileWords;
+    float4 q0[4];
+    ftq_decode_row(tile0[layout.i0], tile0[layout.i1], tile0[layout.i2], tile0[layout.i3], layout.s0, q0, table);
+    acc0 += dot(q0[0], float4(y4[tc * 4u + 0u])) + dot(q0[1], float4(y4[tc * 4u + 1u])) + dot(q0[2], float4(y4[tc * 4u + 2u])) + dot(q0[3], float4(y4[tc * 4u + 3u]));
+  }
+  const float sum = acc0;
+)";
+      } else {
+        shader += R"(  float acc1 = 0;
   uint tc = stream;
   for (; tc + Streams < tiles_per_row; tc += 2u * Streams) {
     const uint tc1 = tc + Streams;
@@ -1265,7 +1362,9 @@ kernel void segmented_int8_gemv(
     acc0 += dot(q0[0], float4(y4[tc * 4u + 0u])) + dot(q0[1], float4(y4[tc * 4u + 1u])) + dot(q0[2], float4(y4[tc * 4u + 2u])) + dot(q0[3], float4(y4[tc * 4u + 3u]));
   }
   const float sum = acc0 + acc1;
-  float total = sum + simd_shuffle_xor(sum, 16);
+)";
+      }
+      shader += R"(  float total = sum + simd_shuffle_xor(sum, 16);
   if (tiisg < 16)
     partials[sgitg * 16u + r] = total;
   threadgroup_barrier(mem_flags::mem_threadgroup);

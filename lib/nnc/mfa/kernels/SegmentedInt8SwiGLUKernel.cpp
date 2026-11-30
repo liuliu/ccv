@@ -505,15 +505,16 @@ inline void segmented_int8_swiglu_routes(
 static void appendSegmentedSwiGLUKernels(
   std::string& shader, const SegmentedInt8SwiGLUKernelDescriptor& descriptor)
 {
-  // TMCQ routes take the gate and up pair tables at buffer(15) and buffer(16), and route_scratch: the gate and up
+  // TMCQ / FTQ routes take the gate and up pair tables at buffer(15) and buffer(16), and route_scratch: the gate and up
   // partial sums of each K split, then the two half2 tables (512 floats' worth each).
-  const bool tmcq = ccv_nnc_mfa_tmcq_rate(descriptor.format) != 0;
+  const bool tmcq = ccv_nnc_mfa_tiled_rate(descriptor.format) != 0;
   const std::string tmcqBuffers = tmcq ? "  device const uint* gate_codebook [[buffer(15)]],\n  device const uint* up_codebook [[buffer(16)]],\n" : "";
   const std::string tmcqScratch = tmcq ? "  threadgroup float route_scratch[2 * KSplits * 16 + 1024];\n" : "";
   const std::string tmcqArguments = tmcq ? "route_scratch, gate_codebook, up_codebook, " : "";
-  shader += R"(
-kernel void segmented_int8_swiglu(
-  device const uchar* gate_weights [[buffer(0)]],
+  shader += tmcq ?
+    "\n[[kernel, max_total_threads_per_threadgroup(" + std::to_string(32 * segmentedInt8SwiGLUTMCQSIMDGroups(descriptor.sharedFused)) + ")]] void segmented_int8_swiglu(\n" :
+    "\nkernel void segmented_int8_swiglu(\n";
+  shader += R"(  device const uchar* gate_weights [[buffer(0)]],
   device const uchar* up_weights [[buffer(1)]],
   device const real* activation [[buffer(2)]],
   device real* destination [[buffer(3)]],
@@ -1317,7 +1318,58 @@ inline void tmcq_codebook_load(threadgroup half2* table, device const uint* code
     table[2u * i + 1u] = half2(pairs.zw);
   }
 }
-
+)";
+  const bool isFTQ = ccv_nnc_mfa_ftq_rate(descriptor.format) != 0;
+  if (isFTQ) {
+    shader += R"(
+// FTQ codes of rows r0 .. r0 + R - 1 of a tile: 16-bit LSB-first window ending at floor((j + 1) Rate / 8)
+// and quadrant-folded 512-pair base table.
+template <uint R>
+inline void tmcq_decode_rows(device const uint* tile, uint r0, thread half4* q, threadgroup const half2* table)
+{
+  constexpr int words = int(TileWords);
+  // Bits from the first window of row r0 to the end of row r0 + R - 1, in 32-bit funnels.
+  constexpr uint funnels = (R * Rate - (Rate >> 3) + 16u + 31u) >> 5;
+  const int first = int(r0 * Rate + (Rate >> 3)) - 16;
+  const int w = first >> 5; // -1 only for row 0
+  const uint s0 = uint(first) & 31u;
+  uint x[funnels + 1];
+  #pragma clang loop unroll(full)
+  for (uint m = 0; m <= funnels; ++m)
+  {
+    const int i = w + int(m);
+    x[m] = tile[i < 0 ? i + words : (i >= words ? i - words : i)];
+  }
+  uint f[funnels + 1];
+  #pragma clang loop unroll(full)
+  for (uint m = 0; m < funnels; ++m)
+    f[m] = tmcq_funnel(x[m], x[m + 1], s0);
+  f[funnels] = 0;
+  #pragma clang loop unroll(full)
+  for (uint rr = 0; rr < R; ++rr)
+  {
+    half2 c[8];
+    #pragma clang loop unroll(full)
+    for (uint i = 0; i < 8u; ++i)
+    {
+      const uint k = rr * Rate + (((i + 1u) * Rate) >> 3) - (Rate >> 3);
+      const uint fi = k >> 5;
+      const uint sub = k & 31u;
+      const uint state = (sub + 16u <= 32u ? (f[fi] >> sub) : ((f[fi] >> sub) | (f[fi + 1] << (32u - sub)))) & 0xffffu;
+      const uint h = state * 0x83DCD12Du;
+      uint packed = as_type<uint>(table[(h >> 16) & 511u]);
+      packed ^= h & 0x80008000u;
+      c[i] = as_type<half2>(packed);
+    }
+    q[4 * rr + 0] = half4(c[0], c[1]);
+    q[4 * rr + 1] = half4(c[2], c[3]);
+    q[4 * rr + 2] = half4(c[4], c[5]);
+    q[4 * rr + 3] = half4(c[6], c[7]);
+  }
+}
+)";
+  } else {
+    shader += R"(
 // Codes of rows r0 .. r0 + R - 1 of a tile: q[4 * rr .. 4 * rr + 3] are row r0 + rr's columns 0-3, ...,
 // 12-15. Weight t reads the 15-bit window ending at bit floor((t + 1) Rate / 16) of the tile, wrapping
 // from the tile's end for weight 0; weights 2 j and 2 j + 1 take the window of weight 2 j + 1, cw, as
@@ -1366,6 +1418,9 @@ inline void tmcq_decode_rows(device const uint* tile, uint r0, thread half4* q, 
     q[4 * rr + 3] = half4(c[6], c[7]);
   }
 }
+)";
+  }
+  shader += R"(
 
 inline float stable_sigmoid(const float value)
 {
@@ -1439,9 +1494,8 @@ inline float stable_sigmoid(const float value)
   destination += (ulong)route * nrows;
   device const real4* activation4 = (device const real4*)activation;
 
-  // Each lane decodes two adjacent rows of a tile (one run of tile words), so eight lanes cover a
-  // tile and a SIMD group four tiles of its K stream at once.
-  constexpr uint rows_per_lane = 2;
+  // Each lane decodes one (wide FTQ rate > 48) or two adjacent rows of a tile.
+  constexpr uint rows_per_lane = )" + std::to_string((isFTQ && rate > 48) ? 1 : 2) + R"(;
   constexpr uint lanes_per_tile = 16u / rows_per_lane;
   constexpr uint tiles_per_simdgroup = 32u / lanes_per_tile;
   const uint r0 = (lane % lanes_per_tile) * rows_per_lane;
@@ -1684,7 +1738,7 @@ SegmentedInt8SwiGLUKernel::SegmentedInt8SwiGLUKernel(
     CCV_NNC_MFA_CHECK_ERROR(error);
     return;
   }
-  if (const uint32_t rate = ccv_nnc_mfa_tmcq_rate(descriptor.format)) {
+  if (const uint32_t rate = ccv_nnc_mfa_tiled_rate(descriptor.format)) {
     source = buildTMCQShader(descriptor, rate);
     auto string = NS::String::string(source.c_str(), NS::UTF8StringEncoding);
     NS::Error* error = nil;

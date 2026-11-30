@@ -9,10 +9,25 @@ static inline uint32_t ccv_nnc_mfa_tmcq_rate(const uint32_t format)
 	return format >= CCV_NNC_QX_8I_ROWWISE_TMCQ_N16 && format <= CCV_NNC_QX_8I_ROWWISE_TMCQ_N32 ? 16 + 2 * (format - CCV_NNC_QX_8I_ROWWISE_TMCQ_N16) : 0;
 }
 
-// Bytes of the pair table before the tiles: 1024 for TMCQ, 0 for the other codecs.
+// FTQ (CCV_NNC_QX_8I_ROWWISE_FTQ_N16 ... N88, see ccv_nnc.h): the rate n (n / 16 bits per weight) of a static-rate FTQ
+// format without modifier bits, 0 for every other format. Same 1024-byte table + 16 x 16 tile layout as TMCQ, with a
+// 16-bit window and quadrant-folded non-negative base table.
+static inline uint32_t ccv_nnc_mfa_ftq_rate(const uint32_t format)
+{
+	return format >= CCV_NNC_QX_8I_ROWWISE_FTQ_N16 && format <= CCV_NNC_QX_8I_ROWWISE_FTQ_N88 ? 16 + 2 * (format - CCV_NNC_QX_8I_ROWWISE_FTQ_N16) : 0;
+}
+
+// The rate n of either TMCQ or static-rate FTQ, 0 for every other format.
+static inline uint32_t ccv_nnc_mfa_tiled_rate(const uint32_t format)
+{
+	const uint32_t rate = ccv_nnc_mfa_tmcq_rate(format);
+	return rate ? rate : ccv_nnc_mfa_ftq_rate(format);
+}
+
+// Bytes of the pair table before the tiles: 1024 for TMCQ / FTQ, 0 for the other codecs.
 static inline uint64_t ccv_nnc_mfa_tmcq_codebook_size(const uint32_t format)
 {
-	return ccv_nnc_mfa_tmcq_rate(format) ? 1024 : 0;
+	return ccv_nnc_mfa_tiled_rate(format) ? 1024 : 0;
 }
 
 // Tiles of a rows x cols TMCQ weight (rows % 16 == 0, cols % 16 == 0), as ccv_nnc_tensor_data_size counts them.

@@ -34,8 +34,8 @@ std::size_t std::hash<SegmentedInt8SwiGLUDescriptor>::operator()(
 
 uint32_t SegmentedInt8SwiGLUDescriptor::groupSize() const noexcept
 {
-  // One 16 x 16 TMCQ tile is a 256-weight group; see CCV_NNC_QX_8I_ROWWISE_TMCQ_N16.
-  if (ccv_nnc_mfa_tmcq_rate(format))
+  // One 16 x 16 TMCQ / FTQ tile is a 256-weight group; see CCV_NNC_QX_8I_ROWWISE_TMCQ_N16.
+  if (ccv_nnc_mfa_tiled_rate(format))
     return 256;
   switch (format) {
     case CCV_NNC_QX_8I_ROWWISE_Q2_K:
@@ -60,8 +60,8 @@ uint32_t SegmentedInt8SwiGLUDescriptor::groupsPerRow() const noexcept
 
 uint64_t SegmentedInt8SwiGLUDescriptor::inputScaleOffset() const noexcept
 {
-  // TMCQ: (rows / 16) (K / 16) tiles of 16n bits (ccv_nnc_mfa_tmcq_tile_count), for N % 16 == 0 and K % 16 == 0.
-  if (const uint32_t rate = ccv_nnc_mfa_tmcq_rate(format)) {
+  // TMCQ / FTQ: (rows / 16) (K / 16) tiles of 16n bits (ccv_nnc_mfa_tmcq_tile_count), for N % 16 == 0 and K % 16 == 0.
+  if (const uint32_t rate = ccv_nnc_mfa_tiled_rate(format)) {
     const uint64_t payloadBits =
       ccv_nnc_mfa_tmcq_tile_count((uint64_t)expertCount * matrixDimensions[0], matrixDimensions[1]) * 16 * rate;
     const uint64_t payloadBytes = (payloadBits + 7) / 8;
@@ -106,7 +106,7 @@ uint64_t SegmentedInt8SwiGLUDescriptor::inputScaleOffset() const noexcept
 
 uint64_t SegmentedInt8SwiGLUDescriptor::weightExpertStride() const noexcept
 {
-  if (const uint32_t rate = ccv_nnc_mfa_tmcq_rate(format)) {
+  if (const uint32_t rate = ccv_nnc_mfa_tiled_rate(format)) {
     CCV_NNC_MFA_PRECONDITION((matrixDimensions[0] % 16) == 0 && (matrixDimensions[1] % 16) == 0);
     const uint64_t expertBits =
       ccv_nnc_mfa_tmcq_tile_count(matrixDimensions[0], matrixDimensions[1]) * 16 * rate;

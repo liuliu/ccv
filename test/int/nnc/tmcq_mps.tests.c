@@ -1219,6 +1219,80 @@ TEST_CASE("mps tmcq gemm rejects K % 16 != 0 and rows % 16 != 0 without assertin
 		}
 }
 
+TEST_CASE("mps tmcq segmented gemm preserves whole-bank decode fallback for [2, 8, 64]")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_GEMM_FORWARD, CCV_NNC_BACKEND_MPS));
+	const int experts = 2, N = 8, K = 64, bincount = 2;
+	const int n = 24, format = CCV_NNC_QX_8I_ROWWISE_TMCQ_N24, datatype = CCV_16F;
+	const int h_indices[2] = { 0, 1 };
+	const int counts_cases[2][2] = { { 1, 1 }, { 2, 2 } };
+	int ci;
+	for (ci = 0; ci < 2; ci++)
+	{
+		const int M = counts_cases[ci][0] + counts_cases[ci][1];
+		ccv_nnc_tensor_t* const ha = ccv_nnc_tensor_new(0, tmcq_params(CCV_TENSOR_CPU_MEMORY, datatype, M, K), 0);
+		ccv_nnc_tensor_t* const ga = ccv_nnc_tensor_new(0, tmcq_params(CCV_TENSOR_GPU_MEMORY, datatype, M, K), 0);
+		ccv_nnc_tensor_t* const hidx = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32S, bincount), 0);
+		ccv_nnc_tensor_t* const gidx = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32S, bincount), 0);
+		ccv_nnc_tensor_t* const hcnt = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32S, bincount), 0);
+		ccv_nnc_tensor_t* const gcnt = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32S, bincount), 0);
+		ccv_nnc_tensor_param_t hwp = ccv_nnc_tensor_8i_rowwise_x(CPU_TENSOR_NHWC(16F, experts, N, K), format);
+		ccv_nnc_tensor_param_t gwp = ccv_nnc_tensor_8i_rowwise_x(GPU_TENSOR_NHWC(000, 16F, experts, N, K), format);
+		ccv_nnc_tensor_t* const hw = ccv_nnc_tensor_new(0, hwp, 0);
+		ccv_nnc_tensor_t* const gw = ccv_nnc_tensor_new(0, gwp, 0);
+		ccv_nnc_tensor_t* const hb = ccv_nnc_tensor_new(0, tmcq_params(CCV_TENSOR_CPU_MEMORY, datatype, M, N), 0);
+		ccv_nnc_tensor_t* const gb = ccv_nnc_tensor_new(0, tmcq_params(CCV_TENSOR_GPU_MEMORY, datatype, M, N), 0);
+		uint32_t seed = 0x7701u + ci * 13;
+		size_t i;
+		for (i = 0; i < (size_t)M * K; i++)
+			tmcq_store_value(datatype, ha->data.u8, i, (float)((int)(tmcq_rng_next(&seed) % 65) - 32) / 32.0f);
+		float* const scales = (float*)ccmalloc(sizeof(float) * experts * N);
+		tmcq_fill_weights(hw, datatype, experts * N, K, n, 1, 0x7801u + ci * 13, scales);
+		memcpy(hidx->data.i32, h_indices, sizeof(h_indices));
+		memcpy(hcnt->data.i32, counts_cases[ci], sizeof(counts_cases[ci]));
+		ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(ha, hidx, hcnt, hw), TENSOR_LIST(ga, gidx, gcnt, gw), 0);
+		ccv_nnc_cmd_t cmd = CMD_SEGMENTED_GEMM_FORWARD(NO_TRANSPOSE, TRANSPOSE(1, 2));
+		cmd.backend = CCV_NNC_BACKEND_MPS;
+		REQUIRE_EQ(ccv_nnc_cmd_exec(cmd, ccv_nnc_no_hint, 0, TENSOR_LIST(ga, gidx, gcnt, gw), TENSOR_LIST(gb), 0), CCV_NNC_EXEC_SUCCESS, "TMCQ [2, 8, 64] segmented GEMM succeeds via whole-bank fallback (M=%d)", M);
+		ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(gb), TENSOR_LIST(hb), 0);
+		int8_t* const q8 = (int8_t*)ccmalloc((size_t)experts * N * K);
+		tmcq_ref_decode_matrix(hw->data.u8, experts * N, K, n, q8);
+		double max_err = 0;
+		int b, row = 0;
+		for (b = 0; b < bincount; b++)
+		{
+			const int e = h_indices[b];
+			const int c = counts_cases[ci][b];
+			int r, j, k;
+			for (r = 0; r < c; r++, row++)
+				for (j = 0; j < N; j++)
+				{
+					double sum = 0;
+					for (k = 0; k < K; k++)
+						sum += (double)tmcq_load_value(datatype, ha->data.u8, (size_t)row * K + k) * q8[((size_t)e * N + j) * K + k];
+					const double expected = sum * scales[e * N + j];
+					const double actual = tmcq_load_value(datatype, hb->data.u8, (size_t)row * N + j);
+					const double err = fabs(actual - expected);
+					if (!isfinite(err) || err > max_err)
+						max_err = err;
+				}
+		}
+		REQUIRE(isfinite(max_err) && max_err < 0.05, "TMCQ [2, 8, 64] segmented GEMM max_err=%g (M=%d)", max_err, M);
+		ccfree(q8);
+		ccfree(scales);
+		ccv_nnc_tensor_free(gb);
+		ccv_nnc_tensor_free(hb);
+		ccv_nnc_tensor_free(gw);
+		ccv_nnc_tensor_free(hw);
+		ccv_nnc_tensor_free(gcnt);
+		ccv_nnc_tensor_free(hcnt);
+		ccv_nnc_tensor_free(gidx);
+		ccv_nnc_tensor_free(hidx);
+		ccv_nnc_tensor_free(ga);
+		ccv_nnc_tensor_free(ha);
+	}
+}
+
 #endif
 
 #include "case_main.h"

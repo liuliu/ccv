@@ -194,8 +194,9 @@ static int _ccv_nnc_segmented_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_h
 	{
 		ccv_nnc_tensor_param_t a_params = a->info;
 		if ((a_params.datatype & 0xf00) == CCV_NNC_QX_8I_ROWWISE_X &&
-			ccv_nnc_8i_rowwise_x_is_tmcq(a_params.reserved) &&
-			(a_params.reserved & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256))
+			(ccv_nnc_8i_rowwise_x_is_ftq(a_params.reserved) ||
+			 (ccv_nnc_8i_rowwise_x_is_tmcq(a_params.reserved) &&
+			  (a_params.reserved & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256))))
 			return CCV_NNC_EXEC_INVALID;
 		a_datatype = (a_params.datatype & 0xff) << 12;
 		a_data_size = ccv_nnc_compat_qx_dense_data_size(a_params);
@@ -207,8 +208,9 @@ static int _ccv_nnc_segmented_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_h
 	{
 		ccv_nnc_tensor_param_t w_params = w->info;
 		if ((w_params.datatype & 0xf00) == CCV_NNC_QX_8I_ROWWISE_X &&
-			ccv_nnc_8i_rowwise_x_is_tmcq(w_params.reserved) &&
-			(w_params.reserved & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256))
+			(ccv_nnc_8i_rowwise_x_is_ftq(w_params.reserved) ||
+			 (ccv_nnc_8i_rowwise_x_is_tmcq(w_params.reserved) &&
+			  (w_params.reserved & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256))))
 			return CCV_NNC_EXEC_INVALID;
 		w_datatype = (w_params.datatype & 0xff) << 12;
 		w_data_size = ccv_nnc_compat_qx_dense_data_size(w_params);

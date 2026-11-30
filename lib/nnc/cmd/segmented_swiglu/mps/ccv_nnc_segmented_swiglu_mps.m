@@ -76,9 +76,9 @@ static int _ccv_nnc_segmented_swiglu_shared_forw(const float clamp, const float 
 		gate_rowwise && up_rowwise && ((gate_w->info.datatype & 0xff) << 12) == a->info.datatype;
 	if (!dense_weights && !rowwise_weights)
 		return CCV_NNC_EXEC_INVALID;
-	// TMCQ is a 16 x 16 tile grid (K % 16, N % 16) without modifier bits, read as 32-bit words; the other packed codecs take whole 256-weight blocks.
+	// TMCQ / FTQ is a 16 x 16 tile grid (K % 16, N % 16) without modifier bits, read as 32-bit words; the other packed codecs take whole 256-weight blocks.
 	const int rowwise_shape_supported = gate_format == 0 ?
-		(K % 4) == 0 : ccv_nnc_8i_rowwise_x_is_tmcq(gate_format) ?
+		(K % 4) == 0 : ccv_nnc_8i_rowwise_x_is_tiled((int)gate_format) ?
 		(K % 16) == 0 && (N % 16) == 0 && !(gate_format & ~CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK) && (gate_w->dataof % 4) == 0 && (up_w->dataof % 4) == 0 :
 		(K % 256) == 0 && (N % 256) == 0;
 	if (rowwise_weights && !rowwise_shape_supported)
@@ -330,10 +330,11 @@ static int _ccv_nnc_segmented_swiglu_routed_forw(const ccv_nnc_cmd_t cmd, ccv_nn
 	const int up_rowwise = up_subtype == CCV_NNC_QX_8I_ROWWISE || up_subtype == CCV_NNC_QX_8I_ROWWISE_X;
 	const uint32_t gate_format = gate_subtype == CCV_NNC_QX_8I_ROWWISE_X ? (uint32_t)gate_w->info.reserved : 0;
 	const uint32_t up_format = up_subtype == CCV_NNC_QX_8I_ROWWISE_X ? (uint32_t)up_w->info.reserved : 0;
-	// TMCQ: a 16 x 16 tile grid without modifier bits, read as 32-bit words.
-	const int rowwise_shape_supported = gate_format == 0 ? (K % 4) == 0 : ccv_nnc_8i_rowwise_x_is_tmcq(gate_format) ?
+	// TMCQ / FTQ: a 16 x 16 tile grid without modifier bits, read as 32-bit words.
+	const int rowwise_shape_supported = gate_format == 0 ? (K % 4) == 0 : ccv_nnc_8i_rowwise_x_is_tiled((int)gate_format) ?
 		(K % 16) == 0 && (N % 16) == 0 && !(gate_format & ~CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK) && (gate_w->dataof % 4) == 0 && (up_w->dataof % 4) == 0 :
 		(K % 256) == 0 && (N % 256) == 0;
+	const int ftq_weights = gate_subtype == CCV_NNC_QX_8I_ROWWISE_X && ccv_nnc_8i_rowwise_x_is_ftq((int)gate_format);
 	const uint64_t mtl_datatype = _ccv_nnc_segmented_swiglu_mtl_datatype(a->info.datatype);
 	ccv_nnc_mfa_context_t* const context = ccv_nnc_default_mfa_context();
 	const int use_neural_accelerators =
@@ -343,14 +344,14 @@ static int _ccv_nnc_segmented_swiglu_routed_forw(const ccv_nnc_cmd_t cmd, ccv_nn
 	// Fused packed matrix tiles need no expanded weight bank, even for sparse batches.
 	// The grouped matrix path needs one input row per output row, so a single input
 	// row (token decode or a broadcast input) keeps the vector path. So do up to 36
-	// routed rows, a 6-token speculative verify, provisionally: the vector path decodes an
-	// expert's weights once per row, so it wins at about one row per expert and loses once
-	// rows share experts (on M5 Max, 0.86x at 36 rows when consecutive tokens share half).
+	// routed rows (64 for FTQ), provisionally: the vector path decodes an expert's
+	// weights once per row, so it wins at about one row per expert and loses once
+	// rows share experts.
 	const int fused_packed_matrix_supported =
 		ccv_nnc_mfa_segmented_scaled_gemm_fuses_packed_format(gate_format, M, bincount, N, K) &&
 		a->info.datatype == CCV_32F && use_neural_accelerators;
 	const int direct_small_batch =
-		input_shape_supported && (!fused_packed_matrix_supported || input_rows == 1 || M <= 36) &&
+		input_shape_supported && (!fused_packed_matrix_supported || input_rows == 1 || M <= (ftq_weights ? 64 : 36)) &&
 		(uint64_t)M <= (uint64_t)bincount * 3 &&
 		M > 0 && N > 0 && K > 0 && expert_count > 0 &&
 		gate_rowwise && up_rowwise && gate_format == up_format && rowwise_shape_supported &&
@@ -378,7 +379,7 @@ static int _ccv_nnc_segmented_swiglu_routed_forw(const ccv_nnc_cmd_t cmd, ccv_nn
 		 gate_format == CCV_NNC_QX_8I_ROWWISE_Q2_K ||
 		 gate_format == CCV_NNC_QX_8I_ROWWISE_IQ1_S ||
 		 gate_format == CCV_NNC_QX_8I_ROWWISE_IQ1_M ||
-		 ccv_nnc_8i_rowwise_x_is_tmcq(gate_format));
+		 ccv_nnc_8i_rowwise_x_is_tiled((int)gate_format));
 	// A one-row shared expert with int8 rowwise (Q8_0, Q5_K or Q6_K) weights over the same FP32
 	// input width joins the packed decode dispatch when the routed weights are resident.
 	const ccv_nnc_tensor_view_t* const shared_a = shared ? (const ccv_nnc_tensor_view_t*)shared[0] : 0;
@@ -544,7 +545,7 @@ static int _ccv_nnc_segmented_swiglu_routed_forw(const ccv_nnc_cmd_t cmd, ccv_nn
 		((gate_w->info.datatype & 0xff) << 12) == a->info.datatype;
 	if (!dense_weights && !rowwise_weights)
 		return CCV_NNC_EXEC_INVALID;
-	if (rowwise_weights && ccv_nnc_8i_rowwise_x_is_tmcq(gate_format) && !rowwise_shape_supported)
+	if (rowwise_weights && ccv_nnc_8i_rowwise_x_is_tiled((int)gate_format) && !rowwise_shape_supported)
 		return CCV_NNC_EXEC_INVALID;
 	const int use_segmented_scaled_swiglu_without_neural_accelerators =
 		!use_neural_accelerators && rowwise_shape_supported && a->info.datatype == CCV_32F &&

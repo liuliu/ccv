@@ -273,14 +273,27 @@ static int _ccv_nnc_segmented_gemm_routed_forw(const ccv_nnc_cmd_t cmd, const cc
 		if (b_nd >= 3)
 			bstride[b_nd - 3] = b_batch_stride;
 
-		const int a_qx_subtype = a->info.datatype & 0xf00;
-		const int w_qx_subtype = w->info.datatype & 0xf00;
+		const int a_qx_subtype = CCV_GET_DATA_TYPE(a->info.datatype) == CCV_QX ? (a->info.datatype & 0xf00) : 0;
+		const int w_qx_subtype = CCV_GET_DATA_TYPE(w->info.datatype) == CCV_QX ? (w->info.datatype & 0xf00) : 0;
 		const int w_qx_8i_rowwise = (w_qx_subtype == CCV_NNC_QX_8I_ROWWISE || w_qx_subtype == CCV_NNC_QX_8I_ROWWISE_X);
 		const uint32_t w_8i_rowwise_x_format = w_qx_subtype == CCV_NNC_QX_8I_ROWWISE_X ? (uint32_t)w->info.reserved : 0;
-		// TMCQ experts are whole 16 x 16 tiles (N % 16, K % 16) read as 32-bit words, without H256.
-		const int w_tmcq = ccv_nnc_8i_rowwise_x_is_tmcq(w_8i_rowwise_x_format);
-		const int w_tmcq_supported = !w_tmcq ||
-			(!(w_8i_rowwise_x_format & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256) && (b_cols % 16) == 0 && (w_rows % 16) == 0 && (w->dataof % 4) == 0);
+		// TMCQ / FTQ tiles span 16 rows and 16 columns without modifier bits and are read as 32-bit words.
+		// Per-expert kernels require each expert to hold whole 16-row tile rows (b_cols % 16 == 0); banks whose
+		// total rows are a multiple of 16 still fall through to whole-bank FP decode before segmented GEMM.
+		const int w_tiled = ccv_nnc_8i_rowwise_x_is_tiled((int)w_8i_rowwise_x_format);
+		if (w_tiled &&
+			((w_8i_rowwise_x_format & ~CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK) || (w->dataof % 4) != 0 ||
+			 w->info.dim[w_nd - 1] % 16 != 0 || (ccv_nnc_tensor_count(w->info) / w->info.dim[w_nd - 1]) % 16 != 0))
+			return CCV_NNC_EXEC_INVALID;
+		const int w_tiled_supported = !w_tiled || ((b_cols % 16) == 0 && (w_rows % 16) == 0);
+		if (a_qx_subtype == CCV_NNC_QX_8I_ROWWISE_X)
+		{
+			const uint32_t a_8i_rowwise_x_format = (uint32_t)a->info.reserved;
+			if (ccv_nnc_8i_rowwise_x_is_tiled((int)a_8i_rowwise_x_format) &&
+				((a_8i_rowwise_x_format & ~CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK) || (a->dataof % 4) != 0 ||
+				 a->info.dim[a_nd - 1] % 16 != 0 || (ccv_nnc_tensor_count(a->info) / a->info.dim[a_nd - 1]) % 16 != 0))
+				return CCV_NNC_EXEC_INVALID;
+		}
 		const int a_datatype = CCV_GET_DATA_TYPE(a->info.datatype) == CCV_QX ? ((a->info.datatype & 0xff) << 12) : a->info.datatype;
 		const int w_datatype = CCV_GET_DATA_TYPE(w->info.datatype) == CCV_QX ? ((w->info.datatype & 0xff) << 12) : w->info.datatype;
 		const int is_same_dtype =
@@ -331,7 +344,7 @@ static int _ccv_nnc_segmented_gemm_routed_forw(const ccv_nnc_cmd_t cmd, const cc
 			ccv_nnc_tensor_count(b->info) <= UINT32_MAX;
 		const int use_segmented_scaled_gemm =
 			w_qx_8i_rowwise &&
-			w_tmcq_supported &&
+			w_tiled_supported &&
 			(CCV_GET_DATA_TYPE(a->info.datatype) != CCV_QX) &&
 			(CCV_GET_DATA_TYPE(b->info.datatype) != CCV_QX) &&
 			(!bias || CCV_GET_DATA_TYPE(bias->info.datatype) != CCV_QX) &&
@@ -352,8 +365,8 @@ static int _ccv_nnc_segmented_gemm_routed_forw(const ccv_nnc_cmd_t cmd, const cc
 			(!bias || CCV_GET_DATA_TYPE(bias->info.datatype) != CCV_QX) &&
 			((w_rows % 4) == 0) &&
 			(!w_8i_rowwise_x_format ||
-				(w_tmcq ? ((w_rows % 16) == 0 && (b_cols % 16) == 0) : ((w_rows % 256) == 0 && (b_cols % 256) == 0))) &&
-			w_tmcq_supported &&
+				(w_tiled ? ((w_rows % 16) == 0 && (b_cols % 16) == 0) : ((w_rows % 256) == 0 && (b_cols % 256) == 0))) &&
+			w_tiled_supported &&
 			!is_transpose_a &&
 			is_transpose_w &&
 			is_contiguous &&

@@ -25,6 +25,8 @@ static int _ccv_nnc_conv_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 {
 	assert(input_size >= 2);
 	assert(output_size == 1);
+	if (CCV_GET_DATA_TYPE(inputs[1]->info.datatype) == CCV_QX && (inputs[1]->info.datatype & 0xf00) == CCV_NNC_QX_8I_ROWWISE_X && ccv_nnc_8i_rowwise_x_is_ftq(inputs[1]->info.reserved))
+		return CCV_NNC_EXEC_INVALID;
 	cudnnHandle_t cudnn = ccv_nnc_stream_context_get_cudnn(stream_context);
 	const ccv_nnc_cudnn_tensor_view_descriptor_t a = ccv_nnc_cudnn_get_tensor_view_descriptor(stream_context, (const ccv_nnc_tensor_view_t*)inputs[0]);
 	const ccv_nnc_cudnn_filter_descriptor_t w = ccv_nnc_cudnn_get_filter_descriptor(stream_context, (const ccv_nnc_tensor_t*)inputs[1]);
@@ -138,6 +140,8 @@ static int _ccv_nnc_conv_forw_autotune(const ccv_nnc_cmd_t cmd, size_t max_works
 {
 	assert(input_size >= 2);
 	assert(output_size == 1);
+	if (CCV_GET_DATA_TYPE(inputs[1]->info.datatype) == CCV_QX && (inputs[1]->info.datatype & 0xf00) == CCV_NNC_QX_8I_ROWWISE_X && ccv_nnc_8i_rowwise_x_is_ftq(inputs[1]->info.reserved))
+		return -1;
 	const int size_nd = ccv_nnc_tensor_nd(cmd.info.size.dim) - 1;
 	if (size_nd == 3)
 		// For 3D convolution, cuDNN's heuristic path can select a faster engine configuration
@@ -229,6 +233,8 @@ static int _ccv_nnc_conv_back(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 	// inputs: gradient, forw prop input, [w]
 	// outputs: [output gradient], weight updates, bias updates
 	assert((input_size >= 2 && output_size >= 1));
+	if (outputs[0] && input_size > 2 && inputs[2] && CCV_GET_DATA_TYPE(inputs[2]->info.datatype) == CCV_QX && (inputs[2]->info.datatype & 0xf00) == CCV_NNC_QX_8I_ROWWISE_X && ccv_nnc_8i_rowwise_x_is_ftq(inputs[2]->info.reserved))
+		return CCV_NNC_EXEC_INVALID;
 	cudnnHandle_t cudnn = ccv_nnc_stream_context_get_cudnn(stream_context);
 	const ccv_nnc_cudnn_tensor_view_descriptor_t g = ccv_nnc_cudnn_get_tensor_view_descriptor(stream_context, (const ccv_nnc_tensor_view_t*)inputs[0]);
 	const int is_w_nhwc = (output_size > 1 && outputs[1]) ? outputs[1]->info.format == CCV_TENSOR_FORMAT_NHWC : inputs[2]->info.format == CCV_TENSOR_FORMAT_NHWC;
@@ -377,6 +383,8 @@ static int _ccv_nnc_conv_back_autotune(const ccv_nnc_cmd_t cmd, size_t max_works
 	// inputs: gradient, forw prop input, w
 	// outputs:  output gradient, weight updates, bias updates [unused]
 	assert(input_size >= 2 && output_size >= 1);
+	if (outputs[0] && input_size > 2 && inputs[2] && CCV_GET_DATA_TYPE(inputs[2]->info.datatype) == CCV_QX && (inputs[2]->info.datatype & 0xf00) == CCV_NNC_QX_8I_ROWWISE_X && ccv_nnc_8i_rowwise_x_is_ftq(inputs[2]->info.reserved))
+		return -1;
 	cudnnHandle_t cudnn = ccv_nnc_stream_context_get_cudnn(stream_context);
 	void* workmem = ccv_nnc_stream_context_get_workspace(stream_context, max_workspace_size, CCV_TENSOR_GPU_MEMORY);
 	if (max_workspace_size && !workmem)

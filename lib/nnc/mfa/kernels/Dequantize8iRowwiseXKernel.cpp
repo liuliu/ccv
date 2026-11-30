@@ -584,8 +584,9 @@ inline void decode_group(device const uchar* source, const ulong group_index, th
 std::string Dequantize8iRowwiseXKernel::createSource() const noexcept
 {
 	std::string shader = createConstants() + "\n";
-	if (const uint32_t rate = ccv_nnc_mfa_tmcq_rate(format)) {
-		// TMCQ: a tile spans 16 rows, so the per-group kernels below do not apply. Thread mapping: one
+	if (const uint32_t rate = ccv_nnc_mfa_tiled_rate(format)) {
+		const bool isFTQ = ccv_nnc_mfa_ftq_rate(format) != 0;
+		// TMCQ / FTQ: a tile spans 16 rows, so the per-group kernels below do not apply. Thread mapping: one
 		// thread per row segment, i.e. the 16 weights one output row takes from one tile. Threads go in
 		// blocks of 2 neighbouring tiles x 16 rows (tile_pair_row_column): the 32 lanes of a SIMD group
 		// read the Rate adjacent words of two tiles (coalesced) and write 32-byte pieces of 16 output
@@ -619,7 +620,57 @@ inline void tmcq_codebook_load(threadgroup half2* table, device const uint* code
     table[2u * i + 1u] = half2(pairs.zw);
   }
 }
-
+)";
+		if (isFTQ) {
+			shader += R"(
+// int8 codes of row r (weights 16 r ... 16 r + 15) of an FTQ tile, as q[0 .. 3] = columns 0-3, ..., 12-15.
+// Pair j reads the 16-bit window ending at floor((j + 1) Rate / 8) and applies quadrant folding to the 512-pair
+// non-negative base table (h = state * 0x83DCD12D, base pair (h >> 16) & 511, signs from bits 15 and 31).
+inline void tmcq_decode_row(device const uint* tile, uint r, thread int4* q, threadgroup const half2* table)
+{
+  const int words = int(TileWords);
+  const int first = int(r * Rate + (Rate >> 3)) - 16;
+  const int w = first >> 5; // -1 only for row 0
+  const uint s0 = uint(first) & 31u;
+  const int i0 = w < 0 ? w + words : w;
+  const int i1 = w + 1 >= words ? w + 1 - words : w + 1;
+  const int i2 = w + 2 >= words ? w + 2 - words : w + 2;
+  const uint w0 = tile[i0];
+  const uint w1 = tile[i1];
+  const uint w2 = tile[i2];
+  const uint a = tmcq_funnel(w0, w1, s0);
+  const uint b = tmcq_funnel(w1, w2, s0);
+  const ulong lo = ((ulong)b << 32) | a;
+)";
+			if (rate > 48) {
+				shader += R"(  const int i3 = w + 3 >= words ? w + 3 - words : w + 3;
+  const uint c3 = tmcq_funnel(w2, tile[i3], s0);
+  const ulong hi = ((ulong)c3 << 32) | b;
+)";
+			} else {
+				shader += "  const ulong hi = 0;\n";
+			}
+			shader += R"(  int c[16];
+  #pragma clang loop unroll(full)
+  for (uint i = 0; i < 8u; ++i)
+  {
+    const uint k = (((i + 1u) * Rate) >> 3) - (Rate >> 3);
+    const uint state = (k <= 48u ? uint(lo >> k) : uint(hi >> (k - 32u))) & 0xffffu;
+    const uint h = state * 0x83DCD12Du;
+    uint packed = as_type<uint>(table[(h >> 16) & 511u]);
+    packed ^= h & 0x80008000u;
+    const char2 v = char2(as_type<half2>(packed));
+    c[2u * i] = v.x;
+    c[2u * i + 1u] = v.y;
+  }
+  q[0] = int4(c[0], c[1], c[2], c[3]);
+  q[1] = int4(c[4], c[5], c[6], c[7]);
+  q[2] = int4(c[8], c[9], c[10], c[11]);
+  q[3] = int4(c[12], c[13], c[14], c[15]);
+}
+)";
+		} else {
+			shader += R"(
 // int8 codes of row r (weights 16 r ... 16 r + 15) of a tile, as q[0 .. 3] = columns 0-3, ..., 12-15.
 // Weight t reads the 15-bit window ending at bit floor((t + 1) Rate / 16) of the tile, wrapping from
 // the tile's end for weight 0; weights 2 j and 2 j + 1 take the window of weight 2 j + 1, cw, as the
@@ -659,6 +710,9 @@ inline void tmcq_decode_row(device const uint* tile, uint r, thread int4* q, thr
   q[2] = int4(c[8], c[9], c[10], c[11]);
   q[3] = int4(c[12], c[13], c[14], c[15]);
 }
+)";
+		}
+		shader += R"(
 
 // Thread x of a tile grid -> (output row, tile column) in blocks of 2 neighbouring tiles x 16 rows: the 32 lanes of a
 // SIMD group decode the 16 rows of two adjacent tiles, so they read adjacent code words (the row-major order spread a
