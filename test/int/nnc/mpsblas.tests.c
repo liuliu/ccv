@@ -15363,6 +15363,69 @@ TEST_CASE("MFA durable scratch validates allocation and keeps concurrent leases 
 	ccfree(leases);
 }
 
+TEST_CASE("MFA durable scratch replaces the largest cached buffer that is too small")
+{
+	ccv_nnc_mfa_context_t* const context = ccv_nnc_default_mfa_context();
+	GUARD_ELSE_RETURN(context && ccv_nnc_mfa_context_supported(context));
+	ccv_nnc_mfa_clear_pipeline_cache(context);
+	ccv_nnc_mfa_durable_scratch_t* const small = ccv_nnc_mfa_request_durable_scratch(context, 4096);
+	ccv_nnc_mfa_durable_scratch_t* const medium = ccv_nnc_mfa_request_durable_scratch(context, 8192);
+	mtl_buffer_t* const small_buffer = ccv_nnc_mfa_durable_scratch_buffer(small);
+	REQUIRE(small && small_buffer && medium, "durable scratch allocations should succeed");
+	ccv_nnc_mfa_release_durable_scratch(small);
+	ccv_nnc_mfa_release_durable_scratch(medium);
+	ccv_nnc_mfa_durable_scratch_t* const large = ccv_nnc_mfa_request_durable_scratch(context, 16384);
+	mtl_buffer_t* const large_buffer = ccv_nnc_mfa_durable_scratch_buffer(large);
+	REQUIRE(large && large_buffer, "large durable scratch allocation should succeed");
+	ccv_nnc_mfa_release_durable_scratch(large);
+	// The small buffer stays, so it is still the best fit. The medium one went, so the large one is.
+	ccv_nnc_mfa_durable_scratch_t* const reused_small = ccv_nnc_mfa_request_durable_scratch(context, 4096);
+	REQUIRE(ccv_nnc_mfa_durable_scratch_buffer(reused_small) == small_buffer, "the small buffer should stay cached");
+	ccv_nnc_mfa_durable_scratch_t* const reused_large = ccv_nnc_mfa_request_durable_scratch(context, 8192);
+	REQUIRE(ccv_nnc_mfa_durable_scratch_buffer(reused_large) == large_buffer, "the large buffer should have replaced the medium one");
+	ccv_nnc_mfa_release_durable_scratch(reused_small);
+	ccv_nnc_mfa_release_durable_scratch(reused_large);
+}
+
+TEST_CASE("MFA durable scratch keeps a cached buffer far smaller than the request")
+{
+	ccv_nnc_mfa_context_t* const context = ccv_nnc_default_mfa_context();
+	GUARD_ELSE_RETURN(context && ccv_nnc_mfa_context_supported(context));
+	ccv_nnc_mfa_clear_pipeline_cache(context);
+	ccv_nnc_mfa_durable_scratch_t* const small = ccv_nnc_mfa_request_durable_scratch(context, 4096);
+	mtl_buffer_t* const small_buffer = ccv_nnc_mfa_durable_scratch_buffer(small);
+	REQUIRE(small && small_buffer, "small durable scratch allocation should succeed");
+	ccv_nnc_mfa_release_durable_scratch(small);
+	ccv_nnc_mfa_durable_scratch_t* const large = ccv_nnc_mfa_request_durable_scratch(context, 1024 * 1024);
+	REQUIRE(large, "large durable scratch allocation should succeed");
+	// Were the small buffer released for it, the large one could take its address.
+	REQUIRE(ccv_nnc_mfa_durable_scratch_buffer(large) != small_buffer, "the small buffer should not be released");
+	ccv_nnc_mfa_release_durable_scratch(large);
+	ccv_nnc_mfa_durable_scratch_t* const reused = ccv_nnc_mfa_request_durable_scratch(context, 4096);
+	REQUIRE(ccv_nnc_mfa_durable_scratch_buffer(reused) == small_buffer, "the small buffer should stay cached");
+	ccv_nnc_mfa_release_durable_scratch(reused);
+}
+
+TEST_CASE("MFA durable scratch keeps its cache for a request too large to cache")
+{
+	ccv_nnc_mfa_context_t* const context = ccv_nnc_default_mfa_context();
+	GUARD_ELSE_RETURN(context && ccv_nnc_mfa_context_supported(context));
+	ccv_nnc_mfa_clear_pipeline_cache(context);
+	const uint64_t cached_size = (uint64_t)256 * 1024 * 1024;
+	ccv_nnc_mfa_durable_scratch_t* const cached = ccv_nnc_mfa_request_durable_scratch(context, cached_size);
+	mtl_buffer_t* const cached_buffer = ccv_nnc_mfa_durable_scratch_buffer(cached);
+	REQUIRE(cached && cached_buffer, "durable scratch allocation should succeed");
+	ccv_nnc_mfa_release_durable_scratch(cached);
+	// Nothing touches these pages. Held until the end, so that its buffer does not give up its address.
+	ccv_nnc_mfa_durable_scratch_t* const oversized = ccv_nnc_mfa_request_durable_scratch(context, (uint64_t)2 * 1024 * 1024 * 1024 + 16384);
+	ccv_nnc_mfa_durable_scratch_t* const reused = ccv_nnc_mfa_request_durable_scratch(context, cached_size);
+	REQUIRE(ccv_nnc_mfa_durable_scratch_buffer(reused) == cached_buffer, "the cached buffer should stay cached");
+	ccv_nnc_mfa_release_durable_scratch(reused);
+	if (oversized)
+		ccv_nnc_mfa_release_durable_scratch(oversized);
+	ccv_nnc_mfa_clear_pipeline_cache(context);
+}
+
 TEST_CASE("MFA durable scratch retirement follows its owning command batch")
 {
 	ccv_nnc_mfa_context_t* const context = ccv_nnc_default_mfa_context();

@@ -20,6 +20,8 @@ namespace nnc {
 namespace mfa {
 
 constexpr uint64_t kDurableScratchCacheLimitBytes = 2ULL * 1024 * 1024 * 1024;
+// A request replaces a cached buffer only if that is at least 1 / 16 of its size.
+constexpr uint64_t kDurableScratchReplaceFraction = 16;
 
 struct durable_scratch_pool {
   std::mutex mutex;
@@ -27,18 +29,38 @@ struct durable_scratch_pool {
   uint64_t cached_bytes = 0;
 
   NS::SharedPtr<MTL::Buffer> take(uint64_t size) {
+    // put() does not cache a buffer this large, so none fits and the new one replaces none.
+    if (size > kDurableScratchCacheLimitBytes)
+      return {};
+    // Destroyed after the guard, so that a replaced buffer is released without the mutex.
+    NS::SharedPtr<MTL::Buffer> replaced;
     std::lock_guard<std::mutex> guard(mutex);
     auto best = buffers.end();
     uint64_t best_length = std::numeric_limits<uint64_t>::max();
+    auto largest = buffers.end();
+    uint64_t largest_length = 0;
     for (auto it = buffers.begin(); it != buffers.end(); ++it) {
       const uint64_t length = (*it)->length();
       if (length >= size && length < best_length) {
         best = it;
         best_length = length;
       }
+      if (length > largest_length) {
+        largest = it;
+        largest_length = length;
+      }
     }
-    if (best == buffers.end())
+    if (best == buffers.end()) {
+      // Every cached buffer is too small. The one allocated next takes the place of the largest, so
+      // sizes that vary from request to request do not leave a buffer of each behind. A much smaller
+      // one belongs to other requests and frees next to nothing.
+      if (largest != buffers.end() && largest_length * kDurableScratchReplaceFraction >= size) {
+        replaced = std::move(*largest);
+        cached_bytes -= largest_length;
+        buffers.erase(largest);
+      }
       return {};
+    }
     NS::SharedPtr<MTL::Buffer> buffer = std::move(*best);
     cached_bytes -= best_length;
     buffers.erase(best);
