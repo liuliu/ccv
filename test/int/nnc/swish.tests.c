@@ -342,6 +342,97 @@ TEST_CASE("gpu swish mul gradient in float")
 	ccv_nnc_tensor_free(dgate_only);
 }
 
+TEST_CASE("swish mul gradients through autodiff")
+{
+	enum { CPU, GPU, MPS_GRAPH };
+	const int has_mps = ccv_nnc_cmd_ok(CCV_NNC_SWISH_MUL_BACKWARD, CCV_NNC_BACKEND_MPS);
+	const int has_cuda = ccv_nnc_cmd_ok(CCV_NNC_SWISH_MUL_BACKWARD, CCV_NNC_BACKEND_GPU_REF);
+	const int last_backend = has_mps ? MPS_GRAPH : (has_cuda ? GPU : CPU);
+	const char* const backend_names[] = { "CPU", has_mps ? "MPS" : "CUDA", "MPSGraph" };
+	const ccv_nnc_tensor_param_t cpu_params[] = {
+		CPU_TENSOR_NCHW(32F, 2, 7, 13), CPU_TENSOR_NHWC(32F, 2, 7, 13), CPU_TENSOR_CHWN(32F, 2, 7, 13)
+	};
+	const ccv_nnc_tensor_param_t gpu_params[] = {
+		GPU_TENSOR_NCHW(000, 32F, 2, 7, 13), GPU_TENSOR_NHWC(000, 32F, 2, 7, 13), GPU_TENSOR_CHWN(000, 32F, 2, 7, 13)
+	};
+	int layout, backend, i;
+	for (layout = 0; layout < 3; layout++)
+	{
+		const ccv_nnc_tensor_param_t cpu_param = cpu_params[layout];
+		const int count = ccv_nnc_tensor_count(cpu_param);
+		ccv_nnc_tensor_t* const value = ccv_nnc_tensor_new(0, cpu_param, 0);
+		ccv_nnc_tensor_t* const gate = ccv_nnc_tensor_new(0, cpu_param, 0);
+		ccv_nnc_tensor_t* const seed = ccv_nnc_tensor_new(0, cpu_param, 0);
+		ccv_nnc_tensor_t* const expected_value = ccv_nnc_tensor_new(0, cpu_param, 0);
+		ccv_nnc_tensor_t* const expected_gate = ccv_nnc_tensor_new(0, cpu_param, 0);
+		ccv_nnc_tensor_t* const actual = ccv_nnc_tensor_new(0, cpu_param, 0);
+		dsfmt_t dsfmt;
+		dsfmt_init_gen_rand(&dsfmt, 5);
+		for (i = 0; i < count; i++)
+		{
+			value->data.f32[i] = (float)(4.0 * dsfmt_genrand_open_close(&dsfmt) - 2.0);
+			gate->data.f32[i] = (float)(4.0 * dsfmt_genrand_open_close(&dsfmt) - 2.0);
+			seed->data.f32[i] = (float)(2.0 * dsfmt_genrand_open_close(&dsfmt) - 1.0);
+		}
+		ccv_nnc_cmd_exec(CMD_SWISH_MUL_BACKWARD(1.7, 0.25), ccv_nnc_no_hint, 0,
+			TENSOR_LIST(seed, value, gate), TENSOR_LIST(expected_value, expected_gate), 0);
+		for (backend = CPU; backend <= last_backend; backend++)
+		{
+			const ccv_nnc_tensor_param_t params = backend == CPU ? cpu_param : gpu_params[layout];
+			ccv_nnc_dynamic_graph_t* const graph = ccv_nnc_dynamic_graph_new();
+			ccv_nnc_tensor_variable_t a = ccv_nnc_tensor_variable_new(graph, params);
+			ccv_nnc_tensor_variable_t b = ccv_nnc_tensor_variable_new(graph, params);
+			ccv_nnc_tensor_variable_t g = ccv_nnc_tensor_variable_new(graph, params);
+			ccv_nnc_tensor_variable_t y = ccv_nnc_tensor_variable_new(graph);
+			ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0,
+				TENSOR_LIST(value, gate, seed), TENSOR_LIST(ccv_nnc_tensor_from_variable(graph, a),
+					ccv_nnc_tensor_from_variable(graph, b), ccv_nnc_tensor_from_variable(graph, g)), 0);
+			ccv_nnc_dynamic_graph_exec(graph, CMD_SWISH_MUL_FORWARD(1.7, 0.25), ccv_nnc_no_hint, 0,
+				TENSOR_VARIABLE_LIST(a, b), TENSOR_VARIABLE_LIST(y), 0, 0);
+			const ccv_nnc_tensor_variable_t inputs[] = { a, b };
+			ccv_nnc_tensor_t* const expected[] = { expected_value, expected_gate };
+			// Request the value gradient, the gate gradient, and then both together.
+			int mask;
+			for (mask = 1; mask <= 3; mask++)
+			{
+				const int first = mask == 2;
+				const int gradient_count = mask == 3 ? 2 : 1;
+				ccv_nnc_tensor_variable_t gradients[] = { ccv_nnc_tensor_variable_new(graph), ccv_nnc_tensor_variable_new(graph) };
+				const uint64_t old_flags = ccv_nnc_flags();
+				if (backend == MPS_GRAPH)
+					ccv_nnc_enable_flag(CCV_NNC_DISABLE_MFA);
+				ccv_nnc_dynamic_graph_backward(graph, TENSOR_VARIABLE_LIST(y), &g,
+					inputs + first, gradient_count, gradients, gradient_count, 0);
+				if (backend == MPS_GRAPH && !(old_flags & CCV_NNC_DISABLE_MFA))
+					ccv_nnc_disable_flag(CCV_NNC_DISABLE_MFA);
+				for (i = 0; i < gradient_count; i++)
+				{
+					ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0,
+						TENSOR_LIST(ccv_nnc_tensor_from_variable(graph, gradients[i])), TENSOR_LIST(actual), 0);
+					REQUIRE_ARRAY_EQ_WITH_TOLERANCE(float, actual->data.f32, expected[first + i]->data.f32, count, 1e-5,
+						"%s autodiff should match the CPU gradient for input %d (layout %d, mask %d)",
+						backend_names[backend], first + i, cpu_param.format, mask);
+				}
+				if (layout == 0 && mask == 3)
+				{
+					const int status = ccv_nnc_cmd_exec(CMD_SWISH_MUL_BACKWARD(1.7, 0.25), ccv_nnc_no_hint, 0,
+						TENSOR_LIST(ccv_nnc_tensor_from_variable(graph, g), ccv_nnc_tensor_from_variable(graph, a),
+							ccv_nnc_tensor_from_variable(graph, b), ccv_nnc_tensor_from_variable(graph, y)),
+						TENSOR_LIST(ccv_nnc_tensor_from_variable(graph, gradients[0]), ccv_nnc_tensor_from_variable(graph, gradients[1])), 0);
+					REQUIRE_EQ(status, CCV_NNC_EXEC_INVALID, "%s backward should reject a populated fourth input", backend_names[backend]);
+				}
+			}
+			ccv_nnc_dynamic_graph_free(graph);
+		}
+		ccv_nnc_tensor_free(actual);
+		ccv_nnc_tensor_free(expected_gate);
+		ccv_nnc_tensor_free(expected_value);
+		ccv_nnc_tensor_free(seed);
+		ccv_nnc_tensor_free(gate);
+		ccv_nnc_tensor_free(value);
+	}
+}
+
 TEST_CASE("swish in float")
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SWISH_FORWARD, CCV_NNC_BACKEND_GPU_REF) || ccv_nnc_cmd_ok(CCV_NNC_SWISH_FORWARD, CCV_NNC_BACKEND_MPS));
