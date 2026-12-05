@@ -312,6 +312,62 @@ REGISTER_COMMAND_BACKEND(CCV_NNC_SET_BACKWARD, CCV_NNC_BACKEND_MPS)(ccv_nnc_cmd_
 	registry->exec = _ccv_nnc_set_back;
 }
 
+// A copy between tensors of the same shape that is rows of contiguous columns in both, in any
+// number of dimensions: unit dimensions dropped and dimensions contiguous in both merged. A view's
+// unit dimension can have any stride (the stride past a growing cache, say), so the shape alone
+// decides, and the strided copy then serves it instead of an MPSGraph compiled for those strides.
+static void _ccv_nnc_format_transform_rows(const ccv_nnc_tensor_view_t* const a, const ccv_nnc_tensor_view_t* const b, uint32_t* const rows, uint32_t* const cols, uint32_t* const source_row_stride, uint32_t* const destination_row_stride)
+{
+	const int nd = ccv_nnc_tensor_nd(a->info.dim);
+	if (nd != ccv_nnc_tensor_nd(b->info.dim) || nd == 0)
+		return;
+	int astride[CCV_NNC_MAX_DIM_ALLOC];
+	int bstride[CCV_NNC_MAX_DIM_ALLOC];
+	ccv_nnc_tensor_view_get_stride(a, astride);
+	ccv_nnc_tensor_view_get_stride(b, bstride);
+	// The strides are right-aligned to at least CCV_NNC_MAX_DIM + 2 dimensions.
+	const int offset = ccv_max(CCV_NNC_MAX_DIM + 2 - nd, 0);
+	// Innermost first: each dimension's size and its strides in a and b.
+	size_t dim[CCV_NNC_MAX_DIM_ALLOC];
+	size_t as[CCV_NNC_MAX_DIM_ALLOC];
+	size_t bs[CCV_NNC_MAX_DIM_ALLOC];
+	int n = 0;
+	int i;
+	for (i = nd - 1; i >= 0; i--)
+	{
+		if (a->info.dim[i] != b->info.dim[i] || a->info.dim[i] <= 0)
+			return;
+		if (a->info.dim[i] == 1)
+			continue;
+		if (n > 0 && as[n - 1] * dim[n - 1] == (size_t)astride[offset + i] && bs[n - 1] * dim[n - 1] == (size_t)bstride[offset + i])
+		{
+			dim[n - 1] *= a->info.dim[i];
+			continue;
+		}
+		dim[n] = a->info.dim[i];
+		as[n] = astride[offset + i];
+		bs[n] = bstride[offset + i];
+		n++;
+	}
+	if (n == 0)
+	{
+		*rows = *cols = *source_row_stride = *destination_row_stride = 1;
+		return;
+	}
+	if (n > 2 || as[0] != 1 || bs[0] != 1)
+		return;
+	const size_t r = n == 2 ? dim[1] : 1;
+	const size_t c = dim[0];
+	const size_t sa = n == 2 ? as[1] : c;
+	const size_t sb = n == 2 ? bs[1] : c;
+	if (sa < c || sb < c || r > UINT32_MAX || c > UINT32_MAX || sa > UINT32_MAX || sb > UINT32_MAX)
+		return;
+	*rows = (uint32_t)r;
+	*cols = (uint32_t)c;
+	*source_row_stride = (uint32_t)sa;
+	*destination_row_stride = (uint32_t)sb;
+}
+
 static int _ccv_nnc_format_transform(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint, const int flags, ccv_nnc_tensor_t* const* const inputs, const int input_size, ccv_nnc_tensor_t* const* const outputs, const int output_size, ccv_nnc_stream_context_t* const stream_context)
 {
 	assert(output_size <= input_size);
@@ -353,37 +409,8 @@ static int _ccv_nnc_format_transform(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint
 				CCV_TENSOR_GET_MEMORY(b->info.type) == CCV_TENSOR_GPU_MEMORY &&
 				ccv_nnc_tensor_count(a->info) == ccv_nnc_tensor_count(b->info))
 			{
-				const int a_nd = ccv_nnc_tensor_nd(a->info.dim);
-				const int b_nd = ccv_nnc_tensor_nd(b->info.dim);
 				uint32_t rows = 0, cols = 0, source_row_stride = 0, destination_row_stride = 0;
-				if (a_nd == 2 && b_nd == 2 && a->info.dim[0] == b->info.dim[0] && a->info.dim[1] == b->info.dim[1] &&
-					a->info.dim[0] > 0 && a->info.dim[1] > 0)
-				{
-					if (CCV_IS_TENSOR_VIEW(a) && CCV_IS_TENSOR_CONTIGUOUS(b) &&
-						a->stride[1] == 1 && a->stride[0] >= a->info.dim[1])
-					{
-						rows = (uint32_t)a->info.dim[0];
-						cols = (uint32_t)a->info.dim[1];
-						source_row_stride = (uint32_t)a->stride[0];
-						destination_row_stride = cols;
-					} else if (CCV_IS_TENSOR_VIEW(b) && !CCV_IS_TENSOR_CONTIGUOUS(b) &&
-						b->stride[1] == 1 && b->stride[0] >= b->info.dim[1])
-					{
-						if (CCV_IS_TENSOR_VIEW(a))
-						{
-							if (a->stride[1] == 1 && a->stride[0] >= a->info.dim[1])
-								source_row_stride = (uint32_t)a->stride[0];
-						} else {
-							source_row_stride = (uint32_t)a->info.dim[1];
-						}
-						if (source_row_stride > 0)
-						{
-							rows = (uint32_t)a->info.dim[0];
-							cols = (uint32_t)a->info.dim[1];
-							destination_row_stride = (uint32_t)b->stride[0];
-						}
-					}
-				}
+				_ccv_nnc_format_transform_rows(a, b, &rows, &cols, &source_row_stride, &destination_row_stride);
 				if (rows > 0)
 				{
 					uint32_t mtl_data_type = UINT32_MAX;

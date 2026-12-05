@@ -8631,4 +8631,94 @@ TEST_CASE("compare large soft cap tanh with mps graph in half precision")
 	ccv_nnc_tensor_free(tdx_tensor);
 }
 
+// Copies a view of src_count elements (dims and strides padded to 4, outermost first) into a view of
+// a dst_count buffer filled with -1, on the GPU, and checks every destination element.
+static void _mps_strided_copy_case(const int datatype, const int src_count, const int src_offset, const int dst_count, const int dst_offset, const int nd, const int* const dim, const int* const src_stride, const int* const dst_stride, int* const __case_result__)
+{
+	float* const src = (float*)ccmalloc(sizeof(float) * src_count);
+	float* const expected = (float*)ccmalloc(sizeof(float) * dst_count);
+	int i, j, k, l;
+	for (i = 0; i < src_count; i++)
+		src[i] = (float)(i % 2000) * 0.25;
+	for (i = 0; i < dst_count; i++)
+		expected[i] = -1;
+	int d[4] = {1, 1, 1, 1}, ss[4] = {0, 0, 0, 0}, ds[4] = {0, 0, 0, 0};
+	for (i = 0; i < nd; i++)
+		d[4 - nd + i] = dim[i], ss[4 - nd + i] = src_stride[i], ds[4 - nd + i] = dst_stride[i];
+	for (i = 0; i < d[0]; i++)
+		for (j = 0; j < d[1]; j++)
+			for (k = 0; k < d[2]; k++)
+				for (l = 0; l < d[3]; l++)
+					expected[dst_offset + i * ds[0] + j * ds[1] + k * ds[2] + l * ds[3]] = src[src_offset + i * ss[0] + j * ss[1] + k * ss[2] + l * ss[3]];
+	ccv_nnc_tensor_param_t src_params = GPU_TENSOR_NHWC(000, 32F, src_count);
+	src_params.datatype = datatype;
+	ccv_nnc_tensor_param_t dst_params = GPU_TENSOR_NHWC(000, 32F, dst_count);
+	dst_params.datatype = datatype;
+	ccv_nnc_tensor_t* const hsrc = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, src_count), 0);
+	ccv_nnc_tensor_t* const hdst = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, dst_count), 0);
+	memcpy(hsrc->data.f32, src, sizeof(float) * src_count);
+	for (i = 0; i < dst_count; i++)
+		hdst->data.f32[i] = -1;
+	ccv_nnc_tensor_t* const gsrc = ccv_nnc_tensor_new(0, src_params, 0);
+	ccv_nnc_tensor_t* const gdst = ccv_nnc_tensor_new(0, dst_params, 0);
+	ccv_nnc_tensor_param_t hsrc16_params = CPU_TENSOR_NHWC(32F, src_count);
+	hsrc16_params.datatype = datatype;
+	ccv_nnc_tensor_param_t hdst16_params = CPU_TENSOR_NHWC(32F, dst_count);
+	hdst16_params.datatype = datatype;
+	ccv_nnc_tensor_t* const hsrc16 = ccv_nnc_tensor_new(0, hsrc16_params, 0);
+	ccv_nnc_tensor_t* const hdst16 = ccv_nnc_tensor_new(0, hdst16_params, 0);
+	ccv_nnc_cmd_exec(CMD_DATATYPE_CONVERSION_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(hsrc, hdst), TENSOR_LIST(hsrc16, hdst16), 0);
+	ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(hsrc16, hdst16), TENSOR_LIST(gsrc, gdst), 0);
+	ccv_nnc_tensor_param_t view_params = GPU_TENSOR_NHWC(000, 32F, 1);
+	view_params.datatype = datatype;
+	for (i = 0; i < CCV_NNC_MAX_DIM_ALLOC; i++)
+		view_params.dim[i] = i < nd ? dim[i] : 0;
+	int src_ofs[CCV_NNC_MAX_DIM_ALLOC] = {0};
+	int dst_ofs[CCV_NNC_MAX_DIM_ALLOC] = {0};
+	int src_strides[CCV_NNC_MAX_DIM_ALLOC] = {0};
+	int dst_strides[CCV_NNC_MAX_DIM_ALLOC] = {0};
+	for (i = 0; i < nd; i++)
+		src_strides[i] = src_stride[i], dst_strides[i] = dst_stride[i];
+	// The offset goes in the outermost coordinate, which the view's stride scales.
+	src_ofs[nd - 1] = src_offset;
+	dst_ofs[nd - 1] = dst_offset;
+	ccv_nnc_tensor_view_t* const src_view = ccv_nnc_tensor_view_new(gsrc, view_params, src_ofs, src_strides);
+	ccv_nnc_tensor_view_t* const dst_view = ccv_nnc_tensor_view_new(gdst, view_params, dst_ofs, dst_strides);
+	REQUIRE_EQ(ccv_nnc_cmd_exec(CMD_FORMAT_TRANSFORM_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST((ccv_nnc_tensor_t*)src_view), TENSOR_LIST((ccv_nnc_tensor_t*)dst_view), 0), CCV_NNC_EXEC_SUCCESS, "strided copy should execute");
+	ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(gdst), TENSOR_LIST(hdst16), 0);
+	ccv_nnc_cmd_exec(CMD_DATATYPE_CONVERSION_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(hdst16), TENSOR_LIST(hdst), 0);
+	REQUIRE_ARRAY_EQ(float, hdst->data.f32, expected, dst_count, "strided copy of %d dimensions should write exactly the view", nd);
+	ccv_nnc_tensor_view_free(src_view);
+	ccv_nnc_tensor_view_free(dst_view);
+	ccv_nnc_tensor_free(hsrc);
+	ccv_nnc_tensor_free(hdst);
+	ccv_nnc_tensor_free(hsrc16);
+	ccv_nnc_tensor_free(hdst16);
+	ccv_nnc_tensor_free(gsrc);
+	ccv_nnc_tensor_free(gdst);
+	ccfree(src);
+	ccfree(expected);
+}
+
+TEST_CASE("mps format transform copies views with unit and mergeable dimensions")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_FORMAT_TRANSFORM_FORWARD, CCV_NNC_BACKEND_MPS));
+	int datatypes[] = { CCV_16F, CCV_32F };
+	int t;
+	for (t = 0; t < 2; t++)
+	{
+		// Three rows of a 9856-wide projection into rows 7-9 of a [1, 20, 1, 128] cache, as Qwen4's
+		// indexer writes them.
+		_mps_strided_copy_case(datatypes[t], 3 * 9856, 256, 20 * 128, 7 * 128, 4, (int[]){1, 3, 1, 128}, (int[]){3 * 9856, 9856, 128, 1}, (int[]){20 * 128, 128, 128, 1}, __case_result__);
+		// Two dimensions, whose strides sit at the end of the right-aligned stride array.
+		_mps_strided_copy_case(datatypes[t], 3 * 100, 4, 3 * 64, 0, 2, (int[]){3, 64}, (int[]){100, 1}, (int[]){64, 1}, __case_result__);
+		// The outer two dimensions merge in both: six rows of 8.
+		_mps_strided_copy_case(datatypes[t], 2 * 3 * 16, 0, 2 * 3 * 8, 0, 3, (int[]){2, 3, 8}, (int[]){48, 16, 1}, (int[]){24, 8, 1}, __case_result__);
+		// They do not merge in the source: an MPSGraph copy, still exact.
+		_mps_strided_copy_case(datatypes[t], 2 * 96, 0, 2 * 3 * 8, 0, 3, (int[]){2, 3, 8}, (int[]){96, 16, 1}, (int[]){24, 8, 1}, __case_result__);
+		// Every dimension 1.
+		_mps_strided_copy_case(datatypes[t], 10, 3, 10, 5, 3, (int[]){1, 1, 1}, (int[]){10, 10, 1}, (int[]){10, 10, 1}, __case_result__);
+	}
+}
+
 #include "case_main.h"
