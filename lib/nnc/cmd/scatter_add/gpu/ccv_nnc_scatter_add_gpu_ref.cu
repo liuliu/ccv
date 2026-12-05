@@ -31,7 +31,8 @@ __global__ void _ccv_nnc_scatter_add_forw_kernel(const int n, const int d, const
 
 static int _ccv_nnc_scatter_add_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint, const int flags, ccv_nnc_tensor_t* const* const inputs, const int input_size, ccv_nnc_tensor_t* const* const outputs, const int output_size, ccv_nnc_stream_context_t* const stream_context)
 {
-	assert(input_size == 2);
+	if (input_size < 2 || input_size > 4 || (input_size > 2 && inputs[2]) || (input_size > 3 && inputs[3])) // The addend and its gate are not supported here.
+		return CCV_NNC_EXEC_INVALID;
 	assert(output_size == 1);
 	const ccv_nnc_tensor_view_t* const a = (ccv_nnc_tensor_view_t*)inputs[0];
 	const int a_nd = ccv_nnc_tensor_nd(a->info.dim);

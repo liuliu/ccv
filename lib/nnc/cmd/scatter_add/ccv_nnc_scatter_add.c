@@ -4,9 +4,14 @@
 
 static int _ccv_nnc_scatter_add_forw_bitmask(const ccv_nnc_cmd_param_t cmd, const int input_size, const int output_size, const uint64_t* const input_bitmasks, const int input_bitmask_size, const uint64_t* const output_bitmasks, const int output_bitmask_size)
 {
-	if ((input_bitmasks[0] & 3u) == 3u && output_bitmasks[0] == 1u)
+	if (input_size >= 2 && input_size <= 4 && (input_bitmasks[0] == 3u || input_bitmasks[0] == 7u || input_bitmasks[0] == 15u) && output_bitmasks[0] == 1u)
 		return 1;
 	return 0;
+}
+
+static int _ccv_nnc_scatter_add_allow_inplace(const ccv_nnc_cmd_param_t cmd, const int input_idx, const int input_size, const int output_idx, const int output_size)
+{
+	return input_idx == 2 && output_idx == 0;
 }
 
 static int _ccv_nnc_scatter_add_back_bitmask(const ccv_nnc_cmd_param_t cmd, const int input_size, const int output_size, const uint64_t* const input_bitmasks, const int input_bitmask_size, const uint64_t* const output_bitmasks, const int output_bitmask_size)
@@ -33,11 +38,16 @@ static void _ccv_nnc_scatter_add_tensor_auto_forw(const ccv_nnc_cmd_param_t cmd,
 		outputs[0].dim[0] = inputs[1].dim[0];
 }
 
+// Scatter add takes the rows and their output indices, then optionally an addend of the output's shape
+// and its gate logits, one per output row: the output is the scattered sum plus sigmoid(gate) * addend,
+// or plus the addend without a gate (a mixture of experts' routed rows and its gated shared expert).
+// The backward pass does not take the addend or its gate.
 REGISTER_COMMAND(CCV_NNC_SCATTER_ADD_FORWARD)(ccv_nnc_cmd_registry_t* const registry)
 	FIND_BACKEND(ccv_nnc_scatter_add_cpu_ref.c, gpu/ccv_nnc_scatter_add_gpu_ref.cu, mps/ccv_nnc_scatter_add_mps.m)
 {
 	registry->bitmask = _ccv_nnc_scatter_add_forw_bitmask;
 	registry->tensor_auto = _ccv_nnc_scatter_add_tensor_auto_forw;
+	registry->allow_inplace = _ccv_nnc_scatter_add_allow_inplace;
 }
 
 REGISTER_COMMAND(CCV_NNC_SCATTER_ADD_BACKWARD)(ccv_nnc_cmd_registry_t* const registry)

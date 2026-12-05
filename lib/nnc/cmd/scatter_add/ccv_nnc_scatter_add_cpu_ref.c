@@ -10,10 +10,64 @@
 #include <dispatch/dispatch.h>
 #endif
 
+// Initializes each output row i with sigmoid(gate[i]) * addend[i], or addend[i] without a gate.
+static int _ccv_nnc_scatter_add_init_addend(ccv_nnc_tensor_view_t* const b, const int b_rows, const int b_cols, const int b_cols_inc, const ccv_nnc_tensor_view_t* const addend, const ccv_nnc_tensor_view_t* const gate)
+{
+	const int addend_nd = ccv_nnc_tensor_nd(addend->info.dim);
+	if (addend->info.datatype != b->info.datatype || addend_nd > 2 || addend->info.dim[0] != b_rows || (addend_nd < 2 ? 1 : addend->info.dim[1]) != b_cols ||
+		(CCV_IS_TENSOR_VIEW(addend) && addend_nd == 2 && addend->stride[1] != 1))
+		return CCV_NNC_EXEC_INVALID;
+	// The gate logits may be a column of a wider tensor.
+	const int gate_nd = gate ? ccv_nnc_tensor_nd(gate->info.dim) : 0;
+	if (gate && (gate->info.datatype != b->info.datatype || ccv_nnc_tensor_count(gate->info) != b_rows ||
+		(!CCV_IS_TENSOR_CONTIGUOUS(gate) && (gate_nd > 2 || (gate_nd == 2 && gate->info.dim[1] != 1)))))
+		return CCV_NNC_EXEC_INVALID;
+	const int gate_stride = !gate || CCV_IS_TENSOR_CONTIGUOUS(gate) ? 1 : gate->stride[0];
+	const int addend_cols_inc = CCV_IS_TENSOR_VIEW(addend) ? addend->stride[0] : b_cols;
+	if (!gate && addend->data.u8 == b->data.u8 && addend_cols_inc == b_cols_inc)
+		return CCV_NNC_EXEC_SUCCESS;
+	int i;
+	for (i = 0; i < b_rows; i++)
+	{
+		float scale = 1;
+		if (gate)
+		{
+			float logit;
+			if (gate->info.datatype == CCV_32F)
+				logit = gate->data.f32[(size_t)i * gate_stride];
+			else
+				ccv_half_precision_to_float((uint16_t*)gate->data.f16 + (size_t)i * gate_stride, &logit, 1);
+			scale = 1 / (1 + expf(-logit));
+		}
+		if (b->info.datatype == CCV_32F)
+		{
+			float* const bp = b->data.f32 + (size_t)b_cols_inc * i;
+			const float* const ap = addend->data.f32 + (size_t)addend_cols_inc * i;
+			parallel_for(j, b_cols) {
+				bp[j] = scale * ap[j];
+			} parallel_endfor
+		} else {
+			ccv_float16_t* const bp = b->data.f16 + (size_t)b_cols_inc * i;
+			const ccv_float16_t* const ap = addend->data.f16 + (size_t)addend_cols_inc * i;
+			parallel_for(j, b_cols) {
+				float t;
+				ccv_half_precision_to_float((uint16_t*)ap + j, &t, 1);
+				float v = scale * t;
+				ccv_float_to_half_precision(&v, (uint16_t*)bp + j, 1);
+			} parallel_endfor
+		}
+	}
+	return CCV_NNC_EXEC_SUCCESS;
+}
+
 static int _ccv_nnc_scatter_add_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint, const int flags, ccv_nnc_tensor_t* const* const inputs, const int input_size, ccv_nnc_tensor_t* const* const outputs, const int output_size, ccv_nnc_stream_context_t* const stream_context)
 {
-	assert(input_size == 2);
+	assert(input_size >= 2 && input_size <= 4);
 	assert(output_size == 1);
+	const ccv_nnc_tensor_view_t* const addend = input_size > 2 ? (ccv_nnc_tensor_view_t*)inputs[2] : 0;
+	const ccv_nnc_tensor_view_t* const gate = input_size > 3 ? (ccv_nnc_tensor_view_t*)inputs[3] : 0;
+	if (gate && !addend)
+		return CCV_NNC_EXEC_INVALID;
 	if (outputs[0]->info.dim[0] == 0)
 		return CCV_NNC_EXEC_SUCCESS;
 	const ccv_nnc_tensor_view_t* const a = (ccv_nnc_tensor_view_t*)inputs[0];
@@ -25,16 +79,22 @@ static int _ccv_nnc_scatter_add_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint
 	const int b_nd = ccv_nnc_tensor_nd(b->info.dim);
 	assert(b_nd <= 2);
 	const int a_cols = a_nd < 2 ? 1 : a->info.dim[1];
-	const int a_cols_inc = CCV_IS_TENSOR_VIEW(a) ? (a_nd < 2 ? 1 : a->stride[0]) : a_cols;
+	const int a_cols_inc = CCV_IS_TENSOR_VIEW(a) ? a->stride[0] : a_cols;
 	const int a_rows = a->info.dim[0];
 	const int b_cols = b_nd < 2 ? 1 : b->info.dim[1];
-	const int b_cols_inc = CCV_IS_TENSOR_VIEW(b) ? (b_nd < 2 ? 1 : b->stride[0]) : b_cols;
+	const int b_cols_inc = CCV_IS_TENSOR_VIEW(b) ? b->stride[0] : b_cols;
 	const int b_rows = b->info.dim[0];
 	assert(a_rows == indices->info.dim[0]);
 	assert(indices->info.datatype == CCV_32S);
 	assert(a_cols == b_cols);
 	assert(a->info.datatype == b->info.datatype);
-	ccv_nnc_tensor_zero((ccv_nnc_tensor_t*)b);
+	if (addend)
+	{
+		const int status = _ccv_nnc_scatter_add_init_addend(b, b_rows, b_cols, b_cols_inc, addend, gate);
+		if (status != CCV_NNC_EXEC_SUCCESS)
+			return status;
+	} else
+		ccv_nnc_tensor_zero((ccv_nnc_tensor_t*)b);
 	int i;
 	if (a->info.datatype == CCV_32F)
 	{

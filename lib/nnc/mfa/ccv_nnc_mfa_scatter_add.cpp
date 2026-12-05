@@ -17,8 +17,12 @@ void ccv_nnc_mfa_prepare_scatter_add(ccv_nnc_mfa_context_t* context, ccv_nnc_mfa
 	CCV_NNC_MFA_PRECONDITION(params.columns > 0 && params.columns % 4 == 0);
 	CCV_NNC_MFA_PRECONDITION(params.output_rows == 1 ||
 		(params.count_per_output > 0 && (uint64_t)params.output_rows * params.count_per_output == params.input_rows));
+	CCV_NNC_MFA_PRECONDITION(params.addend || !params.gated);
 	const ScatterAddDescriptor descriptor = {
 		.memoryPrecision = params.data_type == MTL::DataTypeHalf ? GEMMOperandPrecision::FP16 : GEMMOperandPrecision::FP32,
+		.hasAddend = params.addend != 0,
+		.hasGate = params.gated != 0,
+		.gateStride = params.gated ? params.gate_stride : 0,
 	};
 	auto pool = NS::AutoreleasePool::alloc()->init();
 	context->kernel_cache.findKernel<ScatterAddKernel, ScatterAddDescriptor, ScatterAddKernelDescriptor>(descriptor, context->device.get(), DeviceProperties());
@@ -27,7 +31,8 @@ void ccv_nnc_mfa_prepare_scatter_add(ccv_nnc_mfa_context_t* context, ccv_nnc_mfa
 
 void ccv_nnc_mfa_encode_scatter_add(ccv_nnc_mfa_context_t* context, ccv_nnc_mfa_scatter_add_params_t params, mtl_command_batch_t* command_batch, mtl_buffer_t** tensors, size_t* tensor_offsets)
 {
-	CCV_NNC_MFA_PRECONDITION(tensors[0] && tensors[1] && tensors[2] && !tensors[3]);
+	CCV_NNC_MFA_PRECONDITION(params.addend || !params.gated);
+	CCV_NNC_MFA_PRECONDITION(tensors[0] && tensors[1] && tensors[2] && (!params.addend || tensors[3]) && (!params.gated || tensors[4]));
 	CCV_NNC_MFA_PRECONDITION(params.data_type == MTL::DataTypeHalf || params.data_type == MTL::DataTypeFloat);
 	CCV_NNC_MFA_PRECONDITION(params.input_rows > 0);
 	CCV_NNC_MFA_PRECONDITION(params.output_rows > 0);
@@ -36,6 +41,9 @@ void ccv_nnc_mfa_encode_scatter_add(ccv_nnc_mfa_context_t* context, ccv_nnc_mfa_
 		(params.count_per_output > 0 && (uint64_t)params.output_rows * params.count_per_output == params.input_rows));
 	const ScatterAddDescriptor descriptor = {
 		.memoryPrecision = params.data_type == MTL::DataTypeHalf ? GEMMOperandPrecision::FP16 : GEMMOperandPrecision::FP32,
+		.hasAddend = params.addend != 0,
+		.hasGate = params.gated != 0,
+		.gateStride = params.gated ? params.gate_stride : 0,
 	};
 	auto pool = NS::AutoreleasePool::alloc()->init();
 	auto pipeline_value = context->kernel_cache.findKernel<ScatterAddKernel, ScatterAddDescriptor, ScatterAddKernelDescriptor>(descriptor, context->device.get(), DeviceProperties());
@@ -49,6 +57,29 @@ void ccv_nnc_mfa_encode_scatter_add(ccv_nnc_mfa_context_t* context, ccv_nnc_mfa_
 	} runtime_params = {
 		params.input_rows, params.output_rows, params.columns / 4, params.count_per_output, 0,
 	};
+	// Bind the addend and its gate when present, merging Read|Write when an input aliases output.
+	auto bind_addend_and_resources = [&](MTL::ComputeCommandEncoder* const encoder, const NS::UInteger index) {
+		bool output_read = (tensors[0] == tensors[2]);
+		if (!output_read)
+			encoder->useResource(tensors[0], MTL::ResourceUsageRead);
+		if (params.addend)
+		{
+			encoder->setBuffer(tensors[3], tensor_offsets[3], index);
+			if (tensors[3] == tensors[2])
+				output_read = true;
+			else
+				encoder->useResource(tensors[3], MTL::ResourceUsageRead);
+		}
+		if (params.gated)
+		{
+			encoder->setBuffer(tensors[4], tensor_offsets[4], index + 1);
+			if (tensors[4] == tensors[2])
+				output_read = true;
+			else
+				encoder->useResource(tensors[4], MTL::ResourceUsageRead);
+		}
+		encoder->useResource(tensors[2], output_read ? (MTL::ResourceUsageRead | MTL::ResourceUsageWrite) : MTL::ResourceUsageWrite);
+	};
 	if (params.output_rows == 1)
 	{
 		auto encoder = command_batch->startCommand();
@@ -56,8 +87,7 @@ void ccv_nnc_mfa_encode_scatter_add(ccv_nnc_mfa_context_t* context, ccv_nnc_mfa_
 		encoder->setBuffer(tensors[0], tensor_offsets[0], 0);
 		encoder->setBuffer(tensors[2], tensor_offsets[2], 1);
 		encoder->setBytes(&runtime_params, sizeof(runtime_params), 2);
-		encoder->useResource(tensors[0], MTL::ResourceUsageRead);
-		encoder->useResource(tensors[2], MTL::ResourceUsageWrite);
+		bind_addend_and_resources(encoder, 3);
 		const NS::UInteger width = std::min<NS::UInteger>(256, pipeline_value->pipeline->maxTotalThreadsPerThreadgroup());
 		encoder->dispatchThreadgroups(MTL::Size((runtime_params.column_vectors + width - 1) / width, 1, 1), MTL::Size(width, 1, 1));
 		command_batch->finishCommand(encoder);
@@ -121,9 +151,8 @@ void ccv_nnc_mfa_encode_scatter_add(ccv_nnc_mfa_context_t* context, ccv_nnc_mfa_
 		encoder->setBuffer(scratch, inverse_offset, 1);
 		encoder->setBuffer(tensors[2], tensor_offsets[2], 2);
 		encoder->setBytes(&runtime_params, sizeof(runtime_params), 3);
-		encoder->useResource(tensors[0], MTL::ResourceUsageRead);
+		bind_addend_and_resources(encoder, 4);
 		encoder->useResource(scratch, MTL::ResourceUsageRead);
-		encoder->useResource(tensors[2], MTL::ResourceUsageWrite);
 		const uint64_t count = (uint64_t)params.output_rows * runtime_params.column_vectors;
 		const NS::UInteger width = std::min<NS::UInteger>(256, pipeline_value->fifth->maxTotalThreadsPerThreadgroup());
 		encoder->dispatchThreadgroups(MTL::Size((count + width - 1) / width, 1, 1), MTL::Size(width, 1, 1));

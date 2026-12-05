@@ -8,9 +8,9 @@ ScatterAddKernel::ScatterAddKernel(ScatterAddKernelDescriptor descriptor, MTL::D
 using namespace metal;
 )";
 	if (descriptor.memoryPrecision == GEMMOperandPrecision::FP32)
-		source += "typedef float4 real4;\n";
+		source += "typedef float real;\ntypedef float4 real4;\n";
 	else
-		source += "typedef half4 real4;\n";
+		source += "typedef half real;\ntypedef half4 real4;\n";
 	source += R"(
 
 struct ScatterAddParams {
@@ -20,6 +20,18 @@ struct ScatterAddParams {
   uint count_per_output;
   uint strategy;
 };
+
+// The output adds an addend of its shape, scaled by the sigmoid of its row's gate logit when it has a
+// gate, with GateStride elements between the logits of consecutive rows.
+constant bool HasAddend [[function_constant(0)]];
+constant bool HasGate [[function_constant(1)]];
+constant uint GateStride [[function_constant(2)]];
+
+inline float4 scatter_add_addend(device const real4* addend, device const real* gate, uint output_row, uint index)
+{
+  const float scale = HasGate ? precise::divide(1.0f, 1.0f + precise::exp(-float(gate[(ulong)output_row * GateStride]))) : 1.0f;
+  return scale * float4(addend[index]);
+}
 
 enum ScatterAddStrategy : uint {
   scatter_add_scan = 0,
@@ -31,6 +43,8 @@ kernel void scatter_add_single_output(
   device const real4* source [[buffer(0)]],
   device real4* destination [[buffer(1)]],
   constant ScatterAddParams& params [[buffer(2)]],
+  device const real4* addend [[buffer(3), function_constant(HasAddend)]],
+  device const real* gate [[buffer(4), function_constant(HasGate)]],
   uint column [[thread_position_in_grid]])
 {
   if (column >= params.column_vectors)
@@ -38,6 +52,8 @@ kernel void scatter_add_single_output(
   float4 total = 0.0f;
   for (uint row = 0; row < params.input_rows; ++row)
     total += float4(source[(ulong)row * params.column_vectors + column]);
+  if (HasAddend)
+    total += scatter_add_addend(addend, gate, 0, column);
   destination[column] = real4(total);
 }
 
@@ -146,6 +162,8 @@ kernel void scatter_add_reduce(
   device const uint* inverse_rows [[buffer(1)]],
   device real4* destination [[buffer(2)]],
   constant ScatterAddParams& params [[buffer(3)]],
+  device const real4* addend [[buffer(4), function_constant(HasAddend)]],
+  device const real* gate [[buffer(5), function_constant(HasGate)]],
   uint index [[thread_position_in_grid]])
 {
   const uint output_count = params.output_rows * params.column_vectors;
@@ -158,6 +176,8 @@ kernel void scatter_add_reduce(
     const uint input_row = inverse_rows[output_row * params.count_per_output + slot];
     total += float4(source[(ulong)input_row * params.column_vectors + column]);
   }
+  if (HasAddend)
+    total += scatter_add_addend(addend, gate, output_row, index);
   destination[index] = real4(total);
 }
 )";
