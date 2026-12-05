@@ -37,7 +37,9 @@ static void _ccv_nnc_sparse_indexed_attention_tensor_auto_forw(const ccv_nnc_cmd
 	assert(ccv_nnc_tensor_nd(inputs[2].dim) == 4);
 	assert(inputs[3].dim[0] == 0 || ccv_nnc_tensor_nd(inputs[3].dim) == 4);
 	assert(inputs[4].dim[0] == 0 || ccv_nnc_tensor_nd(inputs[4].dim) == 4);
+	// The output has the values' width.
 	outputs[0] = inputs[0];
+	outputs[0].dim[3] = inputs[2].dim[3];
 }
 
 static void _ccv_nnc_sparse_indexed_attention_tensor_auto_back(const ccv_nnc_cmd_param_t cmd, const ccv_nnc_tensor_param_t* const inputs, const int input_size, const ccv_nnc_hint_t hint, ccv_nnc_tensor_param_t* const outputs, const int output_size)

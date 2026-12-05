@@ -11,8 +11,9 @@ MTL::Size SparseIndexedAttentionKernel::threadgroupSize() const noexcept {
   return MTL::Size(threadsPerThreadgroup, 1, 1);
 }
 
-MTL::Size SparseIndexedAttentionKernel::threadgroupsPerGrid(uint32_t T, uint32_t H) const noexcept {
-  return MTL::Size((H + simdGroupsPerThreadgroup - 1) / simdGroupsPerThreadgroup, T, 1);
+MTL::Size SparseIndexedAttentionKernel::threadgroupsPerGrid(uint32_t T, uint32_t H, uint32_t kvGroup) const noexcept {
+  // A threadgroup's heads share one key-value head, whose rows it stages.
+  return MTL::Size(H / kvGroup * ((kvGroup + simdGroupsPerThreadgroup - 1) / simdGroupsPerThreadgroup), T, 1);
 }
 
 SparseIndexedAttentionKernel::SparseIndexedAttentionKernel(SparseIndexedAttentionKernelDescriptor descriptor, MTL::Device *const device) {
@@ -48,29 +49,37 @@ typedef {{REAL}} real;
 {{T_FUNCTION_CONSTANT}}\)";
   if (!loadRows) {
     source += R"(
-constant uint dense_rows [[function_constant(1)]];
-constant uint sparse_rows [[function_constant(2)]];\)";
+constant uint DenseRows [[function_constant(1)]];
+constant uint SparseRows [[function_constant(2)]];\)";
   }
   source += R"(
 constant uint H [[function_constant(3)]];
 constant uint D [[function_constant(4)]];
-{{K_FUNCTION_CONSTANT}}constant bool is_causal [[function_constant(6)]];
-constant uint sink_head_stride [[function_constant(7)]];
-constant float scale [[function_constant(8)]];
-constant uint sliding_window [[function_constant(9)]];
-constant uint block_size [[function_constant(10)]];
+{{K_FUNCTION_CONSTANT}}constant bool IsCausal [[function_constant(6)]];
+constant uint SinkHeadStride [[function_constant(7)]];
+constant float Scale [[function_constant(8)]];
+constant uint SlidingWindow [[function_constant(9)]];
+constant uint BlockSize [[function_constant(10)]];
+// The values' width and where rows sit; see ccv_nnc_mfa_sparse_indexed_attention_params_t.
+constant uint Dv [[function_constant(11)]];
+constant uint ValueOffset [[function_constant(12)]];
+constant uint RowStride [[function_constant(13)]];
+constant uint KVGroup [[function_constant(14)]];
+constant uint KVHeadStride [[function_constant(15)]];
+// Staged rows hold the keys and the values.
+constant uint RowWidth = D > ValueOffset + Dv ? D : ValueOffset + Dv;
 
-// Blocked sparse indices: virtual entry i reads block indices[i / block_size].
+// Blocked sparse indices: virtual entry i reads block indices[i / BlockSize].
 inline int sparse_row(device const int* row_indices, uint i) {
-  if (block_size <= 1) {
+  if (BlockSize <= 1) {
     return row_indices[i];
   }
-  const int base = row_indices[i / block_size];
-  return base < 0 ? base : base * int(block_size) + int(i % block_size);
+  const int base = row_indices[i / BlockSize];
+  return base < 0 ? base : base * int(BlockSize) + int(i % BlockSize);
 }
 
-constant float log2_e = 1.442695041f;
-constant float scale_log2e = scale * log2_e;
+constant float Log2E = 1.442695041f;
+constant float ScaleLog2E = Scale * Log2E;
 
 kernel void sparse_indexed_attention(
   device const real* q [[buffer(0)]],
@@ -102,15 +111,21 @@ kernel void sparse_indexed_attention(
     source += "  const uniform<uint> K = make_uniform(runtime_rows.w);\n";
   if (loadRows) {
     source += R"(
-  const uniform<uint> dense_rows = make_uniform(runtime_rows.x);
-  const uniform<uint> sparse_rows = make_uniform(runtime_rows.y);\)";
+  const uniform<uint> DenseRows = make_uniform(runtime_rows.x);
+  const uniform<uint> SparseRows = make_uniform(runtime_rows.y);\)";
   }
   source += R"(
   threadgroup real* kv_shared = (threadgroup real*)scratch;
-  const uint h = tgid.x * {{SIMD_GROUPS}}u + uint(sg);
+  const uint head_tiles = (KVGroup + {{SIMD_GROUPS}}u - 1) / {{SIMD_GROUPS}}u;
+  const uint kv_head = tgid.x / head_tiles;
+  const uint group_head = (tgid.x - kv_head * head_tiles) * {{SIMD_GROUPS}}u + uint(sg);
+  const uint h = kv_head * KVGroup + group_head;
   const uint t = tgid.y;
-  const bool active = h < H && t < T && D <= {{MAX_HEAD_DIMENSION}}u;
+  const bool active = group_head < KVGroup && t < T && RowWidth <= {{MAX_HEAD_DIMENSION}}u;
   const uint q_base = (t * H + h) * D;
+  const uint out_base = (t * H + h) * Dv;
+  device const real* dense_rows_kv = dense_kv + kv_head * KVHeadStride;
+  device const real* sparse_rows_kv = sparse_kv + kv_head * KVHeadStride;
 
   float qv[{{VALUES_PER_LANE}}];
   float acc[{{VALUES_PER_LANE}}];
@@ -123,25 +138,25 @@ kernel void sparse_indexed_attention(
   float row_s = 0;
 
   uint dense_start = 0;
-  uint dense_end = dense_rows;
-  if (is_causal) {
-    int visible = int(dense_rows) - int(T) + int(t) + 1;
+  uint dense_end = DenseRows;
+  if (IsCausal) {
+    int visible = int(DenseRows) - int(T) + int(t) + 1;
     visible = max(visible, 0);
-    visible = min(visible, int(dense_rows));
+    visible = min(visible, int(DenseRows));
     dense_end = uint(visible);
-    if (sliding_window > 0 && dense_end > sliding_window) {
-      dense_start = dense_end - sliding_window;
+    if (SlidingWindow > 0 && dense_end > SlidingWindow) {
+      dense_start = dense_end - SlidingWindow;
     }
-    if (block_size > 1) {
-      dense_start = dense_end / block_size * block_size;
+    if (BlockSize > 1) {
+      dense_start = dense_end / BlockSize * BlockSize;
     }
   }
   for (uint row0 = dense_start; row0 < dense_end; row0 += {{ROWS_PER_BLOCK}}u) {
     const uint rows = min({{ROWS_PER_BLOCK}}u, dense_end - row0);
-    for (uint off = uint(tid); off < rows * D; off += {{THREADS}}u) {
-      const uint row = off / D;
-      const uint d = off - row * D;
-      kv_shared[off] = dense_kv[(row0 + row) * D + d];
+    for (uint off = uint(tid); off < rows * RowWidth; off += {{THREADS}}u) {
+      const uint row = off / RowWidth;
+      const uint d = off - row * RowWidth;
+      kv_shared[off] = dense_rows_kv[(row0 + row) * RowStride + d];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (active) {
@@ -150,17 +165,17 @@ kernel void sparse_indexed_attention(
         for (uint i = 0; i < {{VALUES_PER_LANE}}u; ++i) {
           const uint d = uint(lane) + i * 32u;
           if (d < D) {
-            dot += qv[i] * float(kv_shared[row * D + d]);
+            dot += qv[i] * float(kv_shared[row * RowWidth + d]);
           }
         }
-        const float score = simd_sum(dot) * scale_log2e;
+        const float score = simd_sum(dot) * ScaleLog2E;
         const float new_m = max(row_m, score);
         const float old_scale = fast::exp2(row_m - new_m);
         const float row_scale = fast::exp2(score - new_m);
         for (uint i = 0; i < {{VALUES_PER_LANE}}u; ++i) {
           const uint d = uint(lane) + i * 32u;
-          if (d < D) {
-            acc[i] = acc[i] * old_scale + float(kv_shared[row * D + d]) * row_scale;
+          if (d < Dv) {
+            acc[i] = acc[i] * old_scale + float(kv_shared[row * RowWidth + ValueOffset + d]) * row_scale;
           }
         }
         row_s = row_s * old_scale + row_scale;
@@ -169,7 +184,7 @@ kernel void sparse_indexed_attention(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  const uint sparse_count = K * block_size;
+  const uint sparse_count = K * BlockSize;
   for (uint i0 = 0; i0 < sparse_count; i0 += {{ROWS_PER_BLOCK}}u) {
     threadgroup int* row_ids = (threadgroup int*)(scratch + {{ROWS_PER_BLOCK}}u * {{MAX_HEAD_DIMENSION}}u * sizeof(real));
     threadgroup uint* row_count = (threadgroup uint*)(row_ids + {{ROWS_PER_BLOCK}}u);
@@ -179,7 +194,7 @@ kernel void sparse_indexed_attention(
       uint stop = 0;
       for (uint i = 0; i < {{ROWS_PER_BLOCK}}u && i0 + i < sparse_count; ++i) {
         const int index = sparse_row(indices + t * K, i0 + i);
-        if (index < 0 || uint(index) >= sparse_rows) {
+        if (index < 0 || uint(index) >= SparseRows) {
           stop = 1;
           break;
         }
@@ -191,10 +206,10 @@ kernel void sparse_indexed_attention(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint rows = row_count[0];
     const uniform<uint> stop = make_uniform(stop_flag[0]);
-    for (uint off = uint(tid); off < rows * D; off += {{THREADS}}u) {
-      const uint row = off / D;
-      const uint d = off - row * D;
-      kv_shared[off] = sparse_kv[uint(row_ids[row]) * D + d];
+    for (uint off = uint(tid); off < rows * RowWidth; off += {{THREADS}}u) {
+      const uint row = off / RowWidth;
+      const uint d = off - row * RowWidth;
+      kv_shared[off] = sparse_rows_kv[uint(row_ids[row]) * RowStride + d];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (active) {
@@ -203,17 +218,17 @@ kernel void sparse_indexed_attention(
         for (uint i = 0; i < {{VALUES_PER_LANE}}u; ++i) {
           const uint d = uint(lane) + i * 32u;
           if (d < D) {
-            dot += qv[i] * float(kv_shared[row * D + d]);
+            dot += qv[i] * float(kv_shared[row * RowWidth + d]);
           }
         }
-        const float score = simd_sum(dot) * scale_log2e;
+        const float score = simd_sum(dot) * ScaleLog2E;
         const float new_m = max(row_m, score);
         const float old_scale = fast::exp2(row_m - new_m);
         const float row_scale = fast::exp2(score - new_m);
         for (uint i = 0; i < {{VALUES_PER_LANE}}u; ++i) {
           const uint d = uint(lane) + i * 32u;
-          if (d < D) {
-            acc[i] = acc[i] * old_scale + float(kv_shared[row * D + d]) * row_scale;
+          if (d < Dv) {
+            acc[i] = acc[i] * old_scale + float(kv_shared[row * RowWidth + ValueOffset + d]) * row_scale;
           }
         }
         row_s = row_s * old_scale + row_scale;
@@ -229,7 +244,7 @@ kernel void sparse_indexed_attention(
   if (attentionSinks) {
     source += R"(
   if (active) {
-    const float score = float(sinks[h * sink_head_stride]) * log2_e;
+    const float score = float(sinks[h * SinkHeadStride]) * Log2E;
     const float new_m = max(row_m, score);
     const float old_scale = fast::exp2(row_m - new_m);
     const float row_scale = fast::exp2(score - new_m);
@@ -245,8 +260,8 @@ kernel void sparse_indexed_attention(
     const float inv_s = row_s == 0 ? 0 : fast::divide(1.0f, row_s);
     for (uint i = 0; i < {{VALUES_PER_LANE}}u; ++i) {
       const uint d = uint(lane) + i * 32u;
-      if (d < D) {
-        out[q_base + d] = (real)(acc[i] * inv_s);
+      if (d < Dv) {
+        out[out_base + d] = (real)(acc[i] * inv_s);
       }
     }
   }

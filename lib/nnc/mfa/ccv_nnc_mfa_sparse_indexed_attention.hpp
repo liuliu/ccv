@@ -13,6 +13,15 @@ typedef struct {
   uint32_t H;
   uint32_t D;
   uint32_t K;
+  // Where keys and values are: a row of key-value head g holds its key at
+  // row * row_stride + g * kv_head_stride and its value_dim values value_offset elements
+  // later; query head h reads key-value head h / kv_group. DeepSeek's shared latent is
+  // value_dim D, value_offset 0, row_stride D and kv_group H.
+  uint32_t value_dim;
+  uint32_t value_offset;
+  uint32_t row_stride;
+  uint32_t kv_group;
+  uint32_t kv_head_stride;
   uint32_t sliding_window;
   uint32_t block_size;
   uint32_t variant;

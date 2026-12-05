@@ -23,7 +23,7 @@ struct SparseIndexedAttentionKernel {
 
   uint32_t threadgroupMemoryAllocation() const noexcept;
   MTL::Size threadgroupSize() const noexcept;
-  MTL::Size threadgroupsPerGrid(uint32_t T, uint32_t H) const noexcept;
+  MTL::Size threadgroupsPerGrid(uint32_t T, uint32_t H, uint32_t kvGroup) const noexcept;
 
   SparseIndexedAttentionKernel(SparseIndexedAttentionKernelDescriptor descriptor, MTL::Device *const device);
 

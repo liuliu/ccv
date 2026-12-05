@@ -23,7 +23,7 @@ static int _ccv_nnc_sparse_indexed_attention_dense_forw(const ccv_nnc_cmd_t cmd,
 	return ccv_nnc_cmd_exec(attention, hint, flags, attention_inputs, sinks ? 9 : 3, attention_outputs, 1, stream_context);
 }
 
-static inline void _ccv_nnc_sparse_indexed_attention_attend_row(const float* const q, const float* const k, const float* const v, const int D, const float scale, double* const maxval, double* const sumval, double* const acc)
+static inline void _ccv_nnc_sparse_indexed_attention_attend_row(const float* const q, const float* const k, const float* const v, const int D, const int value_dim, const float scale, double* const maxval, double* const sumval, double* const acc)
 {
 	int d;
 	double score = 0;
@@ -34,7 +34,7 @@ static inline void _ccv_nnc_sparse_indexed_attention_attend_row(const float* con
 	const double new_maxval = ccv_max(old_maxval, score);
 	const double old_scale = exp(old_maxval - new_maxval);
 	const double row_scale = exp(score - new_maxval);
-	for (d = 0; d < D; d++)
+	for (d = 0; d < value_dim; d++)
 		acc[d] = acc[d] * old_scale + (double)v[d] * row_scale;
 	*sumval = *sumval * old_scale + row_scale;
 	*maxval = new_maxval;
@@ -78,10 +78,6 @@ static int _ccv_nnc_sparse_indexed_attention_forw(const ccv_nnc_cmd_t cmd, const
 	const ccv_nnc_tensor_view_t* const sinks = attention_sinks ? (const ccv_nnc_tensor_view_t*)inputs[6] : 0;
 	ccv_nnc_tensor_view_t* const out = (ccv_nnc_tensor_view_t*)outputs[0];
 	assert(CCV_IS_TENSOR_CONTIGUOUS(q));
-	assert(CCV_IS_TENSOR_CONTIGUOUS(dense_k));
-	assert(CCV_IS_TENSOR_CONTIGUOUS(dense_v));
-	assert(CCV_IS_TENSOR_CONTIGUOUS(sparse_k));
-	assert(CCV_IS_TENSOR_CONTIGUOUS(sparse_v));
 	assert(CCV_IS_TENSOR_CONTIGUOUS(indices));
 	assert(CCV_IS_TENSOR_CONTIGUOUS(out));
 	if (sinks)
@@ -111,19 +107,22 @@ static int _ccv_nnc_sparse_indexed_attention_forw(const ccv_nnc_cmd_t cmd, const
 	const int D = q->info.dim[3];
 	const int dense_rows = dense_k->info.dim[1];
 	const int K = (indices_nd == 1) ? 0 : indices->info.dim[1];
+	// Key-value heads; query head h reads head h / (H / kv_heads). Keys and values may be views
+	// with any row and head strides, and values may be narrower or wider than keys.
+	const int kv_heads = dense_k->info.dim[2];
+	const int value_dim = dense_v->info.dim[3];
 	assert(batch_size == 1);
 	assert(dense_k->info.dim[0] == batch_size);
-	assert(dense_k->info.dim[2] == 1);
+	assert(kv_heads > 0 && H % kv_heads == 0);
 	assert(dense_k->info.dim[3] == D);
 	assert(dense_v->info.dim[0] == batch_size);
 	assert(dense_v->info.dim[1] == dense_rows);
-	assert(dense_v->info.dim[2] == 1);
-	assert(dense_v->info.dim[3] == D);
+	assert(dense_v->info.dim[2] == kv_heads);
 	assert(indices->info.dim[0] == T);
 	assert(out->info.dim[0] == batch_size);
 	assert(out->info.dim[1] == T);
 	assert(out->info.dim[2] == H);
-	assert(out->info.dim[3] == D);
+	assert(out->info.dim[3] == value_dim);
 	const int sparse_k_is_empty = sparse_k->info.dim[0] == 0;
 	const int sparse_v_is_empty = sparse_v->info.dim[0] == 0;
 	if (sparse_k_is_empty != sparse_v_is_empty)
@@ -132,19 +131,34 @@ static int _ccv_nnc_sparse_indexed_attention_forw(const ccv_nnc_cmd_t cmd, const
 	if (sparse_k_is_empty && block_size > 1)
 		return CCV_NNC_EXEC_INVALID;
 	if (sparse_k_is_empty)
+	{
+		if (!CCV_IS_TENSOR_CONTIGUOUS(dense_k) || !CCV_IS_TENSOR_CONTIGUOUS(dense_v) || kv_heads != 1 || value_dim != D)
+			return CCV_NNC_EXEC_INVALID;
 		return _ccv_nnc_sparse_indexed_attention_dense_forw(cmd, hint, flags, inputs[0], inputs[1], inputs[2], sinks ? inputs[6] : 0, outputs[0], stream_context);
+	}
 	const int sparse_k_nd = ccv_nnc_tensor_nd(sparse_k->info.dim);
 	const int sparse_v_nd = ccv_nnc_tensor_nd(sparse_v->info.dim);
 	assert(sparse_k_nd == 4);
 	assert(sparse_v_nd == 4);
 	const int sparse_rows = sparse_k->info.dim[1];
 	assert(sparse_k->info.dim[0] == batch_size);
-	assert(sparse_k->info.dim[2] == 1);
+	assert(sparse_k->info.dim[2] == kv_heads);
 	assert(sparse_k->info.dim[3] == D);
 	assert(sparse_v->info.dim[0] == batch_size);
 	assert(sparse_v->info.dim[1] == sparse_rows);
-	assert(sparse_v->info.dim[2] == 1);
-	assert(sparse_v->info.dim[3] == D);
+	assert(sparse_v->info.dim[2] == kv_heads);
+	assert(sparse_v->info.dim[3] == value_dim);
+	int dense_k_stride[CCV_NNC_MAX_DIM_ALLOC];
+	int dense_v_stride[CCV_NNC_MAX_DIM_ALLOC];
+	int sparse_k_stride[CCV_NNC_MAX_DIM_ALLOC];
+	int sparse_v_stride[CCV_NNC_MAX_DIM_ALLOC];
+	ccv_nnc_tensor_view_get_stride(dense_k, dense_k_stride);
+	ccv_nnc_tensor_view_get_stride(dense_v, dense_v_stride);
+	ccv_nnc_tensor_view_get_stride(sparse_k, sparse_k_stride);
+	ccv_nnc_tensor_view_get_stride(sparse_v, sparse_v_stride);
+	if (dense_k_stride[3] != 1 || dense_v_stride[3] != 1 || sparse_k_stride[3] != 1 || sparse_v_stride[3] != 1)
+		return CCV_NNC_EXEC_INVALID;
+	const int group = H / kv_heads;
 	uint32_t sink_head_stride = 0;
 	if (sinks)
 	{
@@ -152,7 +166,7 @@ static int _ccv_nnc_sparse_indexed_attention_forw(const ccv_nnc_cmd_t cmd, const
 		assert(sink_count == 1 || sink_count == H);
 		sink_head_stride = (sink_count == 1) ? 0 : 1;
 	}
-	double* const acc = (double*)ccv_nnc_stream_context_get_workspace(stream_context, sizeof(double) * D, CCV_TENSOR_CPU_MEMORY);
+	double* const acc = (double*)ccv_nnc_stream_context_get_workspace(stream_context, sizeof(double) * value_dim, CCV_TENSOR_CPU_MEMORY);
 	const float scale = cmd.info.sparse_indexed_attention.scale;
 	int t, h, d, r, i;
 	for (t = 0; t < T; t++)
@@ -175,12 +189,13 @@ static int _ccv_nnc_sparse_indexed_attention_forw(const ccv_nnc_cmd_t cmd, const
 		}
 		for (h = 0; h < H; h++)
 		{
-			memset(acc, 0, sizeof(double) * D);
+			memset(acc, 0, sizeof(double) * value_dim);
 			double maxval = -DBL_MAX;
 			double sumval = 0;
 			const float* const q_ptr = q->data.f32 + (t * H + h) * D;
+			const int g = h / group;
 			for (r = dense_start; r < dense_end; r++)
-				_ccv_nnc_sparse_indexed_attention_attend_row(q_ptr, dense_k->data.f32 + r * D, dense_v->data.f32 + r * D, D, scale, &maxval, &sumval, acc);
+				_ccv_nnc_sparse_indexed_attention_attend_row(q_ptr, dense_k->data.f32 + r * dense_k_stride[1] + g * dense_k_stride[2], dense_v->data.f32 + r * dense_v_stride[1] + g * dense_v_stride[2], D, value_dim, scale, &maxval, &sumval, acc);
 			const int* const index_ptr = indices->data.i32 + t * K;
 			for (i = 0; i < K; i++)
 			{
@@ -190,15 +205,15 @@ static int _ccv_nnc_sparse_indexed_attention_forw(const ccv_nnc_cmd_t cmd, const
 				if ((idx + 1) * block_size > sparse_rows)
 					return CCV_NNC_EXEC_INVALID;
 				for (r = idx * block_size; r < (idx + 1) * block_size; r++)
-					_ccv_nnc_sparse_indexed_attention_attend_row(q_ptr, sparse_k->data.f32 + r * D, sparse_v->data.f32 + r * D, D, scale, &maxval, &sumval, acc);
+					_ccv_nnc_sparse_indexed_attention_attend_row(q_ptr, sparse_k->data.f32 + r * sparse_k_stride[1] + g * sparse_k_stride[2], sparse_v->data.f32 + r * sparse_v_stride[1] + g * sparse_v_stride[2], D, value_dim, scale, &maxval, &sumval, acc);
 			}
 			if (sinks)
-				_ccv_nnc_sparse_indexed_attention_attend_sink(sinks->data.f32[h * sink_head_stride], D, &maxval, &sumval, acc);
-			float* const out_ptr = out->data.f32 + (t * H + h) * D;
+				_ccv_nnc_sparse_indexed_attention_attend_sink(sinks->data.f32[h * sink_head_stride], value_dim, &maxval, &sumval, acc);
+			float* const out_ptr = out->data.f32 + (t * H + h) * value_dim;
 			if (sumval == 0)
-				memset(out_ptr, 0, sizeof(float) * D);
+				memset(out_ptr, 0, sizeof(float) * value_dim);
 			else
-				for (d = 0; d < D; d++)
+				for (d = 0; d < value_dim; d++)
 					out_ptr[d] = (float)(acc[d] / sumval);
 		}
 	}

@@ -39,6 +39,11 @@ bool SparseIndexedAttentionR1Descriptor::operator==(const SparseIndexedAttention
       loadK == rhs.loadK &&
       H == rhs.H &&
       D == rhs.D &&
+      valueDim == rhs.valueDim &&
+      valueOffset == rhs.valueOffset &&
+      rowStride == rhs.rowStride &&
+      kvGroup == rhs.kvGroup &&
+      kvHeadStride == rhs.kvHeadStride &&
       scale == rhs.scale &&
       attentionSinks == rhs.attentionSinks &&
       slidingWindow == rhs.slidingWindow &&
@@ -56,6 +61,11 @@ SparseIndexedAttentionR1Descriptor SparseIndexedAttentionR1Descriptor::select(
     uint32_t K,
     uint32_t H,
     uint32_t D,
+    uint32_t valueDim,
+    uint32_t valueOffset,
+    uint32_t rowStride,
+    uint32_t kvGroup,
+    uint32_t kvHeadStride,
     float scale,
     bool loadK,
     bool attentionSinks,
@@ -70,6 +80,11 @@ SparseIndexedAttentionR1Descriptor SparseIndexedAttentionR1Descriptor::select(
   descriptor.K = K;
   descriptor.H = H;
   descriptor.D = D;
+  descriptor.valueDim = valueDim;
+  descriptor.valueOffset = valueOffset;
+  descriptor.rowStride = rowStride;
+  descriptor.kvGroup = kvGroup;
+  descriptor.kvHeadStride = kvHeadStride;
   descriptor.scale = scale;
   descriptor.loadK = loadK;
   descriptor.attentionSinks = attentionSinks;
@@ -86,7 +101,7 @@ SparseIndexedAttentionR1Descriptor SparseIndexedAttentionR1Descriptor::select(
   // per head merges them in place and avoids the reduce dispatch.
   if (maximumRows <= 72 * 8) {
     descriptor.mode = Mode::direct;
-    descriptor.simdgroups = std::min(8u, directSIMDGroups(D));
+    descriptor.simdgroups = std::min(8u, directSIMDGroups(valueDim));
     descriptor.workgroups = 1;
   } else {
     // Four heads per workgroup share key/value rows through the cache. The
@@ -108,6 +123,9 @@ std::size_t std::hash<SparseIndexedAttentionR1Descriptor>::operator()(const Spar
       hash.loadK ? 0 : hash.denseRows,
       hash.loadK ? 0 : hash.sparseRows }));
   seed = combine_64(seed, pack_64(simd::uint2 { hash.loadK ? 0 : hash.K, hash.D }));
+  seed = combine_64(seed, pack_64(simd::uint2 { hash.valueDim, hash.valueOffset }));
+  seed = combine_64(seed, pack_64(simd::uint2 { hash.rowStride, hash.kvGroup }));
+  seed = combine_32(seed, hash.kvHeadStride);
   seed = combine_32(seed, hash.H);
   seed = combine_64(seed, pack_64(simd::uint2 { hash.simdgroups, hash.workgroups }));
   seed = combine_32(seed, hash.loadK ? 1 : 0);
@@ -163,6 +181,11 @@ std::pair<SparseIndexedAttentionR1KernelDescriptor, PipelineValue<SparseIndexedA
         &slidingWindow, MTL::DataTypeUInt, NS::UInteger(5));
     constants->setConstantValue(&blockSize, MTL::DataTypeUInt, NS::UInteger(9));
     constants->setConstantValue(&queryCount, MTL::DataTypeUInt, NS::UInteger(10));
+    constants->setConstantValue(&valueDim, MTL::DataTypeUInt, NS::UInteger(11));
+    constants->setConstantValue(&valueOffset, MTL::DataTypeUInt, NS::UInteger(12));
+    constants->setConstantValue(&rowStride, MTL::DataTypeUInt, NS::UInteger(13));
+    constants->setConstantValue(&kvGroup, MTL::DataTypeUInt, NS::UInteger(14));
+    constants->setConstantValue(&kvHeadStride, MTL::DataTypeUInt, NS::UInteger(15));
     if (!loadK) {
       constants->setConstantValue(
           &denseRows, MTL::DataTypeUInt, NS::UInteger(6));

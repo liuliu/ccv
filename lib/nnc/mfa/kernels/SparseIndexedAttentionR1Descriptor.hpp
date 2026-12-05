@@ -53,6 +53,13 @@ struct SparseIndexedAttentionR1Descriptor {
 
   uint32_t D;
 
+  // The values' width and the row layout, as ccv_nnc_mfa_sparse_indexed_attention_params_t has them.
+  uint32_t valueDim;
+  uint32_t valueOffset;
+  uint32_t rowStride;
+  uint32_t kvGroup;
+  uint32_t kvHeadStride;
+
   float scale;
 
   bool loadK;
@@ -81,6 +88,11 @@ struct SparseIndexedAttentionR1Descriptor {
       uint32_t K,
       uint32_t H,
       uint32_t D,
+      uint32_t valueDim,
+      uint32_t valueOffset,
+      uint32_t rowStride,
+      uint32_t kvGroup,
+      uint32_t kvHeadStride,
       float scale,
       bool loadK,
       bool attentionSinks,

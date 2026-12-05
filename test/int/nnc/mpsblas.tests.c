@@ -16406,4 +16406,132 @@ TEST_CASE("sparse indexed attention prefill normalizes rounded probabilities")
 	ccv_nnc_enable_flag(original_flags);
 }
 
+// Keys and values as views of [key | value] rows of several key-value heads, as Qwen4 caches
+// them: query head h attends key-value head h / (H / kv_heads), whose keys are the first D
+// elements of a row and whose values start value_offset elements in.
+static int _mps_sparse_indexed_attention_rows_compare(const int datatype, const int T, const int H, const int kv_heads, const int D, const int value_dim, const int value_offset, const int row_width, const int rows, const int K, const int block_size, const float tolerance, float* const max_relative_ref)
+{
+	const int q_count = T * H * D;
+	const int row_count = rows * kv_heads * row_width;
+	const int out_count = T * H * value_dim;
+	int i, t, k;
+	ccv_nnc_tensor_param_t q_params = CPU_TENSOR_NHWC(32F, 1, T, H, D);
+	ccv_nnc_tensor_param_t rows_params = CPU_TENSOR_NHWC(32F, 1, rows, kv_heads, row_width);
+	ccv_nnc_tensor_param_t out_params = CPU_TENSOR_NHWC(32F, 1, T, H, value_dim);
+	ccv_nnc_tensor_t* const hq = ccv_nnc_tensor_new(0, q_params, 0);
+	ccv_nnc_tensor_t* const hrows = ccv_nnc_tensor_new(0, rows_params, 0);
+	ccv_nnc_tensor_t* const hindices = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32S, T, K), 0);
+	ccv_nnc_tensor_t* const href = ccv_nnc_tensor_new(0, out_params, 0);
+	q_params.datatype = rows_params.datatype = out_params.datatype = datatype;
+	ccv_nnc_tensor_t* const hq_input = ccv_nnc_tensor_new(0, q_params, 0);
+	ccv_nnc_tensor_t* const hrows_input = ccv_nnc_tensor_new(0, rows_params, 0);
+	ccv_nnc_tensor_t* const hactual = ccv_nnc_tensor_new(0, out_params, 0);
+	for (i = 0; i < q_count; i++)
+		hq->data.f32[i] = (float)(((i * 17 + 11) % 97) - 48) / 64;
+	for (i = 0; i < row_count; i++)
+		hrows->data.f32[i] = (float)(((i * 19 + 7) % 89) - 44) / 64;
+	for (t = 0; t < T; t++)
+		for (k = 0; k < K; k++)
+			hindices->data.i32[t * K + k] = (k == K - 1 && (t & 1)) ? -1 : (t * 17 + k * 13) % (rows / block_size);
+	_mps_sdpa_store_float_as_datatype(datatype, hq->data.f32, hq_input->data.u8, q_count);
+	_mps_sdpa_store_float_as_datatype(datatype, hrows->data.f32, hrows_input->data.u8, row_count);
+	_mps_forward_scaled_gemm_to_float(datatype, hq_input->data.u8, q_count, hq->data.f32);
+	_mps_forward_scaled_gemm_to_float(datatype, hrows_input->data.u8, row_count, hrows->data.f32);
+	const int stride[CCV_NNC_MAX_DIM_ALLOC] = { rows * kv_heads * row_width, kv_heads * row_width, row_width, 1 };
+	const int key_ofs[CCV_NNC_MAX_DIM_ALLOC] = { 0, 0, 0, 0 };
+	const int value_ofs[CCV_NNC_MAX_DIM_ALLOC] = { 0, 0, 0, value_offset };
+	ccv_nnc_tensor_view_t* const hk = ccv_nnc_tensor_view_new(hrows, CPU_TENSOR_NHWC(32F, 1, rows, kv_heads, D), key_ofs, stride);
+	ccv_nnc_tensor_view_t* const hv = ccv_nnc_tensor_view_new(hrows, CPU_TENSOR_NHWC(32F, 1, rows, kv_heads, value_dim), value_ofs, stride);
+	ccv_nnc_cmd_t cmd = CMD_SPARSE_INDEXED_ATTENTION_FORWARD(1.0f / sqrtf((float)D), 1, 0);
+	cmd.info.sparse_indexed_attention.block_size = block_size;
+	int status = ccv_nnc_cmd_exec(cmd, ccv_nnc_no_hint, 0, TENSOR_LIST(hq, (ccv_nnc_tensor_t*)hk, (ccv_nnc_tensor_t*)hv, (ccv_nnc_tensor_t*)hk, (ccv_nnc_tensor_t*)hv, hindices), TENSOR_LIST(href), 0) == CCV_NNC_EXEC_SUCCESS ? 0 : -1;
+	ccv_nnc_tensor_param_t gq_params = GPU_TENSOR_NHWC(000, 32F, 1, T, H, D);
+	ccv_nnc_tensor_param_t grows_params = GPU_TENSOR_NHWC(000, 32F, 1, rows, kv_heads, row_width);
+	ccv_nnc_tensor_param_t gout_params = GPU_TENSOR_NHWC(000, 32F, 1, T, H, value_dim);
+	gq_params.datatype = grows_params.datatype = gout_params.datatype = datatype;
+	ccv_nnc_tensor_t* const q = ccv_nnc_tensor_new(0, gq_params, 0);
+	ccv_nnc_tensor_t* const grows = ccv_nnc_tensor_new(0, grows_params, 0);
+	ccv_nnc_tensor_t* const indices = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32S, T, K), 0);
+	ccv_nnc_tensor_t* const out = ccv_nnc_tensor_new(0, gout_params, 0);
+	ccv_nnc_tensor_param_t gk_params = GPU_TENSOR_NHWC(000, 32F, 1, rows, kv_heads, D);
+	ccv_nnc_tensor_param_t gv_params = GPU_TENSOR_NHWC(000, 32F, 1, rows, kv_heads, value_dim);
+	gk_params.datatype = gv_params.datatype = datatype;
+	ccv_nnc_tensor_view_t* const k_view = ccv_nnc_tensor_view_new(grows, gk_params, key_ofs, stride);
+	ccv_nnc_tensor_view_t* const v_view = ccv_nnc_tensor_view_new(grows, gv_params, value_ofs, stride);
+	ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(hq_input, hrows_input, hindices), TENSOR_LIST(q, grows, indices), 0);
+	if (status == 0 && ccv_nnc_cmd_exec(cmd, ccv_nnc_no_hint, 0, TENSOR_LIST(q, (ccv_nnc_tensor_t*)k_view, (ccv_nnc_tensor_t*)v_view, (ccv_nnc_tensor_t*)k_view, (ccv_nnc_tensor_t*)v_view, indices), TENSOR_LIST(out), 0) != CCV_NNC_EXEC_SUCCESS)
+		status = -2;
+	float max_relative = 0;
+	if (status == 0)
+	{
+		ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(out), TENSOR_LIST(hactual), 0);
+		float* const expected = (float*)ccmalloc(sizeof(float) * out_count);
+		float* const actual = (float*)ccmalloc(sizeof(float) * out_count);
+		_mps_sdpa_round_to_datatype(datatype, href->data.f32, expected, out_count);
+		_mps_forward_scaled_gemm_to_float(datatype, hactual->data.u8, out_count, actual);
+		for (i = 0; i < out_count; i++)
+		{
+			if (!isfinite(actual[i]))
+			{
+				status = -3;
+				break;
+			}
+			const float relative = fabsf(expected[i] - actual[i]) / fmaxf(fmaxf(fabsf(expected[i]), fabsf(actual[i])), 1.0f);
+			max_relative = fmaxf(max_relative, relative);
+		}
+		if (status == 0 && max_relative > tolerance)
+			status = 1;
+		ccfree(actual);
+		ccfree(expected);
+	}
+	*max_relative_ref = max_relative;
+	ccv_nnc_tensor_view_free(v_view);
+	ccv_nnc_tensor_view_free(k_view);
+	ccv_nnc_tensor_free(out);
+	ccv_nnc_tensor_free(indices);
+	ccv_nnc_tensor_free(grows);
+	ccv_nnc_tensor_free(q);
+	ccv_nnc_tensor_view_free(hv);
+	ccv_nnc_tensor_view_free(hk);
+	ccv_nnc_tensor_free(hactual);
+	ccv_nnc_tensor_free(hrows_input);
+	ccv_nnc_tensor_free(hq_input);
+	ccv_nnc_tensor_free(href);
+	ccv_nnc_tensor_free(hindices);
+	ccv_nnc_tensor_free(hrows);
+	ccv_nnc_tensor_free(hq);
+	return status;
+}
+
+TEST_CASE("sparse indexed attention reads keys and values from rows of several key-value heads")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SPARSE_INDEXED_ATTENTION_FORWARD, CCV_NNC_BACKEND_MPS));
+	static const struct {
+		int datatype, T, H, kv_heads, D, value_dim, value_offset, row_width, rows, K;
+		float tolerance;
+	} cases[] = {
+		// One query: direct (few rows) and split-reduce (many rows) decode.
+		{ CCV_16F, 1, 16, 2, 256, 256, 256, 512, 203, 40, 1e-2 },
+		{ CCV_16F, 1, 16, 2, 256, 256, 256, 512, 4099, 512, 1e-2 },
+		{ CCV_16BF, 1, 16, 2, 256, 256, 256, 512, 203, 40, 5e-2 },
+		// A few causal queries, as a speculative verify runs.
+		{ CCV_16F, 3, 16, 2, 256, 256, 256, 512, 50, 12, 1e-2 },
+		// Prefill chunks take the generic kernel.
+		{ CCV_16F, 32, 16, 2, 256, 256, 256, 512, 101, 20, 1e-2 },
+		{ CCV_32F, 9, 16, 2, 256, 256, 256, 512, 101, 20, 1e-4 },
+		// Narrower values after a gap, one key-value head, and heads that do not fill a threadgroup.
+		{ CCV_16F, 1, 6, 1, 128, 64, 160, 256, 97, 9, 1e-2 },
+		{ CCV_16F, 13, 6, 3, 128, 64, 160, 256, 97, 9, 1e-2 },
+	};
+	int i;
+	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+	{
+		float max_relative = 0;
+		const int status = _mps_sparse_indexed_attention_rows_compare(cases[i].datatype, cases[i].T, cases[i].H, cases[i].kv_heads, cases[i].D, cases[i].value_dim, cases[i].value_offset, cases[i].row_width, cases[i].rows, cases[i].K, 4, cases[i].tolerance, &max_relative);
+		if (status != 0)
+			printf("case %d status %d max relative %g\n", i, status, max_relative);
+		REQUIRE_EQ(status, 0, "rows layout case should match the CPU reference");
+	}
+}
+
 #include "case_main.h"

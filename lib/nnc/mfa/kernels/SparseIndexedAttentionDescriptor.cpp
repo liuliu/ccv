@@ -17,6 +17,11 @@ bool SparseIndexedAttentionDescriptor::operator==(const SparseIndexedAttentionDe
   loadRows == rhs.loadRows &&
   H == rhs.H &&
   D == rhs.D &&
+  valueDim == rhs.valueDim &&
+  valueOffset == rhs.valueOffset &&
+  rowStride == rhs.rowStride &&
+  kvGroup == rhs.kvGroup &&
+  kvHeadStride == rhs.kvHeadStride &&
   (loadK || K == rhs.K) &&
   isCausal == rhs.isCausal &&
   slidingWindow == rhs.slidingWindow &&
@@ -32,6 +37,9 @@ std::size_t std::hash<SparseIndexedAttentionDescriptor>::operator()(const Sparse
   seed = combine_64(seed, pack_64(simd::uint2 { (unsigned int)hash.memoryPrecision.value, hash.loadM ? 0 : hash.T }));
   seed = combine_64(seed, pack_64(simd::uint2 { hash.loadRows ? 0 : hash.denseRows, hash.loadRows ? 0 : hash.sparseRows }));
   seed = combine_64(seed, pack_64(simd::uint2 { hash.H, hash.D }));
+  seed = combine_64(seed, pack_64(simd::uint2 { hash.valueDim, hash.valueOffset }));
+  seed = combine_64(seed, pack_64(simd::uint2 { hash.rowStride, hash.kvGroup }));
+  seed = combine_32(seed, hash.kvHeadStride);
   seed = combine_64(seed, pack_64(simd::uint2 { hash.loadK ? 0 : hash.K, hash.sinkHeadStride }));
   seed = combine_32(seed, hash.slidingWindow);
   seed = combine_32(seed, hash.blockSize);
@@ -78,6 +86,11 @@ std::pair<SparseIndexedAttentionKernelDescriptor, PipelineValue<SparseIndexedAtt
     constants->setConstantValue(&scale, MTL::DataTypeFloat, NS::UInteger(8));
     constants->setConstantValue(&slidingWindow, MTL::DataTypeUInt, NS::UInteger(9));
     constants->setConstantValue(&blockSize, MTL::DataTypeUInt, NS::UInteger(10));
+    constants->setConstantValue(&valueDim, MTL::DataTypeUInt, NS::UInteger(11));
+    constants->setConstantValue(&valueOffset, MTL::DataTypeUInt, NS::UInteger(12));
+    constants->setConstantValue(&rowStride, MTL::DataTypeUInt, NS::UInteger(13));
+    constants->setConstantValue(&kvGroup, MTL::DataTypeUInt, NS::UInteger(14));
+    constants->setConstantValue(&kvHeadStride, MTL::DataTypeUInt, NS::UInteger(15));
     NS::String* swiftName = NS::String::string("sparse_indexed_attention", NS::UTF8StringEncoding);
     NS::Error* error = nil;
     auto function = NS::TransferPtr(library->newFunction(swiftName, constants.get(), &error));

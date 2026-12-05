@@ -64,6 +64,7 @@ void ccv_nnc_mfa_encode_sparse_indexed_attention(ccv_nnc_mfa_context_t* context,
     CCV_NNC_MFA_PRECONDITION(params.H > 0);
     CCV_NNC_MFA_PRECONDITION(params.D > 0);
     CCV_NNC_MFA_PRECONDITION(params.D <= SparseIndexedAttentionR1Kernel::maxHeadDimension);
+    CCV_NNC_MFA_PRECONDITION(params.value_dim > 0 && params.value_dim <= SparseIndexedAttentionR1Kernel::maxHeadDimension);
   } else if (params.use_neural_accelerators) {
     CCV_NNC_MFA_PRECONDITION(params.H == 64);
     CCV_NNC_MFA_PRECONDITION((params.D == NASparseIndexedAttentionKernel::headDimension && params.variant <= 3) || (params.D == 128 && params.K > 0 && params.variant == 4));
@@ -71,7 +72,7 @@ void ccv_nnc_mfa_encode_sparse_indexed_attention(ccv_nnc_mfa_context_t* context,
     // The D=512 two-pass kernels copy K/V rows as 16-byte vectors.
     CCV_NNC_MFA_PRECONDITION(params.D != NASparseIndexedAttentionKernel::headDimension || (tensor_offsets[1] % 16 == 0 && tensor_offsets[3] % 16 == 0));
   } else {
-    CCV_NNC_MFA_PRECONDITION(params.D <= SparseIndexedAttentionKernel::maxHeadDimension);
+    CCV_NNC_MFA_PRECONDITION(std::max(params.D, params.value_offset + params.value_dim) <= SparseIndexedAttentionKernel::maxHeadDimension);
   }
   CCV_NNC_MFA_PRECONDITION(tensors[0] != nullptr);
   CCV_NNC_MFA_PRECONDITION(tensors[1] != nullptr);
@@ -239,7 +240,7 @@ void ccv_nnc_mfa_encode_sparse_indexed_attention(ccv_nnc_mfa_context_t* context,
       const uint32_t runtimeRows[4] = { params.dense_rows, params.sparse_rows, params.T, params.K };
       encoder->setBytes(runtimeRows, sizeof(runtimeRows), 6);
     }
-    encoder->dispatchThreadgroups(kernel->threadgroupsPerGrid(params.T, params.H), kernel->threadgroupSize());
+    encoder->dispatchThreadgroups(kernel->threadgroupsPerGrid(params.T, params.H, params.kv_group), kernel->threadgroupSize());
     command_batch->finishCommand(encoder);
   };
 
@@ -255,6 +256,11 @@ void ccv_nnc_mfa_encode_sparse_indexed_attention(ccv_nnc_mfa_context_t* context,
             params.K,
             params.H,
             params.D,
+            params.value_dim,
+            params.value_offset,
+            params.row_stride,
+            params.kv_group,
+            params.kv_head_stride,
             params.scale,
             true,
             params.attention_sinks != 0,
@@ -312,7 +318,7 @@ void ccv_nnc_mfa_encode_sparse_indexed_attention(ccv_nnc_mfa_context_t* context,
 
     const size_t partialBytes =
         (size_t)params.T * params.H * descriptor.workgroups *
-        (params.D + 2) * sizeof(float);
+        (params.value_dim + 2) * sizeof(float);
     auto scratch = context->request_scratch(partialBytes);
     auto encoder = command_batch->startCommand();
     encoder->setComputePipelineState(pipeline.get());
@@ -377,6 +383,11 @@ void ccv_nnc_mfa_encode_sparse_indexed_attention(ccv_nnc_mfa_context_t* context,
     SparseIndexedAttentionDescriptor descriptor;
     setDescriptor(descriptor);
     descriptor.D = params.D;
+    descriptor.valueDim = params.value_dim;
+    descriptor.valueOffset = params.value_offset;
+    descriptor.rowStride = params.row_stride;
+    descriptor.kvGroup = params.kv_group;
+    descriptor.kvHeadStride = params.kv_head_stride;
     descriptor.loadRows = true;
     auto pipelineValue = shaderCache.findKernel<SparseIndexedAttentionKernel, SparseIndexedAttentionDescriptor, SparseIndexedAttentionKernelDescriptor>(descriptor, context->device.get(), dprops);
     pool->drain();
