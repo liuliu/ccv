@@ -203,7 +203,7 @@ bool SegmentedScaledGEMMKernel::fusesPackedFormat(uint32_t format, uint64_t M, u
     return M <= (uint64_t)binCount * 4096;
   // Dedicated tile decoders beat expanding the expert bank at every measured batch size.
   if (format == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS || format == CCV_NNC_QX_8I_ROWWISE_IQ3_XXS || format == CCV_NNC_QX_8I_ROWWISE_Q2_K ||
-      format == CCV_NNC_QX_8I_ROWWISE_IQ1_S || format == CCV_NNC_QX_8I_ROWWISE_IQ1_M)
+      format == CCV_NNC_QX_8I_ROWWISE_Q4_K || format == CCV_NNC_QX_8I_ROWWISE_IQ1_S || format == CCV_NNC_QX_8I_ROWWISE_IQ1_M)
     return true;
   // The shared group decoder decodes each weight again for every row tile. It wins up to
   // about 64 rows per bin, but expanding once is faster for longer prefill.
@@ -315,7 +315,7 @@ kernel void segmented_scaled_gemm_plan(
   dispatch_args[2] = 1;
 }
 )";
-  // IQ2_XXS, Q2_K, IQ3_XXS and TMCQ expand their weights in registers. Other packed projections
+  // IQ2_XXS, Q2_K, Q4_K, IQ3_XXS and TMCQ expand their weights in registers. Other packed projections
   // expand only the current weight tile: IQ1_S and IQ1_M have dedicated tile decoders, and
   // other formats fall back to the dequantizer's group decoder.
   if (format == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS) {
@@ -444,7 +444,7 @@ inline uint4 ftq_decode_row_bytes(device const uint* tile, uint n, uint r, devic
   return uint4(t[0] | (t[1] << 16), t[2] | (t[3] << 16), t[4] | (t[5] << 16), t[6] | (t[7] << 16));
 }
 )";
-  } else if (format && format != CCV_NNC_QX_8I_ROWWISE_Q2_K)
+  } else if (format && format != CCV_NNC_QX_8I_ROWWISE_Q2_K && format != CCV_NNC_QX_8I_ROWWISE_Q4_K)
     source += Dequantize8iRowwiseXKernel::createDecodeGroupSource(format);
   if (blockDimensions[2] == 64) {
     // Register operands: each SIMD group owns 32 (or 64 for FTQ) rows x 32 columns of the output and the
@@ -452,7 +452,7 @@ inline uint4 ftq_decode_row_bytes(device const uint* tile, uint n, uint r, devic
     // expands its own weight fragments straight into registers, so no tile goes through
     // threadgroup memory or waits on a threadgroup barrier per K step. Fragment layout and
     // MPP register assembly follow NAInt8MatMulKernel's register path.
-    CCV_NNC_MFA_PRECONDITION(format == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS || format == CCV_NNC_QX_8I_ROWWISE_Q2_K || format == CCV_NNC_QX_8I_ROWWISE_IQ3_XXS || tileRate);
+    CCV_NNC_MFA_PRECONDITION(format == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS || format == CCV_NNC_QX_8I_ROWWISE_Q2_K || format == CCV_NNC_QX_8I_ROWWISE_Q4_K || format == CCV_NNC_QX_8I_ROWWISE_IQ3_XXS || tileRate);
     CCV_NNC_MFA_PRECONDITION((blockDimensions[0] == 32 || (blockDimensions[0] == 64 && ftqRate)) && blockDimensions[1] == 32 * executionSIMDGroups);
     source += R"(
 // A 16x16 fragment has eight values per lane: four adjacent columns in each of
@@ -475,7 +475,7 @@ struct accumulator_tile {
 // the product unchanged: in K32 step kk, a lane's fragment columns origin.x...+3
 // and origin.x + 16...+19 read K offsets 4 * origin.x + 8 * kk...+7. A lane
 // therefore holds 16 consecutive K values per row: one 16-byte activation load,
-// half an IQ2_XXS group, a whole Q2_K group, or a pair of IQ3_XXS groups.
+// half an IQ2_XXS group, a whole Q2_K or Q4_K group, or a pair of IQ3_XXS groups.
 __attribute__((always_inline)) inline void set_fragments(thread register_tile (&tiles)[2], short m, short r, uint4 words) {
   #pragma clang loop unroll(full)
   for (short kk = 0; kk < 2; ++kk) {
@@ -630,6 +630,46 @@ __attribute__((always_inline)) inline void decode_weight_tiles(thread register_t
     #pragma clang loop unroll(full)
     for (short r = 0; r < 2; ++r)
       set_fragments(tiles, n, r, ftq_decode_row_bytes(tile + uint(n) * (K / 16u) * ({{TMCQ_RATE}}u / 2u), {{TMCQ_RATE}}u, uint(origin.y) + uint(r) * 8u, tables.table));
+  }
+}
+)";
+    } else if (format == CCV_NNC_QX_8I_ROWWISE_Q4_K) {
+      source += R"(
+struct decode_tables {
+};
+
+// A Q4_K group is nine bytes: sixteen 4-bit codes q, low nibble first, then m - 1 and b + 8 in the
+// low and high nibbles of the last byte. A weight is (q - 8) m + b modulo 256, as the dequantizer
+// truncates it to int8.
+__attribute__((always_inline)) inline void decode_weight_tiles(thread register_tile (&tiles)[2],
+    const device uchar* B, decode_tables tables, uint k, short2 origin) {
+  // k is a multiple of 64, so the lane's group starts 0, 9, 18 or 27 bytes into a word-aligned 36.
+  const uint bit = (k / 16u + (uint(origin.x) >> 2)) * 72u;
+  const uint word = bit >> 5, shift = bit & 31u;
+  #pragma clang loop unroll(full)
+  for (short n = 0; n < 2; ++n) {
+    #pragma clang loop unroll(full)
+    for (short r = 0; r < 2; ++r) {
+      const short row = n * 16 + r * 8;
+      const device uint* p = (const device uint*)(B + uint(row) * {{PACKED_ROW_BYTES}}) + word;
+      const uint p0 = p[0], p1 = p[1], p2 = p[2];
+      const uint codes[2] = { (p0 >> shift) | ((p1 << 1) << (31u - shift)), (p1 >> shift) | ((p2 << 1) << (31u - shift)) };
+      const uint header = (p2 >> shift) & 255u;
+      const uint m = (header & 15u) + 1u;
+      // (q - 8) m + b = q m + (b - 8 m): add c = b - 8 m to every byte modulo 256 without carries.
+      const uint c = ((((header >> 4) - 8u) - 8u * m) & 255u) * 0x01010101u;
+      const uint c_low = c & 0x7f7f7f7fu, c_high = c & 0x80808080u;
+      uint4 words;
+      #pragma clang loop unroll(full)
+      for (uint i = 0; i < 4; ++i) {
+        // Spread four nibbles into bytes; a code times m is at most 240, so no byte carries.
+        const uint h = (codes[i >> 1] >> ((i & 1u) * 16u)) & 0xffffu;
+        uint x = (h | (h << 8)) & 0x00ff00ffu;
+        x = ((x | (x << 4)) & 0x0f0f0f0fu) * m;
+        words[i] = ((x & 0x7f7f7f7fu) + c_low) ^ ((x & 0x80808080u) ^ c_high);
+      }
+      set_fragments(tiles, n, r, words);
+    }
   }
 }
 )";

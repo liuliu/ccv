@@ -13,13 +13,13 @@ static void serializeBinaries(MTL::BinaryArchive* const binaryArchive, const std
   binaryArchive->serializeToURL(NS::URL::fileURLWithPath(NS::String::string(pathToWrite.c_str(), NS::UTF8StringEncoding)), &error);
 }
 
-// IQ2_XXS, Q2_K, IQ3_XXS, TMCQ and static-rate FTQ expand weight fragments in registers.
+// IQ2_XXS, Q2_K, Q4_K, IQ3_XXS, TMCQ and static-rate FTQ expand weight fragments in registers.
 // A SIMD group's 32 weight rows are two whole TMCQ/FTQ tile rows, and a lane's 16 consecutive K values
 // one row of a tile.
 static bool usesRegisterTiles(const uint32_t format) noexcept
 {
-  return format == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS || format == CCV_NNC_QX_8I_ROWWISE_Q2_K || format == CCV_NNC_QX_8I_ROWWISE_IQ3_XXS ||
-    ccv_nnc_mfa_tiled_rate(format);
+  return format == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS || format == CCV_NNC_QX_8I_ROWWISE_Q2_K || format == CCV_NNC_QX_8I_ROWWISE_Q4_K ||
+    format == CCV_NNC_QX_8I_ROWWISE_IQ3_XXS || ccv_nnc_mfa_tiled_rate(format);
 }
 
 // The selected tile's rows. FTQ uses 64-row register tiles for long prefill at rate >= 32;
