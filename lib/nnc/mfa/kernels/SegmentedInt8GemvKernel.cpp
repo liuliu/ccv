@@ -1,5 +1,6 @@
 #include "SegmentedInt8GemvKernel.hpp"
 #include "../ccv_nnc_mfa.hpp"
+#include "CodeWriter.hpp"
 
 #include "../../ccv_nnc_8i_rowwise_packed_grids.inc"
 
@@ -1069,6 +1070,99 @@ kernel void segmented_int8_gemv(
   }
 }
 )";
+}
+
+// A shared expert's Q8_0 rows, two a threadgroup, interleaved with the routed rows of a format whose
+// routes run as a function, in segmented_int8_gemv_shared. simdGroups names the threadgroup's SIMD
+// groups, partials the shape of the threadgroup array both use (at least 2 rows of simdGroups), and
+// routes the format's routes function, which takes partials too when routesTakePartials.
+static void append_shared_rows_kernel(std::string& shader, const std::string& simdGroups, const std::string& partials, const std::string& routes, const bool routesTakePartials)
+{
+  CodeWriter source;
+  source.SetValue("SIMD_GROUPS", simdGroups);
+  source.SetValue("PARTIALS", partials);
+  source.SetValue("ROUTES", routes);
+  source.SetValue("ROUTES_PARTIALS", routesTakePartials ? "partials, " : "");
+  source += R"(
+constant uint shared_nrows [[function_constant(9)]];
+constant uint routed_threadgroups [[function_constant(10)]];
+
+// Two Q8_0 rows of the shared expert, as Int8GemvKernel's one-row kernel computes them.
+inline void segmented_shared_rows(
+  device const char *weights,
+  device const real *activation,
+  device real *destination,
+  device const real *row_scales,
+  threadgroup float (&partials){{PARTIALS}},
+  uint shared_threadgroup,
+  uint sgitg,
+  uint tiisg
+) {
+  const uint rb = shared_threadgroup * 2;
+  const bool active1 = rb + 1 < shared_nrows;
+  device const real4* y4 = (device const real4*)activation;
+  device const char4* x0 = (device const char4*)(weights + (ulong)(rb + 0) * ncols);
+  device const char4* x1 = (device const char4*)(weights + (ulong)(rb + 1) * ncols);
+  float sum0 = 0;
+  float sum1 = 0;
+  const uint nvecs = ncols / 4;
+  const uint stride = {{SIMD_GROUPS}} * 64;
+  uint i = sgitg * 64 + tiisg * 2;
+  for (; i + 1 < nvecs; i += stride) {
+    const float4 yv0 = float4(y4[i]);
+    const float4 yv1 = float4(y4[i + 1]);
+    sum0 += dot(float4(x0[i]), yv0) + dot(float4(x0[i + 1]), yv1);
+    if (active1)
+      sum1 += dot(float4(x1[i]), yv0) + dot(float4(x1[i + 1]), yv1);
+  }
+  if (i < nvecs) {
+    const float4 yv = float4(y4[i]);
+    sum0 += dot(float4(x0[i]), yv);
+    if (active1)
+      sum1 += dot(float4(x1[i]), yv);
+  }
+  const float lane_sum0 = simd_sum(sum0);
+  const float lane_sum1 = simd_sum(sum1);
+  if (tiisg == 0) {
+    partials[0][sgitg] = lane_sum0;
+    partials[1][sgitg] = lane_sum1;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sgitg == 0 && tiisg < 2 && rb + tiisg < shared_nrows) {
+    float value = 0;
+    for (uint t = 0; t < {{SIMD_GROUPS}}; t++)
+      value += partials[tiisg][t];
+    destination[rb + tiisg] = (real)(value * (float)row_scales[rb + tiisg]);
+  }
+}
+
+kernel void segmented_int8_gemv_shared(
+  device const uchar *src0 [[buffer(0)]],
+  device const real *src1 [[buffer(1)]],
+  device real *dst [[buffer(2)]],
+  device const real *scales [[buffer(3)]],
+  device const int *indices [[buffer(5)]],
+  device const int *counts [[buffer(6)]],
+  device const char *shared_weights [[buffer(7)]],
+  device const real *shared_activation [[buffer(8)]],
+  device real *shared_destination [[buffer(9)]],
+  device const real *shared_scales [[buffer(10)]],
+  uint tgpig_position [[threadgroup_position_in_grid]],
+  uint sgitg [[simdgroup_index_in_threadgroup]],
+  uint tiisg [[thread_index_in_simdgroup]]
+) {
+  threadgroup int route_expert;
+  threadgroup float partials{{PARTIALS}};
+  // Spread the shared threadgroups evenly through the grid.
+  const uint shared_threadgroups = (shared_nrows + 1u) / 2u;
+  const uint total = routed_threadgroups + shared_threadgroups;
+  const uint shared_before = (uint)((ulong)tgpig_position * shared_threadgroups / total);
+  if ((uint)((ulong)(tgpig_position + 1) * shared_threadgroups / total) != shared_before)
+    segmented_shared_rows(shared_weights, shared_activation, shared_destination, shared_scales, partials, shared_before, sgitg, tiisg);
+  else
+    {{ROUTES}}(src0, src1, dst, scales, indices, counts, route_expert, {{ROUTES_PARTIALS}}tgpig_position - shared_before, sgitg, tiisg);
+})";
+  shader += source.ToString();
 }
 
 }
@@ -2390,6 +2484,21 @@ kernel void segmented_int8_gemv(
 }
 )";
       } else {
+        if (sharedFused) {
+          shader += R"(
+inline void segmented_q4k_routes(
+  device const uchar *src0,
+  device const real *src1,
+  device real *dst,
+  device const real *scales,
+  device const int *indices,
+  device const int *counts,
+  threadgroup int& route_expert,
+  uint tgpig_position,
+  uint sgitg,
+  uint tiisg
+) {)";
+        } else {
         shader += R"(
 kernel void segmented_int8_gemv(
   device const uchar *src0 [[buffer(0)]],
@@ -2408,7 +2517,9 @@ kernel void segmented_int8_gemv(
   uint tgpig_position [[threadgroup_position_in_grid]],
   uint sgitg [[simdgroup_index_in_threadgroup]],
   uint tiisg [[thread_index_in_simdgroup]]
-) {
+) {)";
+        }
+        shader += R"(
   constexpr uint ROWS = )";
         shader += std::to_string(kSegmentedInt8GemvRowsPerSIMDGroup);
         shader += R"(;
@@ -2418,8 +2529,10 @@ kernel void segmented_int8_gemv(
   const uint rows_per_threadgroup = ROWS * S;
   const uint threadgroups_per_route = (nrows + rows_per_threadgroup - 1u) / rows_per_threadgroup;
   const uint route = tgpig_position / threadgroups_per_route;
-  threadgroup int route_expert;
-  if (sgitg == 0 && tiisg == 0) {
+)";
+        if (!sharedFused)
+          shader += "  threadgroup int route_expert;\n";
+        shader += R"(  if (sgitg == 0 && tiisg == 0) {
     route_expert = -1;
     uint row_offset = 0;
     for (uint bin = 0; bin < bin_count; bin++) {
@@ -2509,6 +2622,10 @@ kernel void segmented_int8_gemv(
   }
 }
 )";
+        if (sharedFused) {
+          const std::string simdGroups = std::to_string(segmentedInt8GemvSIMDGroupsPerThreadgroup(format));
+          append_shared_rows_kernel(shader, simdGroups, "[2][" + simdGroups + "]", "segmented_q4k_routes", false);
+        }
       }
       return shader;
     }
@@ -3147,86 +3264,7 @@ inline void segmented_q2k_routes(
 }
 )";
         if (sharedFused) {
-          shader += R"(
-constant uint shared_nrows [[function_constant(9)]];
-constant uint routed_threadgroups [[function_constant(10)]];
-
-// Two Q8_0 rows of the shared expert, as Int8GemvKernel's one-row kernel computes them.
-inline void segmented_q2k_shared_rows(
-  device const char *weights,
-  device const real *activation,
-  device real *destination,
-  device const real *row_scales,
-  threadgroup float (&partials)[TG_ROWS][S],
-  uint shared_threadgroup,
-  uint sgitg,
-  uint tiisg
-) {
-  const uint rb = shared_threadgroup * 2;
-  const bool active1 = rb + 1 < shared_nrows;
-  device const real4* y4 = (device const real4*)activation;
-  device const char4* x0 = (device const char4*)(weights + (ulong)(rb + 0) * ncols);
-  device const char4* x1 = (device const char4*)(weights + (ulong)(rb + 1) * ncols);
-  float sum0 = 0;
-  float sum1 = 0;
-  const uint nvecs = ncols / 4;
-  const uint stride = S * 64;
-  uint i = sgitg * 64 + tiisg * 2;
-  for (; i + 1 < nvecs; i += stride) {
-    const float4 yv0 = float4(y4[i]);
-    const float4 yv1 = float4(y4[i + 1]);
-    sum0 += dot(float4(x0[i]), yv0) + dot(float4(x0[i + 1]), yv1);
-    if (active1)
-      sum1 += dot(float4(x1[i]), yv0) + dot(float4(x1[i + 1]), yv1);
-  }
-  if (i < nvecs) {
-    const float4 yv = float4(y4[i]);
-    sum0 += dot(float4(x0[i]), yv);
-    if (active1)
-      sum1 += dot(float4(x1[i]), yv);
-  }
-  const float lane_sum0 = simd_sum(sum0);
-  const float lane_sum1 = simd_sum(sum1);
-  if (tiisg == 0) {
-    partials[0][sgitg] = lane_sum0;
-    partials[1][sgitg] = lane_sum1;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sgitg == 0 && tiisg < 2 && rb + tiisg < shared_nrows) {
-    float value = 0;
-    for (uint t = 0; t < S; t++)
-      value += partials[tiisg][t];
-    destination[rb + tiisg] = (real)(value * (float)row_scales[rb + tiisg]);
-  }
-}
-
-kernel void segmented_int8_gemv_shared(
-  device const uchar *src0 [[buffer(0)]],
-  device const real *src1 [[buffer(1)]],
-  device real *dst [[buffer(2)]],
-  device const real *scales [[buffer(3)]],
-  device const int *indices [[buffer(5)]],
-  device const int *counts [[buffer(6)]],
-  device const char *shared_weights [[buffer(7)]],
-  device const real *shared_activation [[buffer(8)]],
-  device real *shared_destination [[buffer(9)]],
-  device const real *shared_scales [[buffer(10)]],
-  uint tgpig_position [[threadgroup_position_in_grid]],
-  uint sgitg [[simdgroup_index_in_threadgroup]],
-  uint tiisg [[thread_index_in_simdgroup]]
-) {
-  threadgroup int route_expert;
-  threadgroup float partials[TG_ROWS][S];
-  // Spread the shared threadgroups evenly through the grid.
-  const uint shared_threadgroups = (shared_nrows + 1u) / 2u;
-  const uint total = routed_threadgroups + shared_threadgroups;
-  const uint shared_before = (uint)((ulong)tgpig_position * shared_threadgroups / total);
-  if ((uint)((ulong)(tgpig_position + 1) * shared_threadgroups / total) != shared_before)
-    segmented_q2k_shared_rows(shared_weights, shared_activation, shared_destination, shared_scales, partials, shared_before, sgitg, tiisg);
-  else
-    segmented_q2k_routes(src0, src1, dst, scales, indices, counts, route_expert, partials, tgpig_position - shared_before, sgitg, tiisg);
-}
-)";
+          append_shared_rows_kernel(shader, "S", "[TG_ROWS][S]", "segmented_q2k_routes", true);
         } else {
           shader += R"(
 kernel void segmented_int8_gemv(

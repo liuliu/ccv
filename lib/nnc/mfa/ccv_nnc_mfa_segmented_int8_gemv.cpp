@@ -75,7 +75,7 @@ void ccv_nnc_mfa_encode_segmented_int8_gemv(
   const NS::UInteger threadgroupsPerRoute =
     (params.N + rowsPerThreadgroup - 1) / rowsPerThreadgroup;
   // The shared rows take two per threadgroup, after the routed ones in the grid's count.
-  CCV_NNC_MFA_PRECONDITION(params.shared_rows == 0 || (params.format == CCV_NNC_QX_8I_ROWWISE_Q2_K && !params.fused_bias));
+  CCV_NNC_MFA_PRECONDITION(params.shared_rows == 0 || ((params.format == CCV_NNC_QX_8I_ROWWISE_Q2_K || params.format == CCV_NNC_QX_8I_ROWWISE_Q4_K) && !params.fused_bias));
   descriptor.sharedRows = params.shared_rows;
   descriptor.routedThreadgroups = params.shared_rows > 0 ? (uint32_t)(threadgroupsPerRoute * params.M) : 0;
 

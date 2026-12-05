@@ -423,7 +423,7 @@ static int _ccv_nnc_segmented_gemm_routed_forw(const ccv_nnc_cmd_t cmd, const cc
 			const ccv_nnc_tensor_view_t* const shared_a = shared ? (const ccv_nnc_tensor_view_t*)shared[0] : 0;
 			const ccv_nnc_tensor_view_t* const shared_w = shared ? (const ccv_nnc_tensor_view_t*)shared[1] : 0;
 			const ccv_nnc_tensor_view_t* const shared_b = shared ? (const ccv_nnc_tensor_view_t*)shared[2] : 0;
-			const int fuse_shared = shared && !bias && w_8i_rowwise_x_format == CCV_NNC_QX_8I_ROWWISE_Q2_K &&
+			const int fuse_shared = shared && !bias && (w_8i_rowwise_x_format == CCV_NNC_QX_8I_ROWWISE_Q2_K || w_8i_rowwise_x_format == CCV_NNC_QX_8I_ROWWISE_Q4_K) &&
 				CCV_GET_DATA_TYPE(shared_w->info.datatype) == CCV_QX && (shared_w->info.datatype & 0xf00) == CCV_NNC_QX_8I_ROWWISE &&
 				((shared_w->info.datatype & 0xff) << 12) == a->info.datatype && shared_a->info.datatype == a->info.datatype && shared_b->info.datatype == a->info.datatype &&
 				ccv_nnc_tensor_nd(shared_w->info.dim) == 2 && shared_w->info.dim[1] == w_rows &&

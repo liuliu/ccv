@@ -3324,9 +3324,8 @@ TEST_CASE("mps segmented gemm with TMCQ weights at 64 and 512 rows")
 				}
 }
 
-TEST_CASE("mps segmented gemm fuses a shared expert's q8_0 rows into q2_k decode")
+static void _mps_segmented_gemm_shared_case(const int format, int* const __case_result__)
 {
-	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_GEMM_FORWARD, CCV_NNC_BACKEND_MPS));
 	const int E = 11, M = 8, N = 512, K = 768;
 	// FP32 as GLM-5.3 runs its MoE, and FP16 with an odd number of shared rows, so the last shared
 	// threadgroup has one row.
@@ -3341,8 +3340,8 @@ TEST_CASE("mps segmented gemm fuses a shared expert's q8_0 rows into q2_k decode
 		dsfmt_init_gen_rand(&dsfmt, 7 + c);
 		ccv_nnc_tensor_param_t hw_params = CPU_TENSOR_NHWC(32F, E, N, K);
 		hw_params.datatype = datatype;
-		ccv_nnc_tensor_t* const hwq = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(hw_params, CCV_NNC_QX_8I_ROWWISE_Q2_K), 0);
-		_mps_segmented_packed_weights(&dsfmt, CCV_NNC_QX_8I_ROWWISE_Q2_K, datatype, (size_t)E * N * K, K, hwq->data.u8);
+		ccv_nnc_tensor_t* const hwq = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(hw_params, format), 0);
+		_mps_segmented_packed_weights(&dsfmt, format, datatype, (size_t)E * N * K, K, hwq->data.u8);
 		ccv_nnc_tensor_param_t hs_params = CPU_TENSOR_NHWC(32F, SN, K);
 		hs_params.datatype = datatype;
 		ccv_nnc_tensor_param_t ha_params = CPU_TENSOR_NHWC(32F, M, K);
@@ -3467,6 +3466,18 @@ TEST_CASE("mps segmented gemm fuses a shared expert's q8_0 rows into q2_k decode
 		for (i = 0; i < sizeof(tensors) / sizeof(tensors[0]); i++)
 			ccv_nnc_tensor_free(tensors[i]);
 	}
+}
+
+TEST_CASE("mps segmented gemm fuses a shared expert's q8_0 rows into q2_k decode")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_GEMM_FORWARD, CCV_NNC_BACKEND_MPS));
+	_mps_segmented_gemm_shared_case(CCV_NNC_QX_8I_ROWWISE_Q2_K, __case_result__);
+}
+
+TEST_CASE("mps segmented gemm fuses a shared expert's q8_0 rows into q4_k decode")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_GEMM_FORWARD, CCV_NNC_BACKEND_MPS));
+	_mps_segmented_gemm_shared_case(CCV_NNC_QX_8I_ROWWISE_Q4_K, __case_result__);
 }
 
 TEST_CASE("mps segmented gemm with row-wise 8i weight NA")
