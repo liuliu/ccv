@@ -33,6 +33,7 @@ struct MoERoutingDescriptor {
 	bool singleInputToken;
 	float normalizationEpsilon;
 	bool sigmoid;
+	// 0 for many tokens, whose count the encoder passes.
 	uint32_t tokenCount;
 	bool softmax;
 	uint32_t logitsStride;

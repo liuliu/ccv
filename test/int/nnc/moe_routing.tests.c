@@ -609,6 +609,8 @@ TEST_CASE("moe routing sigmoid scoring MFA and MPSGraph paths match CPU")
 	// Large logits saturate sigmoid, so FP16 scores would collapse and change the selected experts without FP32 promotion.
 	const moe_routing_mps_result_t saturated_mfa = _moe_routing_mps_case(2, 288, 8, 128, 0, 0, CCV_16F, CCV_16F, flags, 0, 4);
 	const moe_routing_mps_result_t saturated_graph = _moe_routing_mps_case(2, 288, 8, 128, 0, 1, CCV_16F, CCV_16F, flags, 0, 4);
+	// Many tokens, as a prefill routes them, select, sort and gather in three MFA kernels.
+	const moe_routing_mps_result_t saturated_prefill = _moe_routing_mps_case(1024, 288, 8, 128, 0, 0, CCV_16F, CCV_16F, flags, 0, 4);
 	REQUIRE_EQ(single_mfa.status, CCV_NNC_EXEC_SUCCESS, "sigmoid single-token MFA routing should execute");
 	REQUIRE(single_mfa.metadata_match, "sigmoid single-token MFA metadata should match CPU");
 	REQUIRE(single_mfa.gathered_match, "sigmoid single-token MFA activation should match CPU exactly");
@@ -639,6 +641,10 @@ TEST_CASE("moe routing sigmoid scoring MFA and MPSGraph paths match CPU")
 	REQUIRE(saturated_graph.metadata_match, "sigmoid half-precision MPSGraph metadata should match CPU with saturated scores");
 	REQUIRE(saturated_graph.gathered_match, "sigmoid half-precision MPSGraph gathered activations should match CPU exactly");
 	REQUIRE(saturated_graph.max_weight_difference <= 5e-4f, "sigmoid half-precision MPSGraph weights should match CPU with saturated scores");
+	REQUIRE_EQ(saturated_prefill.status, CCV_NNC_EXEC_SUCCESS, "sigmoid half-precision prefill MFA routing should execute");
+	REQUIRE(saturated_prefill.metadata_match, "sigmoid half-precision prefill MFA metadata should match CPU with saturated scores");
+	REQUIRE(saturated_prefill.gathered_match, "sigmoid half-precision prefill MFA gathered activations should match CPU exactly");
+	REQUIRE(saturated_prefill.max_weight_difference <= 5e-4f, "sigmoid half-precision prefill MFA weights should match CPU with saturated scores");
 }
 
 TEST_CASE("moe routing softmax scoring selects and normalizes with softmax on CPU")
@@ -729,16 +735,22 @@ TEST_CASE("moe routing softmax scoring MFA and MPSGraph paths match CPU")
 		_moe_routing_mps_case(1, 256, 8, 2048, 0, 0, CCV_32F, CCV_32F, CCV_NNC_MOE_ROUTING_SIGMOID | CCV_NNC_MOE_ROUTING_SINGLE_INPUT_TOKEN, 1e-20f, 0),
 		_moe_routing_mps_case(1, 288, 8, 4096, 0, 0, CCV_32F, CCV_16BF, flags | CCV_NNC_MOE_ROUTING_SINGLE_INPUT_TOKEN, 1e-20f, 0),
 		_moe_routing_mps_case(1, 288, 8, 4096, 0, 1, CCV_32F, CCV_16BF, flags | CCV_NNC_MOE_ROUTING_SINGLE_INPUT_TOKEN, 1e-20f, 0),
-		// A few tokens take the MFA kernel unless it is disabled; more take MPSGraph.
+		// A few tokens take one MFA kernel and more take three, as Qwen4's prefill does, unless MFA is
+		// disabled for MPSGraph.
 		_moe_routing_mps_case(7, 256, 8, 65, 0, 0, CCV_32F, CCV_32F, flags, 1e-20f, 0),
 		_moe_routing_mps_case(7, 256, 8, 65, 0, 1, CCV_32F, CCV_32F, flags, 1e-20f, 0),
 		_moe_routing_mps_case(33, 256, 8, 65, 0, 0, CCV_32F, CCV_32F, flags, 1e-20f, 0),
+		_moe_routing_mps_case(2048, 256, 8, 2048, 0, 0, CCV_32F, CCV_32F, flags, 1e-20f, 0),
+		_moe_routing_mps_case(2048, 256, 8, 2048, 0, 1, CCV_32F, CCV_32F, flags, 1e-20f, 0),
 		_moe_routing_mps_case(1, 288, 8, 128, 0, 0, CCV_16F, CCV_16F, flags, 0, -4),
 		_moe_routing_mps_case(2, 288, 8, 128, 0, 0, CCV_16F, CCV_16F, flags, 0, 4),
 		_moe_routing_mps_case(2, 288, 8, 128, 0, 1, CCV_16F, CCV_16F, flags, 0, 4),
 		// Preselected softmax covers the multi-SIMD softmax branch in moe_routing_t1 and moe_routing_tn.
 		_moe_routing_mps_case(1, 256, 8, 128, 1, 0, CCV_16F, CCV_16BF, flags, 1e-20f, 0),
 		_moe_routing_mps_case(7, 256, 8, 65, 1, 0, CCV_32F, CCV_32F, flags, 1e-20f, 0),
+		// Reuse the tokenCount == 0 pipeline across lengths at the 512-expert boundary with odd pair counts.
+		_moe_routing_mps_case(17, 512, 1, 65, 0, 0, CCV_32F, CCV_32F, flags, 1e-20f, 0),
+		_moe_routing_mps_case(65, 512, 1, 65, 0, 0, CCV_32F, CCV_32F, flags, 1e-20f, 0),
 	};
 	int i;
 	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
@@ -886,8 +898,8 @@ TEST_CASE("moe routing MFA additive epsilon matches CPU across score magnitudes 
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_MOE_ROUTING_FORWARD, CCV_NNC_BACKEND_MPS));
 	const float epsilons[] = {0, 1e-20f, 1e-5f, 0.25f, 0};
 	const float shifts[] = {0, -30, -INFINITY};
-	// One token, and a few tokens as a speculative verify routes them.
-	const int token_counts[] = {1, 6};
+	// One token, a few tokens as a speculative verify routes them, and more as a prefill does.
+	const int token_counts[] = {1, 6, 17};
 	int tokens, dtype, preselected, magnitude, step;
 	for (tokens = 0; tokens < sizeof(token_counts) / sizeof(token_counts[0]); tokens++)
 		for (dtype = 0; dtype < 2; dtype++)
@@ -918,10 +930,10 @@ TEST_CASE("moe routing MPSGraph additive epsilon matches CPU across fallback con
 				for (magnitude = 0; magnitude < sizeof(shifts) / sizeof(shifts[0]); magnitude++)
 					for (step = 0; step < sizeof(epsilons) / sizeof(epsilons[0]); step++)
 					{
-						// Force the graph, or reach it through token-count (past the MFA kernel's 16) /
+						// Force the graph, or reach it through several tokens' top-k (past the MFA kernels' 8) /
 						// expert-count / top-k limits.
 						const moe_routing_mps_result_t result = _moe_routing_mps_case(mode == 1 ? 17 : 1, mode == 2 ? 513 : 384,
-							mode == 3 ? 33 : 6, 1024, preselected, mode == 0, dtype ? CCV_16F : CCV_32F,
+							mode == 3 ? 33 : (mode == 1 ? 9 : 6), 1024, preselected, mode == 0, dtype ? CCV_16F : CCV_32F,
 							activation_datatypes[magnitude], CCV_NNC_MOE_ROUTING_SINGLE_INPUT_TOKEN, epsilons[step], shifts[magnitude]);
 						REQUIRE_EQ(result.status, CCV_NNC_EXEC_SUCCESS, "MPSGraph additive normalization should execute");
 						REQUIRE(result.metadata_match, "selected IDs and grouping metadata should match CPU");
@@ -965,17 +977,20 @@ TEST_CASE("multi-token moe routing gathers prefill rows and partial widths exact
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_MOE_ROUTING_FORWARD, CCV_NNC_BACKEND_MPS));
 	const struct {
 		int tokens, hidden, datatype, preselected;
+		float shift;
 	} cases[] = {
-		{4096, 5120, CCV_16F, 0},
-		{129, 513, CCV_16BF, 1},
-		{257, 31, CCV_32F, 0},
-		{193, 5120, CCV_16F, 1},
+		{4096, 5120, CCV_16F, 0, 0},
+		{129, 513, CCV_16BF, 1, 0},
+		{257, 31, CCV_32F, 0, 0},
+		{193, 5120, CCV_16F, 1, 0},
+		// Every token takes the same experts by their bias alone, so each expert's pairs run long.
+		{2048, 256, CCV_16F, 0, -INFINITY},
 	};
 	int i;
 	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
 	{
 		const moe_routing_mps_result_t result = _moe_routing_mps_case(cases[i].tokens, 384, 6, cases[i].hidden,
-			cases[i].preselected, 0, CCV_32F, cases[i].datatype, 0, 1e-6f, 0);
+			cases[i].preselected, 0, CCV_32F, cases[i].datatype, 0, 1e-6f, cases[i].shift);
 		REQUIRE_EQ(result.status, CCV_NNC_EXEC_SUCCESS, "prefill row gathering should execute");
 		REQUIRE(result.metadata_match, "prefill expert and token grouping should match CPU");
 		REQUIRE(result.gathered_match, "prefill gathered activation rows should match CPU exactly");

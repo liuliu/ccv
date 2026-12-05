@@ -1,6 +1,9 @@
 #ifndef GUARD_ccv_nnc_mfa_moe_routing_hpp
 #define GUARD_ccv_nnc_mfa_moe_routing_hpp
 
+// Up to this many tokens route in one threadgroup; more select, sort and gather in three dispatches.
+#define CCV_NNC_MFA_MOE_ROUTING_FEW_TOKENS (16)
+
 typedef struct {
 	uint32_t activation_data_type;
 	uint32_t routing_data_type;

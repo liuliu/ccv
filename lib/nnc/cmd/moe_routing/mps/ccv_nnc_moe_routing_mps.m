@@ -119,8 +119,11 @@ static int _ccv_nnc_moe_routing_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint
 		route->info.dim[0] != expert_count) {
 		return CCV_NNC_EXEC_INVALID;
 	}
-	// A few tokens, as a speculative verify routes, take the MFA kernel too.
-	if (((token_count == 1 && kth <= 32) || (token_count <= 16 && kth <= 8)) && expert_count <= 512)
+	const uint32_t logits_stride = (uint32_t)(CCV_IS_TENSOR_CONTIGUOUS(logits) ? expert_count : logits->stride[0]);
+	// One token, a few as a speculative verify routes, and many as a prefill routes take MFA
+	// kernels. Many tokens' pairs must fit the sort's counts, and their logits and gathered rows
+	// 32-bit indices.
+	if (((token_count == 1 && kth <= 32) || (token_count > 1 && kth <= 8 && pair_count <= (1 << 24) && (uint64_t)token_count * logits_stride <= UINT32_MAX && (uint64_t)pair_count * hidden <= UINT32_MAX)) && expert_count <= 512)
 	{
 		@autoreleasepool {
 			ccv_nnc_mfa_context_t* const context = ccv_nnc_default_mfa_context();
@@ -144,7 +147,7 @@ static int _ccv_nnc_moe_routing_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint
 					.sigmoid = (uint32_t)sigmoid,
 					.token_count = (uint32_t)token_count,
 					.softmax = (uint32_t)softmax,
-					.logits_stride = (uint32_t)(CCV_IS_TENSOR_CONTIGUOUS(logits) ? expert_count : logits->stride[0]),
+					.logits_stride = logits_stride,
 				};
 				ccv_nnc_mfa_prepare_moe_routing(context, params);
 				mtl_command_batch_t* const command_batch = ccv_nnc_stream_context_start_command_batch(stream_context);

@@ -44,8 +44,9 @@ std::size_t std::hash<MoERoutingDescriptor>::operator()(const MoERoutingDescript
 
 uint32_t MoERoutingDescriptor::executionSIMDGroups() const noexcept
 {
-	// Several tokens take a SIMD group each, and every thread gathers their rows.
-	if (tokenCount > 1)
+	// Several tokens take a SIMD group each, and every thread gathers their rows. Many tokens
+	// (a token count of 0) share the library.
+	if (tokenCount != 1)
 		return 32u;
 	// Extra threads also gather activations: at E=384, H=5120, 512 threads
 	// outperform 384 on M5 Max. See bin/mfa/moe_routing_bench.cpp.
@@ -70,11 +71,20 @@ std::pair<MoERoutingKernelDescriptor, PipelineValue<MoERoutingKernel>*> MoERouti
 	constants->setConstantValue(&tokenCount, MTL::DataTypeUInt, NS::UInteger(8));
 	constants->setConstantValue(&softmax, MTL::DataTypeBool, NS::UInteger(9));
 	constants->setConstantValue(&logitsStride, MTL::DataTypeUInt, NS::UInteger(10));
-	NS::Error* error = nil;
-	auto function = NS::TransferPtr(iterator->second->library->newFunction(NS::String::string(tokenCount > 1 ? "moe_routing_tn" : "moe_routing_t1", NS::UTF8StringEncoding), constants.get(), &error));
-	CCV_NNC_MFA_CHECK_ERROR(error);
-	auto pipeline = NS::TransferPtr(device->newComputePipelineState(function.get(), &error));
-	CCV_NNC_MFA_CHECK_ERROR(error);
-	auto output = new PipelineValue<MoERoutingKernel> { iterator->second.get(), pipeline };
+	auto make_pipeline = [&](const char* const name) {
+		NS::Error* error = nil;
+		auto function = NS::TransferPtr(iterator->second->library->newFunction(NS::String::string(name, NS::UTF8StringEncoding), constants.get(), &error));
+		CCV_NNC_MFA_CHECK_ERROR(error);
+		auto pipeline = NS::TransferPtr(device->newComputePipelineState(function.get(), &error));
+		CCV_NNC_MFA_CHECK_ERROR(error);
+		return pipeline;
+	};
+	auto output = new PipelineValue<MoERoutingKernel> { iterator->second.get(), make_pipeline(tokenCount == 0 ? "moe_routing_select" : tokenCount > 1 ? "moe_routing_tn" : "moe_routing_t1") };
+	// Many tokens select, sort, then gather.
+	if (tokenCount == 0)
+	{
+		output->second = make_pipeline("moe_routing_sort");
+		output->third = make_pipeline("moe_routing_gather");
+	}
 	return std::make_pair(kernel_descriptor, output);
 }
