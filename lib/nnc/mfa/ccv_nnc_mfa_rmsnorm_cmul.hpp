@@ -10,6 +10,8 @@ typedef struct {
 	uint32_t column_count;
 	uint32_t broadcast_ratio;
 	uint32_t elementwise_affine;
+	// Elements between the source's groups of broadcast_ratio rows, each group packed.
+	uint32_t source_group_stride;
 } ccv_nnc_mfa_rmsnorm_cmul_params_t;
 
 #ifdef __cplusplus

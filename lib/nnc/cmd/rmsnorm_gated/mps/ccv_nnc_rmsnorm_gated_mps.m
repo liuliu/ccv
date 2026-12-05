@@ -58,8 +58,43 @@ static int _ccv_nnc_rmsnorm_gated_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hi
 		if (use_mfa && (!elementwise_affine || cmd.info.rmsnorm_gated.count != 1 || cmd.info.rmsnorm_gated.axis[0] != a_nd - 1 || ccv_nnc_tensor_count(scale->info) != column_count))
 			use_mfa = false;
 
-		if (use_mfa && (!CCV_IS_TENSOR_CONTIGUOUS(a) || !CCV_IS_TENSOR_CONTIGUOUS(gate) || !CCV_IS_TENSOR_CONTIGUOUS(scale) || !CCV_IS_TENSOR_CONTIGUOUS(b)))
+		if (use_mfa && (!CCV_IS_TENSOR_CONTIGUOUS(a) || !CCV_IS_TENSOR_CONTIGUOUS(scale) || !CCV_IS_TENSOR_CONTIGUOUS(b)))
 			use_mfa = false;
+		// The gate may be rows of a wider tensor: groups of packed rows, evenly apart, as the
+		// [tokens, heads, head dim] view of each token's projection. A packed gate is groups of one
+		// row, so the kernel does not depend on the row count.
+		uint32_t gate_group_rows = 1;
+		uint32_t gate_group_stride = column_count;
+		if (use_mfa && !CCV_IS_TENSOR_CONTIGUOUS(gate))
+		{
+			const int gate_nd = ccv_nnc_tensor_nd(gate->info.dim);
+			if (gate_nd < 2 || (column_count > 1 && gate->stride[gate_nd - 1] != 1)) {
+				use_mfa = false;
+			} else {
+				const int group_axis = gate_nd == 2 ? 0 : gate_nd - 3;
+				const uint32_t group_rows = gate_nd == 2 ? 1 : gate->info.dim[gate_nd - 2];
+				if (group_rows > 1 && gate->stride[gate_nd - 2] != column_count)
+					use_mfa = false;
+				int has_stride = 0;
+				int64_t expected_stride = 0;
+				for (i = group_axis; use_mfa && i >= 0; i--)
+				{
+					if (gate->info.dim[i] == 1)
+						continue;
+					if (!has_stride)
+					{
+						gate_group_rows = group_rows;
+						gate_group_stride = gate->stride[i];
+						expected_stride = (int64_t)gate->stride[i] * gate->info.dim[i];
+						has_stride = 1;
+					} else if (gate->stride[i] != expected_stride) {
+						use_mfa = false;
+					} else {
+						expected_stride *= gate->info.dim[i];
+					}
+				}
+			}
+		}
 
 		if (use_mfa) {
 			ccv_nnc_mfa_rmsnorm_gated_params_t params = {
@@ -69,7 +104,9 @@ static int _ccv_nnc_rmsnorm_gated_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hi
 				.scale_data_type = (uint64_t)scale_data_type,
 				.row_count = (uint32_t)row_count,
 				.column_count = (uint32_t)column_count,
-				.sigmoid_gate = (uint8_t)(cmd.info.rmsnorm_gated.sigmoid_gate != 0)
+				.sigmoid_gate = (uint8_t)(cmd.info.rmsnorm_gated.sigmoid_gate != 0),
+				.gate_group_rows = gate_group_rows,
+				.gate_group_stride = gate_group_stride,
 			};
 			ccv_nnc_mfa_prepare_rmsnorm_gated(context, params);
 

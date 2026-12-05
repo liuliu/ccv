@@ -33,6 +33,7 @@ static RMSNormCmulDescriptor _ccv_nnc_mfa_rmsnorm_cmul_descriptor(const ccv_nnc_
 		.broadcastRatio = params.broadcast_ratio,
 		.rowsPerThreadgroup = _ccv_nnc_mfa_rmsnorm_cmul_rows_per_threadgroup(params),
 		.elementwiseAffine = params.elementwise_affine != 0,
+		.sourceGroupStride = params.source_group_stride,
 	};
 }
 
@@ -46,6 +47,7 @@ void ccv_nnc_mfa_encode_rmsnorm_cmul(ccv_nnc_mfa_context_t* context, ccv_nnc_mfa
 {
 	CCV_NNC_MFA_PRECONDITION(params.row_count > 0 && params.column_count > 0 && params.column_count <= 512 && params.column_count % 2 == 0 && params.broadcast_ratio > 0);
 	CCV_NNC_MFA_PRECONDITION(params.row_count % params.broadcast_ratio == 0);
+	CCV_NNC_MFA_PRECONDITION(params.source_group_stride % 2 == 0 && params.source_group_stride >= params.broadcast_ratio * params.column_count);
 	CCV_NNC_MFA_PRECONDITION(tensors[0] && tensors[1] && tensors[2] && tensors[3] && !tensors[4]);
 	auto pool = NS::AutoreleasePool::alloc()->init();
 	auto pipelineValue = context->kernel_cache.findKernel<RMSNormCmulKernel, RMSNormCmulDescriptor, RMSNormCmulKernelDescriptor>(_ccv_nnc_mfa_rmsnorm_cmul_descriptor(params), context->device.get(), DeviceProperties());

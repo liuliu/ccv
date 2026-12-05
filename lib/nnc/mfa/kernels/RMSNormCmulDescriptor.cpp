@@ -10,7 +10,7 @@ bool RMSNormCmulKernelDescriptor::operator==(const RMSNormCmulKernelDescriptor& 
 
 bool RMSNormCmulDescriptor::operator==(const RMSNormCmulDescriptor& rhs) const
 {
-	return epsilon == rhs.epsilon && aPrecision == rhs.aPrecision && rotationPrecision == rhs.rotationPrecision && scalePrecision == rhs.scalePrecision && columnCount == rhs.columnCount && broadcastRatio == rhs.broadcastRatio && rowsPerThreadgroup == rhs.rowsPerThreadgroup && elementwiseAffine == rhs.elementwiseAffine;
+	return epsilon == rhs.epsilon && aPrecision == rhs.aPrecision && rotationPrecision == rhs.rotationPrecision && scalePrecision == rhs.scalePrecision && columnCount == rhs.columnCount && broadcastRatio == rhs.broadcastRatio && rowsPerThreadgroup == rhs.rowsPerThreadgroup && elementwiseAffine == rhs.elementwiseAffine && sourceGroupStride == rhs.sourceGroupStride;
 }
 
 std::size_t std::hash<RMSNormCmulKernelDescriptor>::operator()(const RMSNormCmulKernelDescriptor& value) const noexcept
@@ -29,7 +29,7 @@ std::size_t std::hash<RMSNormCmulDescriptor>::operator()(const RMSNormCmulDescri
 	seed = combine_64(seed, pack_64(simd::uint2 { (unsigned int)value.aPrecision.value, (unsigned int)value.rotationPrecision.value }));
 	seed = combine_64(seed, pack_64(simd::uint2 { (unsigned int)value.scalePrecision.value, (unsigned int)value.elementwiseAffine }));
 	seed = combine_64(seed, pack_64(simd::uint2 { value.columnCount, value.broadcastRatio }));
-	seed = combine_32(seed, value.rowsPerThreadgroup);
+	seed = combine_64(seed, pack_64(simd::uint2 { value.rowsPerThreadgroup, value.sourceGroupStride }));
 	seed = combine_32(seed, uint32_t(std::hash<float>{}(value.epsilon)));
 	return seed;
 }
@@ -59,6 +59,9 @@ std::pair<RMSNormCmulKernelDescriptor, PipelineValue<RMSNormCmulKernel>*> RMSNor
 	constants->setConstantValue(&broadcastRatio, MTL::DataTypeUInt, NS::UInteger(1));
 	constants->setConstantValue(&epsilon, MTL::DataTypeFloat, NS::UInteger(2));
 	constants->setConstantValue(&rowsPerThreadgroup, MTL::DataTypeUInt, NS::UInteger(3));
+	// In pairs, as the kernel reads them.
+	const uint32_t sourceGroupPairStride = sourceGroupStride / 2;
+	constants->setConstantValue(&sourceGroupPairStride, MTL::DataTypeUInt, NS::UInteger(4));
 	NS::Error* error = nil;
 	auto function = NS::TransferPtr(kernel->library->newFunction(NS::String::string("rmsnorm_cmul", NS::UTF8StringEncoding), constants.get(), &error));
 	CCV_NNC_MFA_CHECK_ERROR(error);

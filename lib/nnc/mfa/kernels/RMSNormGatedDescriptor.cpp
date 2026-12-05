@@ -3,40 +3,43 @@
 #include "../ccv_nnc_mfa_error.hpp"
 #include "../ccv_nnc_mfa_hash.hpp"
 
-static bool _rmsnorm_gated_descriptor_equals(const float epsilon, const GEMMOperandPrecision a_precision, const GEMMOperandPrecision gate_precision, const GEMMOperandPrecision scale_precision, const uint32_t column_count, const bool sigmoid_gate, const float rhs_epsilon, const GEMMOperandPrecision rhs_a_precision, const GEMMOperandPrecision rhs_gate_precision, const GEMMOperandPrecision rhs_scale_precision, const uint32_t rhs_column_count, const bool rhs_sigmoid_gate)
+static bool _rmsnorm_gated_descriptor_equals(const float epsilon, const GEMMOperandPrecision a_precision, const GEMMOperandPrecision gate_precision, const GEMMOperandPrecision scale_precision, const uint32_t column_count, const bool sigmoid_gate, const uint32_t gate_group_rows, const uint32_t gate_group_stride, const float rhs_epsilon, const GEMMOperandPrecision rhs_a_precision, const GEMMOperandPrecision rhs_gate_precision, const GEMMOperandPrecision rhs_scale_precision, const uint32_t rhs_column_count, const bool rhs_sigmoid_gate, const uint32_t rhs_gate_group_rows, const uint32_t rhs_gate_group_stride)
 {
   return epsilon == rhs_epsilon &&
     a_precision == rhs_a_precision &&
     gate_precision == rhs_gate_precision &&
     scale_precision == rhs_scale_precision &&
     column_count == rhs_column_count &&
-    sigmoid_gate == rhs_sigmoid_gate;
+    sigmoid_gate == rhs_sigmoid_gate &&
+    gate_group_rows == rhs_gate_group_rows &&
+    gate_group_stride == rhs_gate_group_stride;
 }
 
 bool RMSNormGatedKernelDescriptor::operator==(const RMSNormGatedKernelDescriptor& rhs) const {
-  return _rmsnorm_gated_descriptor_equals(epsilon, aPrecision, gatePrecision, scalePrecision, columnCount, sigmoidGate, rhs.epsilon, rhs.aPrecision, rhs.gatePrecision, rhs.scalePrecision, rhs.columnCount, rhs.sigmoidGate);
+  return _rmsnorm_gated_descriptor_equals(epsilon, aPrecision, gatePrecision, scalePrecision, columnCount, sigmoidGate, gateGroupRows, gateGroupStride, rhs.epsilon, rhs.aPrecision, rhs.gatePrecision, rhs.scalePrecision, rhs.columnCount, rhs.sigmoidGate, rhs.gateGroupRows, rhs.gateGroupStride);
 }
 
 bool RMSNormGatedDescriptor::operator==(const RMSNormGatedDescriptor& rhs) const {
-  return _rmsnorm_gated_descriptor_equals(epsilon, aPrecision, gatePrecision, scalePrecision, columnCount, sigmoidGate, rhs.epsilon, rhs.aPrecision, rhs.gatePrecision, rhs.scalePrecision, rhs.columnCount, rhs.sigmoidGate);
+  return _rmsnorm_gated_descriptor_equals(epsilon, aPrecision, gatePrecision, scalePrecision, columnCount, sigmoidGate, gateGroupRows, gateGroupStride, rhs.epsilon, rhs.aPrecision, rhs.gatePrecision, rhs.scalePrecision, rhs.columnCount, rhs.sigmoidGate, rhs.gateGroupRows, rhs.gateGroupStride);
 }
 
-static std::size_t _rmsnorm_gated_descriptor_hash(const float epsilon, const GEMMOperandPrecision a_precision, const GEMMOperandPrecision gate_precision, const GEMMOperandPrecision scale_precision, const uint32_t column_count, const bool sigmoid_gate) noexcept {
+static std::size_t _rmsnorm_gated_descriptor_hash(const float epsilon, const GEMMOperandPrecision a_precision, const GEMMOperandPrecision gate_precision, const GEMMOperandPrecision scale_precision, const uint32_t column_count, const bool sigmoid_gate, const uint32_t gate_group_rows, const uint32_t gate_group_stride) noexcept {
   using namespace ccv::nnc::mfa::hash;
   std::size_t seed = 0;
   seed = combine_64(seed, pack_64(simd::uint2 { (unsigned int)a_precision.value, (unsigned int)gate_precision.value }));
   seed = combine_64(seed, pack_64(simd::uint2 { (unsigned int)scale_precision.value, column_count }));
   seed = combine_32(seed, *reinterpret_cast<const uint32_t*>(&epsilon));
   seed = combine_32(seed, sigmoid_gate ? 1 : 0);
+  seed = combine_64(seed, pack_64(simd::uint2 { gate_group_rows, gate_group_stride }));
   return seed;
 }
 
 std::size_t std::hash<RMSNormGatedKernelDescriptor>::operator()(const RMSNormGatedKernelDescriptor& hash) const noexcept {
-  return _rmsnorm_gated_descriptor_hash(hash.epsilon, hash.aPrecision, hash.gatePrecision, hash.scalePrecision, hash.columnCount, hash.sigmoidGate);
+  return _rmsnorm_gated_descriptor_hash(hash.epsilon, hash.aPrecision, hash.gatePrecision, hash.scalePrecision, hash.columnCount, hash.sigmoidGate, hash.gateGroupRows, hash.gateGroupStride);
 }
 
 std::size_t std::hash<RMSNormGatedDescriptor>::operator()(const RMSNormGatedDescriptor& hash) const noexcept {
-  return _rmsnorm_gated_descriptor_hash(hash.epsilon, hash.aPrecision, hash.gatePrecision, hash.scalePrecision, hash.columnCount, hash.sigmoidGate);
+  return _rmsnorm_gated_descriptor_hash(hash.epsilon, hash.aPrecision, hash.gatePrecision, hash.scalePrecision, hash.columnCount, hash.sigmoidGate, hash.gateGroupRows, hash.gateGroupStride);
 }
 
 std::pair<RMSNormGatedKernelDescriptor, PipelineValue<RMSNormGatedKernel>*> RMSNormGatedDescriptor::findKernel(MTL::Device* const device, const DeviceProperties& dprops, NS::Array* const binaryArchivesToRead, MTL::BinaryArchive* const binaryArchiveToWrite, const std::string& pathToWrite, std::unordered_map<RMSNormGatedKernelDescriptor, std::unique_ptr<RMSNormGatedKernel>>* const libraryCache) const noexcept {
@@ -52,6 +55,8 @@ std::pair<RMSNormGatedKernelDescriptor, PipelineValue<RMSNormGatedKernel>*> RMSN
     .scalePrecision = scalePrecision,
     .columnCount = columnCount,
     .sigmoidGate = sigmoidGate,
+    .gateGroupRows = gateGroupRows,
+    .gateGroupStride = gateGroupStride,
   };
 
   auto createKernel =

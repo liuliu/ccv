@@ -26,6 +26,10 @@ struct RMSNormGatedKernel {
 
   bool sigmoidGate;
 
+  uint32_t gateGroupRows;
+
+  uint32_t gateGroupStride;
+
   RMSNormGatedKernel(RMSNormGatedKernelDescriptor descriptor, MTL::Device* const device);
 
 private:

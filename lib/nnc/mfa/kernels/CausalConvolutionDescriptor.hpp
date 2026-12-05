@@ -37,6 +37,8 @@ struct CausalConvolutionDescriptor {
   uint32_t kernelSize;
   uint32_t nextRows;
   uint32_t dynamicWeightGroups;
+  // Elements between rows of x.
+  uint32_t xStride;
 
   bool operator==(const CausalConvolutionDescriptor& rhs) const;
   std::pair<CausalConvolutionKernelDescriptor, PipelineValue<CausalConvolutionKernel>*> findKernel(MTL::Device* const device, const DeviceProperties& dprops, NS::Array* const binaryArchivesToRead, MTL::BinaryArchive* const binaryArchiveToWrite, const std::string& pathToWrite, std::unordered_map<CausalConvolutionKernelDescriptor, std::unique_ptr<CausalConvolutionKernel>>* const libraryCache) const noexcept;

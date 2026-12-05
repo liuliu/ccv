@@ -14,8 +14,34 @@ static int _ccv_nnc_causal_convolution_forw(const ccv_nnc_cmd_t cmd, const ccv_n
 	if (datatype != CCV_32F && datatype != CCV_16F && datatype != CCV_16BF)
 		return CCV_NNC_EXEC_INVALID;
 	for (i = 0; i < input_size; i++)
-		if (!inputs[i] || inputs[i]->info.datatype != datatype || !CCV_IS_TENSOR_CONTIGUOUS(inputs[i]))
+		if (!inputs[i] || inputs[i]->info.datatype != datatype || (i > 0 && !CCV_IS_TENSOR_CONTIGUOUS(inputs[i])))
 			return CCV_NNC_EXEC_INVALID;
+	// x may be rows of a wider tensor: packed within a row, rows evenly apart.
+	const ccv_nnc_tensor_view_t* const x = (const ccv_nnc_tensor_view_t*)inputs[0];
+	const int x_nd = ccv_nnc_tensor_nd(x->info.dim);
+	uint32_t x_stride = x->info.dim[x_nd - 1];
+	if (!CCV_IS_TENSOR_CONTIGUOUS(x))
+	{
+		if (x_nd < 2 || (x->info.dim[x_nd - 1] > 1 && x->stride[x_nd - 1] != 1))
+			return CCV_NNC_EXEC_INVALID;
+		int has_stride = 0;
+		int64_t expected_stride = 0;
+		for (i = x_nd - 2; i >= 0; i--)
+		{
+			if (x->info.dim[i] == 1)
+				continue;
+			if (!has_stride)
+			{
+				x_stride = x->stride[i];
+				expected_stride = (int64_t)x->stride[i] * x->info.dim[i];
+				has_stride = 1;
+			} else if (x->stride[i] != expected_stride) {
+				return CCV_NNC_EXEC_INVALID;
+			} else {
+				expected_stride *= x->info.dim[i];
+			}
+		}
+	}
 	for (i = 0; i < 2; i++)
 		if (!outputs[i] || outputs[i]->info.datatype != datatype || !CCV_IS_TENSOR_CONTIGUOUS(outputs[i]))
 			return CCV_NNC_EXEC_INVALID;
@@ -59,7 +85,9 @@ static int _ccv_nnc_causal_convolution_forw(const ccv_nnc_cmd_t cmd, const ccv_n
 			const off_t output_begin = outputs[i]->dataof;
 			const off_t output_end = output_begin + (off_t)(ccv_nnc_tensor_count(outputs[i]->info) * element_size);
 			const off_t input_begin = inputs[j]->dataof;
-			const off_t input_end = input_begin + (off_t)(ccv_nnc_tensor_count(inputs[j]->info) * element_size);
+			// x's rows span x_stride elements but the last.
+			const size_t input_count = j == 0 ? (ccv_nnc_tensor_count(inputs[0]->info) / channels - 1) * x_stride + channels : ccv_nnc_tensor_count(inputs[j]->info);
+			const off_t input_end = input_begin + (off_t)(input_count * element_size);
 			if (output_begin < input_end && input_begin < output_end)
 				return CCV_NNC_EXEC_INVALID;
 		}
@@ -76,6 +104,7 @@ static int _ccv_nnc_causal_convolution_forw(const ccv_nnc_cmd_t cmd, const ccv_n
 			.next_rows = rows,
 			.silu = cmd.info.causal_convolution.silu != 0,
 			.dynamic_weight_groups = groups,
+			.x_stride = x_stride,
 		};
 		// x, the previous rows, the weights, y, the next rows and the dynamic weights, if any.
 		mtl_buffer_t* tensors[7] = {};

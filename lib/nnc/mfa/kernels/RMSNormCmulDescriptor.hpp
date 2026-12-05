@@ -33,6 +33,8 @@ struct RMSNormCmulDescriptor {
 	uint32_t broadcastRatio;
 	uint32_t rowsPerThreadgroup;
 	bool elementwiseAffine;
+	// Elements between the source's groups of broadcastRatio rows, each group packed.
+	uint32_t sourceGroupStride;
 
 	bool operator==(const RMSNormCmulDescriptor& rhs) const;
 	std::pair<RMSNormCmulKernelDescriptor, PipelineValue<RMSNormCmulKernel>*> findKernel(MTL::Device* const device, const DeviceProperties& dprops, NS::Array* const binaryArchivesToRead, MTL::BinaryArchive* const binaryArchiveToWrite, const std::string& pathToWrite, std::unordered_map<RMSNormCmulKernelDescriptor, std::unique_ptr<RMSNormCmulKernel>>* const libraryCache) const noexcept;

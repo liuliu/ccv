@@ -167,6 +167,81 @@ TEST_CASE("causal convolution prefills a chunk")
 	_causal_convolution_case(__case_name__, __case_result__, 1, 2, 300, 2, 0, 0, CCV_32F, 0);
 }
 
+// x as columns [offset, offset + C) of each row of a [B, T, W] tensor whose other columns would
+// change the result, against x packed.
+static void _causal_convolution_strided_case(char* __case_name__, int* __case_result__, const int B, const int T, const int C, const int K, const int W, const int offset)
+{
+	const int rows = K - 1;
+	ccv_nnc_tensor_t* const hwide = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(16F, B, T, W), 0);
+	ccv_nnc_tensor_t* const hx = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(16F, B, T, C), 0);
+	ccv_nnc_tensor_t* const hprev = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(16F, B, K - 1, C), 0);
+	ccv_nnc_tensor_t* const hw = ccv_nnc_tensor_new(0, CPU_TENSOR_NCHW(16F, C, 1, K, 1), 0);
+	int i, j;
+	for (i = 0; i < B * T; i++)
+		for (j = 0; j < W; j++)
+		{
+			float value = j >= offset && j < offset + C ? _causal_convolution_value(i * C + j - offset, 13, 31, 0.12f) : 7;
+			ccv_float_to_half_precision(&value, (uint16_t*)hwide->data.f16 + (size_t)i * W + j, 1);
+			if (j >= offset && j < offset + C)
+				ccv_float_to_half_precision(&value, (uint16_t*)hx->data.f16 + (size_t)i * C + j - offset, 1);
+		}
+	for (i = 0; i < B * (K - 1) * C; i++)
+	{
+		const float value = _causal_convolution_value(i, 7, 23, 0.2f);
+		ccv_float_to_half_precision(&value, (uint16_t*)hprev->data.f16 + i, 1);
+	}
+	for (i = 0; i < C * K; i++)
+	{
+		const float value = _causal_convolution_value(i, 5, 11, 0.1f);
+		ccv_float_to_half_precision(&value, (uint16_t*)hw->data.f16 + i, 1);
+	}
+	ccv_nnc_tensor_t* const wide = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 16F, B, T, W), 0);
+	ccv_nnc_tensor_t* const x = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 16F, B, T, C), 0);
+	ccv_nnc_tensor_t* const prev = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 16F, B, K - 1, C), 0);
+	ccv_nnc_tensor_t* const w = ccv_nnc_tensor_new(0, GPU_TENSOR_NCHW(000, 16F, C, 1, K, 1), 0);
+	ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(hwide, hx, hprev, hw), TENSOR_LIST(wide, x, prev, w), 0);
+	int ofs[CCV_NNC_MAX_DIM_ALLOC] = {0, 0, offset};
+	int stride[CCV_NNC_MAX_DIM_ALLOC] = {T * W, W, 1};
+	ccv_nnc_tensor_view_t* const strided_x = ccv_nnc_tensor_view_new(wide, GPU_TENSOR_NHWC(000, 16F, B, T, C), ofs, stride);
+	ccv_nnc_tensor_t* outputs[2][2];
+	ccv_nnc_tensor_t* host_outputs[2][2];
+	for (i = 0; i < 2; i++)
+	{
+		outputs[i][0] = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 16F, B, T, C), 0);
+		outputs[i][1] = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 16F, B, rows, C), 0);
+		host_outputs[i][0] = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(16F, B, T, C), 0);
+		host_outputs[i][1] = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(16F, B, rows, C), 0);
+		REQUIRE_EQ(ccv_nnc_cmd_exec(CMD_CAUSAL_CONVOLUTION_FORWARD(1, 0), ccv_nnc_no_hint, 0, TENSOR_LIST(i ? (ccv_nnc_tensor_t*)strided_x : x, prev, w), TENSOR_LIST(outputs[i][0], outputs[i][1]), 0), CCV_NNC_EXEC_SUCCESS, "GPU causal convolution should execute (strided %d)", i);
+		ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(outputs[i][0], outputs[i][1]), TENSOR_LIST(host_outputs[i][0], host_outputs[i][1]), 0);
+	}
+	REQUIRE(memcmp(host_outputs[0][0]->data.u8, host_outputs[1][0]->data.u8, sizeof(uint16_t) * B * T * C) == 0, "strided x should give the same output (T %d, offset %d)", T, offset);
+	REQUIRE(memcmp(host_outputs[0][1]->data.u8, host_outputs[1][1]->data.u8, sizeof(uint16_t) * B * rows * C) == 0, "strided x should give the same next rows (T %d, offset %d)", T, offset);
+	for (i = 0; i < 2; i++)
+		for (j = 0; j < 2; j++)
+		{
+			ccv_nnc_tensor_free(outputs[i][j]);
+			ccv_nnc_tensor_free(host_outputs[i][j]);
+		}
+	ccv_nnc_tensor_view_free(strided_x);
+	ccv_nnc_tensor_free(wide);
+	ccv_nnc_tensor_free(x);
+	ccv_nnc_tensor_free(prev);
+	ccv_nnc_tensor_free(w);
+	ccv_nnc_tensor_free(hwide);
+	ccv_nnc_tensor_free(hx);
+	ccv_nnc_tensor_free(hprev);
+	ccv_nnc_tensor_free(hw);
+}
+
+TEST_CASE("causal convolution reads x as columns of wider rows on the GPU")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_CAUSAL_CONVOLUTION_FORWARD, CCV_NNC_BACKEND_MPS));
+	// Qwen4's DeltaNet: qkv leads each row of the merged projection.
+	_causal_convolution_strided_case(__case_name__, __case_result__, 1, 37, 8192, 4, 12352, 0);
+	_causal_convolution_strided_case(__case_name__, __case_result__, 1, 1, 8192, 4, 12352, 0);
+	_causal_convolution_strided_case(__case_name__, __case_result__, 2, 5, 300, 3, 420, 64);
+}
+
 TEST_CASE("causal convolution adds per-token dynamic weights to each channel group")
 {
 	// Eight heads of 128 channels, as the key and value convolutions of a full-attention layer.

@@ -180,6 +180,34 @@ static int _ccv_nnc_rmsnorm_cmul_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hin
 	assert(column_count > 0 && column_count % 2 == 0);
 	const size_t row_count = ccv_nnc_tensor_count(a->info) / column_count;
 	const int broadcast_ratio = _ccv_nnc_rmsnorm_cmul_broadcast_ratio(a, rotation);
+	// The source may be rows of a wider tensor: groups of broadcast_ratio packed rows, as the heads of
+	// each token's projection, evenly apart.
+	int source_group_stride = broadcast_ratio * column_count;
+	int source_strided = 1;
+	if (!CCV_IS_TENSOR_CONTIGUOUS(a))
+	{
+		// The axis above the groups.
+		const int group_axis = broadcast_ratio > 1 ? a_nd - 3 : a_nd - 2;
+		source_strided = a->stride[a_nd - 1] == 1 && group_axis >= 0 && (broadcast_ratio == 1 || a->stride[a_nd - 2] == column_count);
+		int has_stride = 0;
+		int64_t expected_stride = 0;
+		for (i = group_axis; source_strided && i >= 0; i--)
+		{
+			if (a->info.dim[i] == 1)
+				continue;
+			if (!has_stride)
+			{
+				source_group_stride = a->stride[i];
+				source_strided = source_group_stride % 2 == 0;
+				expected_stride = (int64_t)a->stride[i] * a->info.dim[i];
+				has_stride = 1;
+			} else if (a->stride[i] != expected_stride) {
+				source_strided = 0;
+			} else {
+				expected_stride *= a->info.dim[i];
+			}
+		}
+	}
 	@autoreleasepool {
 		ccv_nnc_mfa_context_t* const context = ccv_nnc_default_mfa_context();
 		const int a_data_type = _ccv_nnc_rmsnorm_cmul_mfa_datatype(a->info.datatype);
@@ -189,7 +217,7 @@ static int _ccv_nnc_rmsnorm_cmul_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hin
 			a_data_type >= 0 && rotation_data_type >= 0 && scale_data_type >= 0 && row_count <= UINT32_MAX &&
 			cmd.info.rmsnorm_cmul.axis[0] == a_nd - 1 && column_count <= 512 && broadcast_ratio > 0 &&
 			(!scale || ccv_nnc_tensor_count(scale->info) == column_count) &&
-			CCV_IS_TENSOR_CONTIGUOUS(a) && CCV_IS_TENSOR_CONTIGUOUS(rotation) && (!scale || CCV_IS_TENSOR_CONTIGUOUS(scale)) && CCV_IS_TENSOR_CONTIGUOUS(b);
+			source_strided && CCV_IS_TENSOR_CONTIGUOUS(rotation) && (!scale || CCV_IS_TENSOR_CONTIGUOUS(scale)) && CCV_IS_TENSOR_CONTIGUOUS(b);
 		if (!use_mfa)
 			return _ccv_nnc_rmsnorm_cmul_fallback(cmd, hint, flags, a, rotation, scale, b, stream_context);
 		const ccv_nnc_mfa_rmsnorm_cmul_params_t params = {
@@ -201,6 +229,7 @@ static int _ccv_nnc_rmsnorm_cmul_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hin
 			.column_count = (uint32_t)column_count,
 			.broadcast_ratio = (uint32_t)broadcast_ratio,
 			.elementwise_affine = (uint32_t)elementwise_affine,
+			.source_group_stride = (uint32_t)source_group_stride,
 		};
 		ccv_nnc_mfa_prepare_rmsnorm_cmul(context, params);
 		mtl_command_batch_t* const command_batch = ccv_nnc_stream_context_start_command_batch(stream_context);

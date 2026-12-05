@@ -24,6 +24,8 @@ RMSNormGatedKernel::RMSNormGatedKernel(RMSNormGatedKernelDescriptor descriptor, 
   scalePrecision = descriptor.scalePrecision;
   columnCount = descriptor.columnCount;
   sigmoidGate = descriptor.sigmoidGate;
+  gateGroupRows = descriptor.gateGroupRows;
+  gateGroupStride = descriptor.gateGroupStride;
 
   threadgroupMemoryAllocation = createThreadgroupMemoryAllocation();
   groupSize = MTL::Size(columnCount <= 384 ? 128 : 256, 1, 1);
@@ -64,16 +66,16 @@ kernel void rmsnorm_gated(
   ushort simd_lane [[thread_index_in_simdgroup]],
   uint lid [[thread_index_in_threadgroup]]
 ) {
-  source += tgid.x * column_count;
-  gate += tgid.x * column_count;
-  destination += tgid.x * column_count;
+  source += tgid.x * ColumnCount;
+  gate += (tgid.x / GateGroupRows) * GateGroupStride + (tgid.x % GateGroupRows) * ColumnCount;
+  destination += tgid.x * ColumnCount;
 
   float variance = 0;
-  for (uint i = lid; i < column_count; i += threadgroup_size) {
+  for (uint i = lid; i < ColumnCount; i += ThreadgroupSize) {
     const float x = float(source[i]);
     variance += x * x;
   }
-  threadgroup float partials[threadgroup_size / 32];
+  threadgroup float partials[ThreadgroupSize / 32];
   const float simd_variance = simd_sum(variance);
   if (simd_lane == 0) {
     partials[sidx] = simd_variance;
@@ -81,23 +83,23 @@ kernel void rmsnorm_gated(
 
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sidx == 0) {
-    variance = simd_lane < (threadgroup_size / 32) ? partials[simd_lane] : 0;
+    variance = simd_lane < (ThreadgroupSize / 32) ? partials[simd_lane] : 0;
     variance = quad_sum(variance);
-    if (threadgroup_size >= 256) {
+    if (ThreadgroupSize >= 256) {
       variance += simd_shuffle_xor(variance, 4);
     }
     if (simd_lane == 0) {
-      partials[0] = rsqrt(variance / float(column_count) + epsilon);
+      partials[0] = rsqrt(variance / float(ColumnCount) + Epsilon);
     }
   }
 
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const float inv_std = partials[0];
 
-  for (uint i = lid; i < column_count; i += threadgroup_size) {
+  for (uint i = lid; i < ColumnCount; i += ThreadgroupSize) {
     const float x = float(source[i]);
     const float z = float(gate[i]);
-    const float gated = sigmoid_gate ? stable_sigmoid(z) : z * stable_sigmoid(z);
+    const float gated = SigmoidGate ? stable_sigmoid(z) : z * stable_sigmoid(z);
     const float result = x * inv_std * float(scale[i]) * gated;
     destination[i] = realA(result);
   }
@@ -132,17 +134,24 @@ std::string RMSNormGatedKernel::createConstants() const noexcept {
     defines += "typedef half realScale;";
   }
   defines += "\n";
-  defines += "constant uint column_count = ";
+  defines += "constant uint ColumnCount = ";
   defines += std::to_string(columnCount) + ";";
   defines += "\n";
-  defines += "constant float epsilon = ";
+  defines += "constant float Epsilon = ";
   defines += high_precision_to_string(epsilon) + ";";
   defines += "\n";
-  defines += "constant bool sigmoid_gate = ";
+  defines += "constant bool SigmoidGate = ";
   defines += sigmoidGate ? "true;" : "false;";
   defines += "\n";
-  defines += "constant ushort threadgroup_size = ";
+  defines += "constant ushort ThreadgroupSize = ";
   defines += std::to_string(groupSize.width) + ";";
+  defines += "\n";
+  // The gate's rows come in groups of GateGroupRows packed rows, GateGroupStride elements apart.
+  defines += "constant uint GateGroupRows = ";
+  defines += std::to_string(gateGroupRows) + ";";
+  defines += "\n";
+  defines += "constant uint GateGroupStride = ";
+  defines += std::to_string(gateGroupStride) + ";";
   defines += "\n";
   return defines;
 }

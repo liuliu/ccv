@@ -18,6 +18,7 @@ void ccv_nnc_mfa_encode_causal_convolution(ccv_nnc_mfa_context_t* context, ccv_n
   descriptor.kernelSize = params.kernel_size;
   descriptor.nextRows = params.next_rows;
   descriptor.dynamicWeightGroups = params.dynamic_weight_groups;
+  descriptor.xStride = params.x_stride;
   auto pool = NS::AutoreleasePool::alloc()->init();
   auto pipelineValue = context->kernel_cache.findKernel<CausalConvolutionKernel, CausalConvolutionDescriptor, CausalConvolutionKernelDescriptor>(descriptor, context->device.get(), DeviceProperties());
   pool->drain();

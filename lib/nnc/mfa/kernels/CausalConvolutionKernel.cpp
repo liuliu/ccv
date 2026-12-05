@@ -31,9 +31,9 @@ std::string CausalConvolutionKernel::createSource() const noexcept {
 #include <metal_stdlib>
 using namespace metal;
 
-// The context of batch b is its K - 1 previous rows followed by its T rows of x.
+// The context of batch b is its K - 1 previous rows followed by its T rows of x, XStride apart.
 inline float context_value(device const real* x, device const real* previous, uint b, uint r, uint c, uint T) {
-  return r < K - 1 ? float(previous[(b * (K - 1) + r) * C + c]) : float(x[(b * T + r - (K - 1)) * C + c]);
+  return r < K - 1 ? float(previous[(b * (K - 1) + r) * C + c]) : float(x[(b * T + r - (K - 1)) * XStride + c]);
 }
 
 kernel void causal_convolution(
@@ -56,7 +56,7 @@ kernel void causal_convolution(
     float sum = 0;
 {{DYNAMIC_OFFSET}}    for (uint j = 0; j < K; j++)
       sum += {{WEIGHT}} * context_value(x, previous, b, row + j, c, T);
-    if (silu)
+    if (Silu)
       sum = precise::divide(sum, 1.0f + precise::exp(-sum));
     y[(b * T + row) * C + c] = real(sum);
   } else {
@@ -71,10 +71,11 @@ kernel void causal_convolution(
 
 std::string CausalConvolutionKernel::createConstants() const noexcept {
   std::string defines = "typedef " + memoryPrecision.name() + " real;\n";
-  defines += silu ? "constant bool silu = true;\n" : "constant bool silu = false;\n";
+  defines += silu ? "constant bool Silu = true;\n" : "constant bool Silu = false;\n";
   defines += "constant uint C [[function_constant(0)]];\n";
   defines += "constant uint K [[function_constant(1)]];\n";
   defines += "constant uint R [[function_constant(2)]];\n";
+  defines += "constant uint XStride [[function_constant(4)]];\n";
   if (dynamicWeights)
     defines += "constant uint G [[function_constant(3)]];\n";
   return defines;

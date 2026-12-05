@@ -9,6 +9,9 @@ typedef struct {
   uint32_t row_count;
   uint32_t column_count;
   uint8_t sigmoid_gate;
+  // The gate's rows come in groups of gate_group_rows packed rows, gate_group_stride elements apart.
+  uint32_t gate_group_rows;
+  uint32_t gate_group_stride;
 } ccv_nnc_mfa_rmsnorm_gated_params_t;
 
 #ifdef __cplusplus

@@ -102,6 +102,83 @@ TEST_CASE("gpu rmsnorm gated matches CPU across precision, axes, views and in-pl
 			}
 }
 
+// The gate as heads of each row of a [T, W] tensor, columns [offset, offset + heads * D), whose
+// other columns would change the result, against the gate packed; heads == 0 reads it as [T, D].
+static void _rmsnorm_gated_strided_gate_case(char* __case_name__, int* __case_result__, const int T, const int heads, const int D, const int W, const int offset)
+{
+	const int rows = T * (heads ? heads : 1);
+	ccv_nnc_tensor_t* const ha = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(16F, rows, D), 0);
+	ccv_nnc_tensor_t* const hgate = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(16F, rows, D), 0);
+	ccv_nnc_tensor_t* const hwide = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(16F, T, W), 0);
+	ccv_nnc_tensor_t* const hscale = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(16F, D), 0);
+	int i, j;
+	for (i = 0; i < rows * D; i++)
+	{
+		const float a = (float)((i * 13) % 29 - 14) * 0.1f;
+		const float gate = (float)((i * 7) % 23 - 11) * 0.3f;
+		ccv_float_to_half_precision(&a, (uint16_t*)ha->data.f16 + i, 1);
+		ccv_float_to_half_precision(&gate, (uint16_t*)hgate->data.f16 + i, 1);
+	}
+	const int width = rows / T * D;
+	for (i = 0; i < T; i++)
+		for (j = 0; j < W; j++)
+		{
+			if (j >= offset && j < offset + width)
+				((uint16_t*)hwide->data.f16)[i * W + j] = ((uint16_t*)hgate->data.f16)[i * width + j - offset];
+			else {
+				const float junk = 9;
+				ccv_float_to_half_precision(&junk, (uint16_t*)hwide->data.f16 + i * W + j, 1);
+			}
+		}
+	for (i = 0; i < D; i++)
+	{
+		const float scale = 0.5f + (float)(i % 7) * 0.1f;
+		ccv_float_to_half_precision(&scale, (uint16_t*)hscale->data.f16 + i, 1);
+	}
+	ccv_nnc_tensor_param_t params = heads ? GPU_TENSOR_NHWC(000, 16F, T, heads, D) : GPU_TENSOR_NHWC(000, 16F, T, D);
+	ccv_nnc_tensor_t* const a = ccv_nnc_tensor_new(0, params, 0);
+	ccv_nnc_tensor_t* const gate = ccv_nnc_tensor_new(0, params, 0);
+	ccv_nnc_tensor_t* const wide = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 16F, T, W), 0);
+	ccv_nnc_tensor_t* const scale = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 16F, D), 0);
+	ccv_nnc_tensor_t* const b[2] = { ccv_nnc_tensor_new(0, params, 0), ccv_nnc_tensor_new(0, params, 0) };
+	ccv_nnc_tensor_t* const hb[2] = { ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(16F, rows, D), 0), ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(16F, rows, D), 0) };
+	ccv_nnc_tensor_view_t* const strided_gate = heads ?
+		ccv_nnc_tensor_view_new(wide, params, DIM_ALLOC(0, offset / D, 0), DIM_ALLOC(W, D, 1)) :
+		ccv_nnc_tensor_view_new(wide, params, DIM_ALLOC(0, offset), DIM_ALLOC(W, 1));
+	ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(ha, hgate, hwide, hscale), TENSOR_LIST(a, gate, wide, scale), 0);
+	ccv_nnc_cmd_t cmd = CMD_RMSNORM_GATED_FORWARD(1e-6, 1, heads ? 2 : 1);
+	cmd.info.rmsnorm_gated.sigmoid_gate = 1;
+	for (i = 0; i < 2; i++)
+	{
+		REQUIRE_EQ(ccv_nnc_cmd_exec(cmd, ccv_nnc_no_hint, 0, TENSOR_LIST(a, i ? (ccv_nnc_tensor_t*)strided_gate : gate, scale), TENSOR_LIST(b[i]), 0), CCV_NNC_EXEC_SUCCESS, "GPU gated norm should execute (strided %d)", i);
+		ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(b[i]), TENSOR_LIST(hb[i]), 0);
+	}
+	REQUIRE(memcmp(hb[0]->data.u8, hb[1]->data.u8, sizeof(uint16_t) * rows * D) == 0, "a strided gate should give the same output (T %d, heads %d)", T, heads);
+	for (i = 0; i < 2; i++)
+	{
+		ccv_nnc_tensor_free(b[i]);
+		ccv_nnc_tensor_free(hb[i]);
+	}
+	ccv_nnc_tensor_view_free(strided_gate);
+	ccv_nnc_tensor_free(a);
+	ccv_nnc_tensor_free(gate);
+	ccv_nnc_tensor_free(wide);
+	ccv_nnc_tensor_free(scale);
+	ccv_nnc_tensor_free(ha);
+	ccv_nnc_tensor_free(hgate);
+	ccv_nnc_tensor_free(hwide);
+	ccv_nnc_tensor_free(hscale);
+}
+
+TEST_CASE("gpu rmsnorm gated reads the gate as heads of wider rows")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_RMSNORM_GATED_FORWARD, CCV_NNC_BACKEND_MPS));
+	// Qwen4's DeltaNet: z follows qkv in each row of the merged projection.
+	_rmsnorm_gated_strided_gate_case(__case_name__, __case_result__, 1, 32, 128, 12352, 8192);
+	_rmsnorm_gated_strided_gate_case(__case_name__, __case_result__, 5, 32, 128, 12352, 8192);
+	_rmsnorm_gated_strided_gate_case(__case_name__, __case_result__, 5, 0, 128, 300, 64);
+}
+
 TEST_CASE("gpu rmsnorm gated contiguous rows match CPU")
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_RMSNORM_GATED_FORWARD, CCV_NNC_BACKEND_GPU_REF) || ccv_nnc_cmd_ok(CCV_NNC_RMSNORM_GATED_FORWARD, CCV_NNC_BACKEND_MPS));

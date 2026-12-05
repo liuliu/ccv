@@ -17,6 +17,10 @@ struct RMSNormGatedKernelDescriptor {
 
   bool sigmoidGate;
 
+  // The gate's rows come in groups of gateGroupRows packed rows, gateGroupStride elements apart.
+  uint32_t gateGroupRows;
+  uint32_t gateGroupStride;
+
   bool operator==(const RMSNormGatedKernelDescriptor& rhs) const;
 };
 
@@ -40,6 +44,10 @@ struct RMSNormGatedDescriptor {
   uint32_t columnCount;
 
   bool sigmoidGate;
+
+  uint32_t gateGroupRows;
+
+  uint32_t gateGroupStride;
 
   bool operator==(const RMSNormGatedDescriptor& rhs) const;
 

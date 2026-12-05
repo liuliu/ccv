@@ -10,7 +10,8 @@ bool CausalConvolutionDescriptor::operator==(const CausalConvolutionDescriptor& 
     channels == rhs.channels &&
     kernelSize == rhs.kernelSize &&
     nextRows == rhs.nextRows &&
-    dynamicWeightGroups == rhs.dynamicWeightGroups;
+    dynamicWeightGroups == rhs.dynamicWeightGroups &&
+    xStride == rhs.xStride;
 }
 
 std::size_t std::hash<CausalConvolutionDescriptor>::operator()(const CausalConvolutionDescriptor& hash) const noexcept {
@@ -19,6 +20,7 @@ std::size_t std::hash<CausalConvolutionDescriptor>::operator()(const CausalConvo
   seed = combine_64(seed, pack_64(simd::uint2 { (unsigned int)hash.memoryPrecision.value, (hash.silu ? 1u : 0u) | (hash.dynamicWeights ? 2u : 0u) }));
   seed = combine_64(seed, pack_64(simd::uint2 { hash.channels, hash.kernelSize }));
   seed = combine_64(seed, pack_64(simd::uint2 { hash.nextRows, hash.dynamicWeightGroups }));
+  seed = combine_32(seed, hash.xStride);
   return seed;
 }
 
@@ -45,6 +47,7 @@ std::pair<CausalConvolutionKernelDescriptor, PipelineValue<CausalConvolutionKern
     constants->setConstantValue(&nextRows, MTL::DataTypeUInt, NS::UInteger(2));
     if (dynamicWeights)
       constants->setConstantValue(&dynamicWeightGroups, MTL::DataTypeUInt, NS::UInteger(3));
+    constants->setConstantValue(&xStride, MTL::DataTypeUInt, NS::UInteger(4));
 
     NS::String* swiftName = NS::String::string("causal_convolution", NS::UTF8StringEncoding);
     NS::Error* error = nil;

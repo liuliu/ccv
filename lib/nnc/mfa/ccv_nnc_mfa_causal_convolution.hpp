@@ -10,6 +10,7 @@ typedef struct {
   uint32_t next_rows;
   uint8_t silu;
   uint32_t dynamic_weight_groups; // 0 without per-token dynamic weights.
+  uint32_t x_stride; // Elements between rows of x.
 } ccv_nnc_mfa_causal_convolution_params_t;
 
 #ifdef __cplusplus

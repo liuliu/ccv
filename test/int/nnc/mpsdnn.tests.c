@@ -4473,6 +4473,71 @@ TEST_CASE("compare rmsnorm cmul with affine weight using cpu ref")
 	ccv_nnc_tensor_free(expected);
 }
 
+// heads rows of D, columns [offset, offset + heads * D) of each row of a [T, W] tensor whose other
+// columns would change the result, against the same rows packed.
+static void _rmsnorm_cmul_strided_case(char* __case_name__, int* __case_result__, const int T, const int heads, const int D, const int W, const int offset)
+{
+	ccv_nnc_tensor_t* const hwide = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, T, W), 0);
+	ccv_nnc_tensor_t* const ha = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, 1, T, heads, D), 0);
+	ccv_nnc_tensor_t* const hrotation = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, 1, T, 1, D), 0);
+	ccv_nnc_tensor_t* const hscale = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, D), 0);
+	int i, j;
+	for (i = 0; i < T; i++)
+		for (j = 0; j < W; j++)
+		{
+			const int inside = j >= offset && j < offset + heads * D;
+			const float value = inside ? (float)(((i * W + j) * 7) % 41 - 20) * 0.1f : 50;
+			hwide->data.f32[i * W + j] = value;
+			if (inside)
+				ha->data.f32[i * heads * D + j - offset] = value;
+		}
+	for (i = 0; i < T * D; i++)
+		hrotation->data.f32[i] = (float)((i * 11) % 19 - 9) * 0.1f;
+	for (i = 0; i < D; i++)
+		hscale->data.f32[i] = 0.5f + (float)(i % 5) * 0.2f;
+	ccv_nnc_tensor_t* const wide = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32F, T, W), 0);
+	ccv_nnc_tensor_t* const a = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32F, 1, T, heads, D), 0);
+	ccv_nnc_tensor_t* const rotation = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32F, 1, T, 1, D), 0);
+	ccv_nnc_tensor_t* const scale = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32F, D), 0);
+	ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(hwide, ha, hrotation, hscale), TENSOR_LIST(wide, a, rotation, scale), 0);
+	ccv_nnc_tensor_view_t* const strided_a = ccv_nnc_tensor_view_new(wide, GPU_TENSOR_NHWC(000, 32F, 1, T, heads, D), DIM_ALLOC(0, 0, offset / D, 0), DIM_ALLOC(T * W, W, D, 1));
+	ccv_nnc_tensor_t* const b[2] = { ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32F, 1, T, heads, D), 0), ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32F, 1, T, heads, D), 0) };
+	ccv_nnc_tensor_t* const hb[2] = { ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, 1, T, heads, D), 0), ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, 1, T, heads, D), 0) };
+	ccv_nnc_cmd_t cmd = CMD_RMSNORM_CMUL_FORWARD(1e-6, 1, 3);
+	cmd.backend = CCV_NNC_BACKEND_MPS;
+	for (i = 0; i < 2; i++)
+	{
+		REQUIRE_EQ(CCV_NNC_EXEC_SUCCESS, ccv_nnc_cmd_exec(cmd, ccv_nnc_no_hint, 0, TENSOR_LIST(i ? (ccv_nnc_tensor_t*)strided_a : a, rotation, scale), TENSOR_LIST(b[i]), 0), "rmsnorm cmul should execute (strided %d)", i);
+		ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(b[i]), TENSOR_LIST(hb[i]), 0);
+	}
+	REQUIRE_ARRAY_EQ(float, hb[0]->data.f32, hb[1]->data.f32, T * heads * D, "a strided source should give the same output (T %d, heads %d, offset %d)", T, heads, offset);
+	for (i = 0; i < 2; i++)
+	{
+		ccv_nnc_tensor_free(b[i]);
+		ccv_nnc_tensor_free(hb[i]);
+	}
+	ccv_nnc_tensor_view_free(strided_a);
+	ccv_nnc_tensor_free(wide);
+	ccv_nnc_tensor_free(a);
+	ccv_nnc_tensor_free(rotation);
+	ccv_nnc_tensor_free(scale);
+	ccv_nnc_tensor_free(hwide);
+	ccv_nnc_tensor_free(ha);
+	ccv_nnc_tensor_free(hrotation);
+	ccv_nnc_tensor_free(hscale);
+}
+
+TEST_CASE("rmsnorm cmul reads heads of wider rows through mfa")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_RMSNORM_CMUL_FORWARD, CCV_NNC_BACKEND_MPS));
+	// Qwen4's attention projection [query | gate | key | value | indexer query | indexer key]: the
+	// row is not a whole number of heads.
+	_rmsnorm_cmul_strided_case(__case_name__, __case_result__, 32, 16, 256, 9856, 0);
+	_rmsnorm_cmul_strided_case(__case_name__, __case_result__, 32, 2, 256, 9856, 8192);
+	_rmsnorm_cmul_strided_case(__case_name__, __case_result__, 32, 4, 128, 9856, 9216);
+	_rmsnorm_cmul_strided_case(__case_name__, __case_result__, 1, 16, 256, 9856, 0);
+}
+
 TEST_CASE("compare rmsnorm cmul with affine weight at rank-4 production shape through mfa and graph")
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_RMSNORM_CMUL_FORWARD, CCV_NNC_BACKEND_MPS));
