@@ -527,6 +527,13 @@ TEST_CASE("MPS segmented SwiGLU fuses IQ2_XS, IQ3_XXS, and Q2_K decode")
 	_segmented_swiglu_mps_rowwise_case(CCV_NNC_QX_8I_ROWWISE_Q2_K, 0, 0, CMD_SEGMENTED_SWIGLU_FORWARD(10), "Q2_K decode", __case_result__);
 }
 
+TEST_CASE("MPS segmented SwiGLU fuses Q4_K decode")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_SWIGLU_FORWARD, CCV_NNC_BACKEND_MPS));
+	_segmented_swiglu_mps_rowwise_case(CCV_NNC_QX_8I_ROWWISE_Q4_K, 0, 0, CMD_SEGMENTED_SWIGLU_FORWARD(10), "Q4_K decode", __case_result__);
+	_segmented_swiglu_mps_rowwise_case(CCV_NNC_QX_8I_ROWWISE_Q4_K, 1, 0, CMD_SEGMENTED_SWIGLU_FORWARD(0), "broadcast Q4_K decode without clamp", __case_result__);
+}
+
 TEST_CASE("MPS segmented SwiGLU fuses IQ1_S and IQ1_M decode")
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_SWIGLU_FORWARD, CCV_NNC_BACKEND_MPS));
@@ -2046,7 +2053,7 @@ TEST_CASE("MPS segmented SwiGLU evaluates a shared expert in the packed decode d
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_SWIGLU_FORWARD, CCV_NNC_BACKEND_MPS));
 	const int formats[] = {
 		CCV_NNC_QX_8I_ROWWISE_IQ2_XXS, CCV_NNC_QX_8I_ROWWISE_IQ2_XS, CCV_NNC_QX_8I_ROWWISE_IQ3_XXS,
-		CCV_NNC_QX_8I_ROWWISE_Q2_K, CCV_NNC_QX_8I_ROWWISE_IQ1_S, CCV_NNC_QX_8I_ROWWISE_IQ1_M,
+		CCV_NNC_QX_8I_ROWWISE_Q2_K, CCV_NNC_QX_8I_ROWWISE_Q4_K, CCV_NNC_QX_8I_ROWWISE_IQ1_S, CCV_NNC_QX_8I_ROWWISE_IQ1_M,
 		CCV_NNC_QX_8I_ROWWISE_TMCQ_N16, CCV_NNC_QX_8I_ROWWISE_TMCQ_N22, CCV_NNC_QX_8I_ROWWISE_TMCQ_N32,
 	};
 	int i;

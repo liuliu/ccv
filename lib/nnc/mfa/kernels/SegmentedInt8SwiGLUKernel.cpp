@@ -1707,6 +1707,185 @@ inline float stable_sigmoid(const float value)
   return shader;
 }
 
+// Q4_K: one 9-byte group per 16 weights, eight bytes of 4-bit codes q, then m - 1 in the low and
+// b + 8 in the high nibble of the ninth byte; each weight is (q - 8) m + b, times the row scale.
+// Each SIMD group computes two rows of gate and up, with the arithmetic and order of the Q4_K
+// segmented gemv and the weighted swish_mul, so the fused rows match the commands it replaces.
+static std::string buildQ4KShader(
+  const SegmentedInt8SwiGLUKernelDescriptor& descriptor)
+{
+  std::string shader;
+  if (descriptor.memoryPrecision == GEMMOperandPrecision::FP32)
+    shader = "typedef float real; typedef float4 real4;\n";
+  else if (descriptor.memoryPrecision == GEMMOperandPrecision::BF16)
+    shader = "typedef bfloat real; typedef bfloat4 real4;\n";
+  else
+    shader = "typedef half real; typedef half4 real4;\n";
+  shader += R"(
+constant uint ncols [[function_constant(0)]];
+constant uint nrows [[function_constant(1)]];
+constant uint segment_count [[function_constant(2)]];
+constant uint group_size [[function_constant(3)]];
+constant uint groups_per_row [[function_constant(4)]];
+constant uint expert_count [[function_constant(5)]];
+constant uint broadcast_input [[function_constant(6)]];
+constant ulong weight_expert_stride [[function_constant(7)]];
+)";
+  if (descriptor.clamp)
+    shader += "constant float clamp_limit [[function_constant(8)]];\n";
+  if (descriptor.gateSoftCap)
+    shader += "constant float gate_soft_cap [[function_constant(11)]];\n";
+  if (descriptor.upSoftCap)
+    shader += "constant float up_soft_cap [[function_constant(12)]];\n";
+  shader += R"(
+#include <metal_stdlib>
+using namespace metal;
+
+inline float vec_sum(const float4 value)
+{
+  return value.x + value.y + value.z + value.w;
+}
+
+inline float4 q4_nibbles(device const uchar* p, const uint offset)
+{
+  const uint q0 = p[offset];
+  const uint q1 = p[offset + 1];
+  return float4(
+    (float)(q0 & 15u),
+    (float)(q0 >> 4),
+    (float)(q1 & 15u),
+    (float)(q1 >> 4));
+}
+
+inline void q4_accumulate(
+  device const uchar* p,
+  const float4 y0, const float4 y1, const float4 y2, const float4 y3, const float ysum,
+  thread float& sum)
+{
+  const int m = (int)(p[8] & 15u) + 1;
+  const int b = (int)(p[8] >> 4) - 8;
+  const float mf = (float)m;
+  const float offset = (float)b - 8.0f * mf;
+  sum += mf * dot(q4_nibbles(p, 0), y0);
+  sum += mf * dot(q4_nibbles(p, 2), y1);
+  sum += mf * dot(q4_nibbles(p, 4), y2);
+  sum += mf * dot(q4_nibbles(p, 6), y3);
+  sum += offset * ysum;
+}
+
+inline float stable_sigmoid(const float value)
+{
+  const float tail = precise::divide(1.0f, 1.0f + precise::exp(abs(value)));
+  return tail + step(0.0f, value) * (1.0f - 2.0f * tail);
+}
+
+)";
+  if (descriptor.gateSoftCap || descriptor.upSoftCap) {
+    shader += "inline float soft_cap_swiglu(const float gate, const float up)\n{\n  return (";
+    shader += descriptor.upSoftCap ? "up_soft_cap * precise::tanh(precise::divide(up, up_soft_cap))" : "up";
+    shader += ") * (";
+    shader += descriptor.gateSoftCap ? "gate_soft_cap * precise::tanh(precise::divide(gate, gate_soft_cap))" : "gate";
+    shader += ") * stable_sigmoid(gate);\n}\n\n";
+  }
+  appendRoutesSignature(shader);
+  shader += R"(
+  constexpr uint rows_per_simdgroup = 2;
+  constexpr uint row_simdgroups = 4;
+  constexpr uint rows_per_threadgroup = rows_per_simdgroup * row_simdgroups;
+  const uint threadgroups_per_route =
+    (nrows + rows_per_threadgroup - 1u) / rows_per_threadgroup;
+  const uint route = threadgroup_position / threadgroups_per_route;
+  if (simdgroup_index == 0 && lane == 0) {
+    route_expert = -1;
+    uint row_offset = 0;
+    for (uint segment = 0; segment < segment_count; ++segment) {
+      const int count = counts[segment];
+      if (count <= 0)
+        continue;
+      const uint next_row_offset = row_offset + (uint)count;
+      if (route < next_row_offset) {
+        route_expert = indices[segment];
+        break;
+      }
+      row_offset = next_row_offset;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const int expert = route_expert;
+  if (expert < 0 || expert >= (int)expert_count)
+    return;
+
+  // Keep this load before the projections: loading after the SIMD reductions
+  // produced intermittent zero outputs with Metal shader validation in the
+  // IQ2_XXS 257-expert case. Preserve this workaround across packed formats;
+  // see "MPS segmented SwiGLU preserves route weights with 257 experts" in
+  // test/int/nnc/segmented_swiglu.tests.c.
+  const float route_weight = (float)route_weights[route];
+
+  gate_weights += (ulong)expert * weight_expert_stride;
+  up_weights += (ulong)expert * weight_expert_stride;
+  gate_scales += (ulong)expert * nrows;
+  up_scales += (ulong)expert * nrows;
+  activation += broadcast_input ? 0 : (ulong)route * ncols;
+  destination += (ulong)route * nrows;
+  const uint local_threadgroup =
+    threadgroup_position - route * threadgroups_per_route;
+  const uint row_base =
+    (local_threadgroup * row_simdgroups + simdgroup_index) * rows_per_simdgroup;
+  if (row_base >= nrows)
+    return;
+  const bool active1 = row_base + 1 < nrows;
+  device const real4* activation4 = (device const real4*)activation;
+
+  // The rows' pointers, then 32-bit offsets within them.
+  const uint row_bytes = groups_per_row * 9u;
+  device const uchar* const gate_row = gate_weights + (ulong)row_base * row_bytes;
+  device const uchar* const up_row = up_weights + (ulong)row_base * row_bytes;
+  float gate_sum0 = 0;
+  float gate_sum1 = 0;
+  float up_sum0 = 0;
+  float up_sum1 = 0;
+  for (uint group = lane; group < groups_per_row; group += 32u) {
+    const uint activation_base = group * 4;
+    const float4 y0 = float4(activation4[activation_base + 0]);
+    const float4 y1 = float4(activation4[activation_base + 1]);
+    const float4 y2 = float4(activation4[activation_base + 2]);
+    const float4 y3 = float4(activation4[activation_base + 3]);
+    const float ysum = vec_sum(y0) + vec_sum(y1) + vec_sum(y2) + vec_sum(y3);
+    const uint offset = group * 9u;
+    q4_accumulate(gate_row + offset, y0, y1, y2, y3, ysum, gate_sum0);
+    q4_accumulate(up_row + offset, y0, y1, y2, y3, ysum, up_sum0);
+    if (active1) {
+      q4_accumulate(gate_row + row_bytes + offset, y0, y1, y2, y3, ysum, gate_sum1);
+      q4_accumulate(up_row + row_bytes + offset, y0, y1, y2, y3, ysum, up_sum1);
+    }
+  }
+
+  const float gate_row_sum0 = simd_sum(gate_sum0);
+  const float up_row_sum0 = simd_sum(up_sum0);
+  const float gate_row_sum1 = simd_sum(gate_sum1);
+  const float up_row_sum1 = simd_sum(up_sum1);
+  if (lane < 2 && (lane == 0 || active1)) {
+    const uint row = row_base + lane;
+    float gate = (lane == 0 ? gate_row_sum0 : gate_row_sum1) * (float)gate_scales[row];
+    float up = (lane == 0 ? up_row_sum0 : up_row_sum1) * (float)up_scales[row];
+)";
+  if (descriptor.clamp)
+    shader += R"(
+    gate = min(gate, clamp_limit);
+    up = clamp(up, -clamp_limit, clamp_limit);
+)";
+  shader += (descriptor.gateSoftCap || descriptor.upSoftCap) ? R"(
+    destination[row] = (real)(soft_cap_swiglu(gate, up) * route_weight);)" : R"(
+    destination[row] = (real)(up * gate * stable_sigmoid(gate) * route_weight);)";
+  shader += R"(
+  }
+}
+)";
+  appendSegmentedSwiGLUKernels(shader, descriptor);
+  return shader;
+}
+
 }
 
 SegmentedInt8SwiGLUKernel::SegmentedInt8SwiGLUKernel(
@@ -1740,6 +1919,14 @@ SegmentedInt8SwiGLUKernel::SegmentedInt8SwiGLUKernel(
   }
   if (const uint32_t rate = ccv_nnc_mfa_tiled_rate(descriptor.format)) {
     source = buildTMCQShader(descriptor, rate);
+    auto string = NS::String::string(source.c_str(), NS::UTF8StringEncoding);
+    NS::Error* error = nil;
+    library = NS::TransferPtr(device->newLibrary(string, nil, &error));
+    CCV_NNC_MFA_CHECK_ERROR(error);
+    return;
+  }
+  if (descriptor.format == CCV_NNC_QX_8I_ROWWISE_Q4_K) {
+    source = buildQ4KShader(descriptor);
     auto string = NS::String::string(source.c_str(), NS::UTF8StringEncoding);
     NS::Error* error = nil;
     library = NS::TransferPtr(device->newLibrary(string, nil, &error));

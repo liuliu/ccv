@@ -377,6 +377,7 @@ static int _ccv_nnc_segmented_swiglu_routed_forw(const ccv_nnc_cmd_t cmd, ccv_nn
 		 gate_format == CCV_NNC_QX_8I_ROWWISE_IQ2_XS ||
 		 gate_format == CCV_NNC_QX_8I_ROWWISE_IQ3_XXS ||
 		 gate_format == CCV_NNC_QX_8I_ROWWISE_Q2_K ||
+		 gate_format == CCV_NNC_QX_8I_ROWWISE_Q4_K ||
 		 gate_format == CCV_NNC_QX_8I_ROWWISE_IQ1_S ||
 		 gate_format == CCV_NNC_QX_8I_ROWWISE_IQ1_M ||
 		 ccv_nnc_8i_rowwise_x_is_tiled((int)gate_format));

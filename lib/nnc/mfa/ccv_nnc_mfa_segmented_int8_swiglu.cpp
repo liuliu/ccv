@@ -59,6 +59,7 @@ void ccv_nnc_mfa_encode_segmented_int8_swiglu(
     params.format == CCV_NNC_QX_8I_ROWWISE_IQ2_XS ||
     params.format == CCV_NNC_QX_8I_ROWWISE_IQ3_XXS ||
     params.format == CCV_NNC_QX_8I_ROWWISE_Q2_K ||
+    params.format == CCV_NNC_QX_8I_ROWWISE_Q4_K ||
     params.format == CCV_NNC_QX_8I_ROWWISE_IQ1_S ||
     params.format == CCV_NNC_QX_8I_ROWWISE_IQ1_M ||
     ccv_nnc_mfa_tiled_rate(params.format) != 0);
@@ -77,9 +78,10 @@ void ccv_nnc_mfa_encode_segmented_int8_swiglu(
   descriptor.gateSoftCap = params.gate_soft_cap;
   descriptor.upSoftCap = params.up_soft_cap;
   descriptor.memoryPrecision = ioPrecision(params.data_type);
-  // Four rows per threadgroup (one per SIMD group), or for TMCQ / FTQ one 16-row tile row whose SIMD groups
-  // split K.
-  const NS::UInteger rowsPerThreadgroup = ccv_nnc_mfa_tiled_rate(params.format) ? 16 : 4;
+  // Four rows per threadgroup (one per SIMD group; two per SIMD group for Q4_K), or for TMCQ / FTQ one 16-row
+  // tile row whose SIMD groups split K.
+  const NS::UInteger rowsPerThreadgroup = ccv_nnc_mfa_tiled_rate(params.format) ? 16 :
+    params.format == CCV_NNC_QX_8I_ROWWISE_Q4_K ? 8 : 4;
   const NS::UInteger threadgroupsPerRoute = (params.N + rowsPerThreadgroup - 1) / rowsPerThreadgroup;
   const NS::UInteger routedThreadgroups = threadgroupsPerRoute * params.M;
   descriptor.sharedRows = params.shared_rows;

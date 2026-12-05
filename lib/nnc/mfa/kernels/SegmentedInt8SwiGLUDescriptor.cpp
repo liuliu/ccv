@@ -38,6 +38,7 @@ uint32_t SegmentedInt8SwiGLUDescriptor::groupSize() const noexcept
   if (ccv_nnc_mfa_tiled_rate(format))
     return 256;
   switch (format) {
+    case CCV_NNC_QX_8I_ROWWISE_Q4_K:
     case CCV_NNC_QX_8I_ROWWISE_Q2_K:
     case CCV_NNC_QX_8I_ROWWISE_IQ1_M:
       return 16;
@@ -98,6 +99,11 @@ uint64_t SegmentedInt8SwiGLUDescriptor::inputScaleOffset() const noexcept
       const uint64_t payloadBytes = (payloadBits + 7) / 8;
       return (payloadBytes + 127) & ~UINT64_C(127);
     }
+    case CCV_NNC_QX_8I_ROWWISE_Q4_K: {
+      const uint64_t payloadBytes =
+        (uint64_t)expertCount * matrixDimensions[0] * groupsPerRow() * 9;
+      return (payloadBytes + 127) & ~UINT64_C(127);
+    }
     default:
       CCV_NNC_MFA_PRECONDITION(false);
       return 0;
@@ -142,6 +148,8 @@ uint64_t SegmentedInt8SwiGLUDescriptor::weightExpertStride() const noexcept
       CCV_NNC_MFA_PRECONDITION((expertBits % 8) == 0);
       return expertBits / 8;
     }
+    case CCV_NNC_QX_8I_ROWWISE_Q4_K:
+      return (uint64_t)matrixDimensions[0] * groupsPerRow() * 9;
     default:
       CCV_NNC_MFA_PRECONDITION(false);
       return 0;
