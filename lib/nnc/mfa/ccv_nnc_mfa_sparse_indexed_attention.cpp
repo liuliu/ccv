@@ -65,6 +65,14 @@ void ccv_nnc_mfa_encode_sparse_indexed_attention(ccv_nnc_mfa_context_t* context,
     CCV_NNC_MFA_PRECONDITION(params.D > 0);
     CCV_NNC_MFA_PRECONDITION(params.D <= SparseIndexedAttentionR1Kernel::maxHeadDimension);
     CCV_NNC_MFA_PRECONDITION(params.value_dim > 0 && params.value_dim <= SparseIndexedAttentionR1Kernel::maxHeadDimension);
+  } else if (params.use_neural_accelerators && params.variant == static_cast<uint32_t>(NASparseIndexedAttentionVariant::GroupedD256)) {
+    // Grouped heads of 256-wide keys and values, causal in blocks of 4, read as 16-byte vectors.
+    CCV_NNC_MFA_PRECONDITION(params.D == NASparseIndexedAttentionKernel::groupedD256HeadDimension && params.value_dim == NASparseIndexedAttentionKernel::groupedD256HeadDimension);
+    CCV_NNC_MFA_PRECONDITION(params.K > 0 && params.is_causal && params.block_size == 4 && !params.attention_sinks);
+    CCV_NNC_MFA_PRECONDITION(params.kv_group > 0 && params.kv_group <= 16 && params.H % params.kv_group == 0);
+    CCV_NNC_MFA_PRECONDITION(params.data_type != MTL::DataTypeFloat);
+    CCV_NNC_MFA_PRECONDITION(tensor_offsets[0] % 16 == 0 && tensor_offsets[1] % 16 == 0 && tensor_offsets[3] % 16 == 0 && tensor_offsets[7] % 16 == 0);
+    CCV_NNC_MFA_PRECONDITION(params.row_stride % 8 == 0 && params.kv_head_stride % 8 == 0 && params.value_offset % 8 == 0);
   } else if (params.use_neural_accelerators) {
     CCV_NNC_MFA_PRECONDITION(params.H == 64);
     CCV_NNC_MFA_PRECONDITION((params.D == NASparseIndexedAttentionKernel::headDimension && params.variant <= 3) || (params.D == 128 && params.K > 0 && params.variant == 4));
@@ -143,7 +151,7 @@ void ccv_nnc_mfa_encode_sparse_indexed_attention(ccv_nnc_mfa_context_t* context,
       const uint32_t runtimeRows[4] = { params.dense_rows, params.sparse_rows, params.T, params.K };
       encoder->setBytes(runtimeRows, sizeof(runtimeRows), 6);
     }
-    encoder->dispatchThreadgroups(kernel->threadgroupsPerGrid(params.T, params.H), kernel->threadgroupSize());
+    encoder->dispatchThreadgroups(kernel->threadgroupsPerGrid(params.T, params.H, params.kv_group), kernel->threadgroupSize());
     command_batch->finishCommand(encoder);
   };
 
@@ -366,6 +374,12 @@ void ccv_nnc_mfa_encode_sparse_indexed_attention(ccv_nnc_mfa_context_t* context,
     setDescriptor(descriptor);
     descriptor.loadRows = true;
     descriptor.variant = static_cast<NASparseIndexedAttentionVariant>(params.variant);
+    if (descriptor.variant == NASparseIndexedAttentionVariant::GroupedD256) {
+      descriptor.valueOffset = params.value_offset;
+      descriptor.rowStride = params.row_stride;
+      descriptor.kvGroup = params.kv_group;
+      descriptor.kvHeadStride = params.kv_head_stride;
+    }
     // D=512 prefill stores probabilities while a bounded scratch chunk still
     // gives every core enough workgroups; wider rows stay in one pass.
     const uint64_t twoPassMinimumTokens = uint64_t(context->device_properties.coreCount) * NASparseIndexedAttentionKernel::twoPassMinimumTokensPerCore;

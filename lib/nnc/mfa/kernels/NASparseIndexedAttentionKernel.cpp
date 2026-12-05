@@ -24,6 +24,10 @@ uint16_t NASparseIndexedAttentionKernel::sparseExecutionSIMDGroups() const noexc
 }
 
 uint32_t NASparseIndexedAttentionKernel::threadgroupMemoryAllocation() const noexcept {
+  if (variant == NASparseIndexedAttentionVariant::GroupedD256) {
+    // Two buffers of each SIMD group's partial scores, 16 a lane.
+    return 2 * groupedD256SIMDGroups * simdGroupSize * 16 * sizeof(float);
+  }
   if (variant == NASparseIndexedAttentionVariant::Threadgroup64TwoPass) {
     // One dimension slice of the rows at a time.
     return dimBlock * threadgroupRowBlock * memoryPrecision.size();
@@ -38,6 +42,9 @@ uint32_t NASparseIndexedAttentionKernel::threadgroupMemoryAllocation() const noe
 }
 
 MTL::Size NASparseIndexedAttentionKernel::threadgroupSize() const noexcept {
+  if (variant == NASparseIndexedAttentionVariant::GroupedD256) {
+    return MTL::Size(simdGroupSize * groupedD256SIMDGroups, 1, 1);
+  }
   if (variant == NASparseIndexedAttentionVariant::Threadgroup64TwoPass) {
     return MTL::Size(simdGroupSize * twoPassSIMDGroups, 1, 1);
   }
@@ -50,7 +57,12 @@ MTL::Size NASparseIndexedAttentionKernel::threadgroupSize() const noexcept {
   return MTL::Size(simdGroupSize * sparseExecutionSIMDGroups(), 1, 1);
 }
 
-MTL::Size NASparseIndexedAttentionKernel::threadgroupsPerGrid(uint32_t T, uint32_t H) const noexcept {
+MTL::Size NASparseIndexedAttentionKernel::threadgroupsPerGrid(uint32_t T, uint32_t H, uint32_t kvGroup) const noexcept {
+  if (variant == NASparseIndexedAttentionVariant::GroupedD256) {
+    // A threadgroup takes one token's heads of one key-value head; the key-value heads of
+    // a token, which share its rows, run next to each other.
+    return MTL::Size(H / kvGroup, T, 1);
+  }
   if (variant == NASparseIndexedAttentionVariant::Threadgroup64TwoPass) {
     return MTL::Size((H + twoPassHeadGroup - 1) / twoPassHeadGroup, T, 1);
   }
@@ -248,6 +260,9 @@ void NASparseIndexedAttentionKernel::createThreadgroupAttendBlock(CodeWriter& so
 }
 
 std::string NASparseIndexedAttentionKernel::createSource() const noexcept {
+  if (variant == NASparseIndexedAttentionVariant::GroupedD256) {
+    return createGroupedD256Source();
+  }
   if (denseOnly) {
     return createDenseOnlySource();
   }
@@ -1355,5 +1370,297 @@ kernel void sparse_indexed_attention_values(
   source.SetValue("P_ROW_VECTORS", std::to_string(threadgroupRowBlock / 8));
   source.SetValue("P_VECTORS_PER_THREAD", std::to_string(twoPassHeadGroup * threadgroupRowBlock / 8 / (simdGroupSize * twoPassSIMDGroups)));
   source += text;
+  return source.ToString();
+}
+
+// Grouped heads of 256-wide keys and values, causal, in blocks of 4 rows. A threadgroup takes
+// one token and one key-value head: the head's query heads (up to 16) are the rows of 16x16
+// fragments, and each of its two SIMD groups multiplies half of the 256 dimensions, adding
+// the other's partial scores through threadgroup memory. A step takes 8 blocks (32 keys)
+// of the token's selection, then its causal tail of 0 to 3 dense rows, so it multiplies only
+// the token's own keys. Keys, values and queries are read from device memory straight into
+// the operands. The design follows oMLX's Qwen4 QSA kernel (qsa_nax.py); the fragment
+// layout is MLX Steel's gemm_nax.h (Apple Inc., MIT), as NAInt8MatMul uses it.
+std::string NASparseIndexedAttentionKernel::createGroupedD256Source() const noexcept {
+  CodeWriter source;
+  source.SetValue("T_FUNCTION_CONSTANT", loadM ? "" : "constant uint T [[function_constant(0)]];\n");
+  source.SetValue("K_FUNCTION_CONSTANT", loadK ? "" : "constant uint K [[function_constant(4)]];\n");
+  source.SetValue("REAL", memoryPrecision.name());
+  source += R"(
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MPPTensorOpsMatMul2d.h>
+
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+typedef {{REAL}} real;
+
+{{T_FUNCTION_CONSTANT}}\)";
+  if (!loadRows) {
+    source += R"(
+constant uint DenseRows [[function_constant(1)]];
+constant uint SparseRows [[function_constant(2)]];\)";
+  }
+  source += R"(
+constant uint H [[function_constant(3)]];
+{{K_FUNCTION_CONSTANT}}constant float Scale [[function_constant(7)]];
+constant uint ValueOffset [[function_constant(10)]];
+constant uint RowStride [[function_constant(11)]];
+constant uint KVGroup [[function_constant(12)]];
+constant uint KVHeadStride [[function_constant(13)]];
+
+constant float ScaleLog2E = Scale * 1.442695041f;
+// A row's largest probability is 2^12 rather than 1, so probabilities down to 2^-26 of it
+// stay normal in FP16.
+constant float Log2ProbabilityPeak = 12;
+
+kernel void sparse_indexed_attention(
+  device const real* q [[buffer(0)]],
+  device const real* dense_kv [[buffer(1)]],
+  device const real* sparse_kv [[buffer(2)]],
+  device const int* indices [[buffer(3)]],
+  device real* out [[buffer(5)]],\)";
+  if (loadRows || loadM || loadK) {
+    source += R"(
+  constant uint4& runtime_rows [[buffer(6)]],\)";
+  }
+  source += R"(
+  threadgroup uchar* scratch [[threadgroup(0)]],
+  ushort lane [[thread_index_in_simdgroup]],
+  ushort sg [[simdgroup_index_in_threadgroup]],
+  uint2 tgid [[threadgroup_position_in_grid]]
+) {\)";
+  if (loadM)
+    source += "  const uniform<uint> T = make_uniform(runtime_rows.z);\n";
+  if (loadK)
+    source += "  const uniform<uint> K = make_uniform(runtime_rows.w);\n";
+  if (loadRows) {
+    source += R"(
+  const uniform<uint> DenseRows = make_uniform(runtime_rows.x);
+  const uniform<uint> SparseRows = make_uniform(runtime_rows.y);\)";
+  }
+  source += R"(
+  const uint kv_head = tgid.x;
+  const uint t = tgid.y;
+  // A lane holds rows fm and fm + 8, columns fn to fn + 3, of every 16x16 fragment.
+  const ushort quad = lane >> 2;
+  const ushort fm = (quad & 4) | ((lane >> 1) & 3);
+  const ushort fn = ((quad & 2) | (lane & 1)) * 4;
+  // Rows are query heads; rows past the group read the first head and are not stored.
+  const bool second_head = fm + 8 < KVGroup;
+  const uint h0 = kv_head * KVGroup + (fm < KVGroup ? fm : 0);
+  const uint h1 = kv_head * KVGroup + (second_head ? fm + 8 : 0);
+  // Dimensions are permuted per lane: of every 32 of this SIMD group's 128, a lane loads the
+  // 8 contiguous ones from 2 * fn, the first 4 into the first fragment and the next 4 into the
+  // second. Queries and keys share the permutation; the output undoes the values'.
+  const uint dims = uint(sg) * 128 + 2 * uint(fn);
+  device const real* q0 = q + (t * H + h0) * 256 + dims;
+  device const real* q1 = q + (t * H + h1) * 256 + dims;
+  device const real* dense_keys = dense_kv + kv_head * KVHeadStride + dims;
+  device const real* sparse_keys = sparse_kv + kv_head * KVHeadStride + dims;
+  device const int* row_indices = indices + t * K;
+
+  // The causal tail: the dense rows after the token's last whole block.
+  const uint dense_end = uint(clamp(int(DenseRows) - int(T) + int(t) + 1, 0, int(DenseRows)));
+  const uint dense_start = dense_end / 4 * 4;
+  const uint tail = dense_end - dense_start;
+  // The selection ends where the generic kernel stops: at a negative block, one that starts
+  // past the rows, or after one that runs past them.
+  uint selected = K;
+  for (uint u = lane; u < K; u += 32) {
+    const int base = row_indices[u];
+    if (base < 0 || base >= int((SparseRows + 3) / 4) || (u > 0 && row_indices[u - 1] >= int(SparseRows / 4))) {
+      selected = u;
+      break;
+    }
+  }
+  selected = simd_min(selected);
+  const uint blocks = selected + (tail > 0 ? 1 : 0);
+  // Slots past the list read the first block's rows, which are masked.
+  device const real* const first_row = selected > 0 ? sparse_keys + uint(row_indices[0]) * 4 * RowStride : dense_keys + dense_start * RowStride;
+
+  constexpr auto qk_descriptor = matmul2d_descriptor(16, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<qk_descriptor, execution_simdgroup> qk_op;
+  constexpr auto pv_descriptor = matmul2d_descriptor(16, 32, 16, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<pv_descriptor, execution_simdgroup> pv_op;
+  auto qT = qk_op.get_left_input_cooperative_tensor<real, real, float>();
+  auto kT = qk_op.get_right_input_cooperative_tensor<real, real, float>();
+  auto pT = pv_op.get_left_input_cooperative_tensor<real, real, float>();
+  auto vT = pv_op.get_right_input_cooperative_tensor<real, real, float>();
+  // The output's 128 dimensions as four 32-wide tiles.
+  auto o0 = pv_op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(pT)>, metal::remove_addrspace_t<decltype(vT)>, float>();
+  auto o1 = pv_op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(pT)>, metal::remove_addrspace_t<decltype(vT)>, float>();
+  auto o2 = pv_op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(pT)>, metal::remove_addrspace_t<decltype(vT)>, float>();
+  auto o3 = pv_op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(pT)>, metal::remove_addrspace_t<decltype(vT)>, float>();
+  #pragma clang loop unroll(full)
+  for (ushort i = 0; i < 16; ++i) {
+    o0[i] = 0;
+    o1[i] = 0;
+    o2[i] = 0;
+    o3[i] = 0;
+  }
+  float row_max[2] = { -FLT_MAX, -FLT_MAX };
+  float row_sum[2] = { 0, 0 };
+  threadgroup float* exchange = (threadgroup float*)scratch;
+
+  for (uint u0 = 0, step = 0; u0 < blocks; u0 += 8, ++step) {
+    // Key r of this lane is key 16 (r / 2) + fm + 8 (r % 2) of the step: token fm % 4 of slot
+    // 4 (r / 2) + fm / 4 + 2 (r % 2).
+    device const real* rows[4];
+    #pragma clang loop unroll(full)
+    for (ushort r = 0; r < 4; ++r) {
+      const uint u = u0 + 4 * (r >> 1) + (fm >> 2) + 2 * (r & 1);
+      const uint token = fm & 3;
+      rows[r] = u < selected ? sparse_keys + min(uint(row_indices[u]) * 4 + token, SparseRows - 1) * RowStride :
+        u == selected && tail > 0 ? dense_keys + (dense_start + min(token, tail - 1)) * RowStride : first_row;
+    }
+    // Columns fn to fn + 3 of score fragment f are the 4 tokens of slot 4 f + fn / 4.
+    uint visible[2];
+    #pragma clang loop unroll(full)
+    for (ushort f = 0; f < 2; ++f) {
+      const uint u = u0 + 4 * f + (fn >> 2);
+      visible[f] = u < selected ? min(SparseRows - uint(row_indices[u]) * 4, 4u) : (u == selected ? tail : 0);
+    }
+
+    // Scores over this SIMD group's half of the dimensions, 32 at a time.
+    auto sT = qk_op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(qT)>, metal::remove_addrspace_t<decltype(kT)>, float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < 16; ++i) {
+      sT[i] = 0;
+    }
+    #pragma clang loop unroll(full)
+    for (ushort d = 0; d < 128; d += 32) {
+      const vec<real, 8> qa = *(device const vec<real, 8>*)(q0 + d);
+      const vec<real, 8> qb = second_head ? *(device const vec<real, 8>*)(q1 + d) : vec<real, 8>(0);
+      vec<real, 8> k[4];
+      #pragma clang loop unroll(full)
+      for (ushort r = 0; r < 4; ++r) {
+        k[r] = *(device const vec<real, 8>*)(rows[r] + d);
+      }
+      #pragma clang loop unroll(full)
+      for (ushort j = 0; j < 4; ++j) {
+        qT[j] = qa[j];
+        qT[4 + j] = qb[j];
+        qT[8 + j] = qa[4 + j];
+        qT[12 + j] = qb[4 + j];
+        #pragma clang loop unroll(full)
+        for (ushort r = 0; r < 4; ++r) {
+          kT[4 * r + j] = k[r][j];
+          kT[16 + 4 * r + j] = k[r][4 + j];
+        }
+      }
+      qk_op.run(qT, kT, sT);
+    }
+    // Add the other SIMD group's half. The buffers alternate by step, so one barrier keeps
+    // a write from overtaking the other group's read of the step before.
+    threadgroup float* mine = exchange + ((step & 1) * 2 + uint(sg)) * 512 + uint(lane) * 16;
+    threadgroup float* other = exchange + ((step & 1) * 2 + (1 - uint(sg))) * 512 + uint(lane) * 16;
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < 16; ++i) {
+      mine[i] = sT[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float s[16];
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < 16; ++i) {
+      s[i] = (i & 3) < visible[i >> 3] ? (sT[i] + other[i]) * ScaleLog2E : -INFINITY;
+    }
+    // Element 8 f + 4 r + j is head row fm + 8 r of key column 16 f + fn + j.
+    float correction[2];
+    #pragma clang loop unroll(full)
+    for (ushort r = 0; r < 2; ++r) {
+      float m = -INFINITY;
+      #pragma clang loop unroll(full)
+      for (ushort f = 0; f < 2; ++f) {
+        #pragma clang loop unroll(full)
+        for (ushort j = 0; j < 4; ++j) {
+          m = max(m, s[8 * f + 4 * r + j]);
+        }
+      }
+      m = max(m, simd_shuffle_xor(m, ushort(1)));
+      m = max(m, simd_shuffle_xor(m, ushort(8)));
+      const float new_max = max(row_max[r], m);
+      correction[r] = fast::exp2(row_max[r] - new_max);
+      row_max[r] = new_max;
+      // Sum the same rounded probabilities that the values multiply consumes.
+      float sum = 0;
+      #pragma clang loop unroll(full)
+      for (ushort f = 0; f < 2; ++f) {
+        #pragma clang loop unroll(full)
+        for (ushort j = 0; j < 4; ++j) {
+          const float p = float(real(fast::exp2(s[8 * f + 4 * r + j] - new_max + Log2ProbabilityPeak)));
+          s[8 * f + 4 * r + j] = p;
+          sum += p;
+        }
+      }
+      sum += simd_shuffle_xor(sum, ushort(1));
+      sum += simd_shuffle_xor(sum, ushort(8));
+      row_sum[r] = row_sum[r] * correction[r] + sum;
+    }
+    if (simd_any(correction[0] != 1 || correction[1] != 1)) {
+      #pragma clang loop unroll(full)
+      for (ushort i = 0; i < 16; ++i) {
+        const float c = correction[(i >> 2) & 1];
+        o0[i] *= c;
+        o1[i] *= c;
+        o2[i] *= c;
+        o3[i] *= c;
+      }
+    }
+    // Values of the 16 keys of score fragment f: rows 2 f (key fm) and 2 f + 1 (key fm + 8).
+    #pragma clang loop unroll(full)
+    for (ushort f = 0; f < 2; ++f) {
+      #pragma clang loop unroll(full)
+      for (ushort i = 0; i < 8; ++i) {
+        pT[i] = real(s[8 * f + i]);
+      }
+      #pragma clang loop unroll(full)
+      for (ushort d = 0; d < 128; d += 32) {
+        const vec<real, 8> va = *(device const vec<real, 8>*)(rows[2 * f] + ValueOffset + d);
+        const vec<real, 8> vb = *(device const vec<real, 8>*)(rows[2 * f + 1] + ValueOffset + d);
+        #pragma clang loop unroll(full)
+        for (ushort j = 0; j < 4; ++j) {
+          vT[j] = va[j];
+          vT[4 + j] = vb[j];
+          vT[8 + j] = va[4 + j];
+          vT[12 + j] = vb[4 + j];
+        }
+        if (d == 0) {
+          pv_op.run(pT, vT, o0);
+        } else if (d == 32) {
+          pv_op.run(pT, vT, o1);
+        } else if (d == 64) {
+          pv_op.run(pT, vT, o2);
+        } else {
+          pv_op.run(pT, vT, o3);
+        }
+      }
+    }
+  }
+
+  // Row r of output tile c holds dimensions 32 c + 2 fn to 32 c + 2 fn + 7 of head fm + 8 r.
+  #pragma clang loop unroll(full)
+  for (ushort r = 0; r < 2; ++r) {
+    if (r == 0 ? fm >= KVGroup : !second_head) {
+      continue;
+    }
+    const float inverse = row_sum[r] == 0 ? 0 : fast::divide(1.0f, row_sum[r]);
+    device real* o = out + (t * H + (r == 0 ? h0 : h1)) * 256 + dims;
+    #pragma clang loop unroll(full)
+    for (ushort c = 0; c < 4; ++c) {
+      vec<real, 8> w;
+      #pragma clang loop unroll(full)
+      for (ushort j = 0; j < 4; ++j) {
+        const float e0 = c == 0 ? o0[4 * r + j] : c == 1 ? o1[4 * r + j] : c == 2 ? o2[4 * r + j] : o3[4 * r + j];
+        const float e1 = c == 0 ? o0[8 + 4 * r + j] : c == 1 ? o1[8 + 4 * r + j] : c == 2 ? o2[8 + 4 * r + j] : o3[8 + 4 * r + j];
+        w[j] = real(e0 * inverse);
+        w[4 + j] = real(e1 * inverse);
+      }
+      *(device vec<real, 8>*)(o + 32 * c) = w;
+    }
+  }
+}
+)";
   return source.ToString();
 }

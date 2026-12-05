@@ -16,6 +16,8 @@ struct NASparseIndexedAttentionKernel {
   static constexpr uint16_t threadgroupRowBlock = 32;
   static constexpr uint16_t threadgroupHeadDimensionD128 = 128;
   static constexpr uint16_t threadgroupRowBlockD128 = 64;
+  static constexpr uint16_t groupedD256HeadDimension = 256;
+  static constexpr uint16_t groupedD256SIMDGroups = 2;
   static constexpr uint16_t dimBlock = 128;
   // Threadgroup64TwoPass: both passes multiply groups of 64 heads, which must tile
   // H, with 4 cooperating SIMD groups. A token chunk's probabilities take about
@@ -44,7 +46,7 @@ struct NASparseIndexedAttentionKernel {
 
   uint32_t threadgroupMemoryAllocation() const noexcept;
   MTL::Size threadgroupSize() const noexcept;
-  MTL::Size threadgroupsPerGrid(uint32_t T, uint32_t H) const noexcept;
+  MTL::Size threadgroupsPerGrid(uint32_t T, uint32_t H, uint32_t kvGroup = 0) const noexcept;
 
   // The two-pass values kernel computes one dimBlock-wide output slice per workgroup.
   uint32_t valuesThreadgroupMemoryAllocation() const noexcept;
@@ -63,6 +65,7 @@ private:
   std::string createThreadgroupSource() const noexcept;
   std::string createThreadgroupD128Source() const noexcept;
   std::string createThreadgroupTwoPassSource() const noexcept;
+  std::string createGroupedD256Source() const noexcept;
   std::string sparsePreamble() const noexcept;
   static std::string probabilityPeak() noexcept;
   static std::string causalDenseRange() noexcept;

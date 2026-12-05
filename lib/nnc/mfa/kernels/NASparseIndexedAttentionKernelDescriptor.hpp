@@ -10,6 +10,8 @@ enum class NASparseIndexedAttentionVariant : uint32_t {
   Threadgroup64D128 = 4,
   // Probabilities for 64 heads go to scratch; values run per output slice.
   Threadgroup64TwoPass = 5,
+  // Grouped heads (up to 16 per key-value head) of 256-wide keys and values, causal blocks of 4.
+  GroupedD256 = 6,
 };
 
 struct NASparseIndexedAttentionKernelDescriptor {

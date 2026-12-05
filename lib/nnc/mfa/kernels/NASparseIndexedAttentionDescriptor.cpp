@@ -18,6 +18,10 @@ bool NASparseIndexedAttentionDescriptor::operator==(const NASparseIndexedAttenti
   loadRows == rhs.loadRows &&
   H == rhs.H &&
   (loadK ? (K == 0) == (rhs.K == 0) : K == rhs.K) &&
+  valueOffset == rhs.valueOffset &&
+  rowStride == rhs.rowStride &&
+  kvGroup == rhs.kvGroup &&
+  kvHeadStride == rhs.kvHeadStride &&
   isCausal == rhs.isCausal &&
   slidingWindow == rhs.slidingWindow &&
   blockSize == rhs.blockSize &&
@@ -33,6 +37,8 @@ std::size_t std::hash<NASparseIndexedAttentionDescriptor>::operator()(const NASp
   seed = combine_64(seed, pack_64(simd::uint2 { (unsigned int)hash.memoryPrecision.value, hash.loadM ? 0 : hash.T }));
   seed = combine_64(seed, pack_64(simd::uint2 { hash.loadRows ? 0 : hash.denseRows, hash.loadRows ? 0 : hash.sparseRows }));
   seed = combine_64(seed, pack_64(simd::uint2 { hash.H, hash.loadK ? (hash.K == 0 ? 1u : 0u) : hash.K }));
+  seed = combine_64(seed, pack_64(simd::uint2 { hash.valueOffset, hash.rowStride }));
+  seed = combine_64(seed, pack_64(simd::uint2 { hash.kvGroup, hash.kvHeadStride }));
   seed = combine_64(seed, pack_64(simd::uint2 { hash.sinkHeadStride, hash.isCausal ? 1u : 0u }));
   seed = combine_32(seed, hash.slidingWindow);
   seed = combine_32(seed, hash.blockSize);
@@ -80,6 +86,12 @@ std::pair<NASparseIndexedAttentionKernelDescriptor, PipelineValue<NASparseIndexe
     constants->setConstantValue(&scale, MTL::DataTypeFloat, NS::UInteger(7));
     constants->setConstantValue(&slidingWindow, MTL::DataTypeUInt, NS::UInteger(8));
     constants->setConstantValue(&blockSize, MTL::DataTypeUInt, NS::UInteger(9));
+    if (variant == NASparseIndexedAttentionVariant::GroupedD256) {
+      constants->setConstantValue(&valueOffset, MTL::DataTypeUInt, NS::UInteger(10));
+      constants->setConstantValue(&rowStride, MTL::DataTypeUInt, NS::UInteger(11));
+      constants->setConstantValue(&kvGroup, MTL::DataTypeUInt, NS::UInteger(12));
+      constants->setConstantValue(&kvHeadStride, MTL::DataTypeUInt, NS::UInteger(13));
+    }
     NS::String* swiftName = NS::String::string(functionName, NS::UTF8StringEncoding);
     NS::Error* error = nil;
     auto function = NS::TransferPtr(library->newFunction(swiftName, constants.get(), &error));

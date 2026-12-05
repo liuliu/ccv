@@ -19,6 +19,11 @@ struct NASparseIndexedAttentionDescriptor {
   uint32_t sparseRows = 0;
   uint32_t H = 0;
   uint32_t K = 0;
+  // Row layout for GroupedD256, as ccv_nnc_mfa_sparse_indexed_attention_params_t has them.
+  uint32_t valueOffset = 0;
+  uint32_t rowStride = 0;
+  uint32_t kvGroup = 0;
+  uint32_t kvHeadStride = 0;
   bool isCausal = false;
   uint32_t slidingWindow = 0;
   uint32_t blockSize = 1;

@@ -169,10 +169,16 @@ static int _ccv_nnc_sparse_indexed_attention_forw(const ccv_nnc_cmd_t cmd, const
 			return CCV_NNC_EXEC_INVALID;
 		// The D=512 two-pass neural accelerator kernels stage rows as 16-byte vectors.
 		const int na_shape = kv_is_shared && H == 64 && ((D == 512 && dense_k->dataof % 16 == 0 && sparse_k->dataof % 16 == 0) || (D == 128 && K > 0));
-		const int use_neural_accelerators = !use_r1 && mtl_data_type != 3 && na_shape && !(ccv_nnc_flags() & CCV_NNC_DISABLE_MFA_NEURAL_ACCELERATORS) && ccv_nnc_mfa_has_neural_accelerators(context);
+		// Grouped heads of 256-wide keys and values, causal in blocks of 4 as Qwen4's prefill
+		// runs them, read as 16-byte vectors.
+		const size_t vector_elements = 16 / element_size;
+		const int grouped_na_shape = D == 256 && value_dim == 256 && H / kv_heads <= 16 && K > 0 && is_causal && block_size == 4 && !attention_sinks &&
+			q->dataof % 16 == 0 && dense_k->dataof % 16 == 0 && sparse_k->dataof % 16 == 0 && out->dataof % 16 == 0 &&
+			row_stride % vector_elements == 0 && (kv_heads == 1 || kv_head_stride % vector_elements == 0) && value_offset % vector_elements == 0;
+		const int use_neural_accelerators = !use_r1 && mtl_data_type != 3 && (na_shape || grouped_na_shape) && !(ccv_nnc_flags() & CCV_NNC_DISABLE_MFA_NEURAL_ACCELERATORS) && ccv_nnc_mfa_has_neural_accelerators(context);
 		if (!use_neural_accelerators && D > 512)
 			return CCV_NNC_EXEC_INVALID;
-		const uint32_t variant = use_neural_accelerators ? ((D == 128) ? 4 : 3) : 0;
+		const uint32_t variant = use_neural_accelerators ? ((D == 256) ? 6 : ((D == 128) ? 4 : 3)) : 0;
 		const ccv_nnc_mfa_sparse_indexed_attention_params_t params = {
 			.data_type = mtl_data_type,
 			.use_neural_accelerators = (uint8_t)use_neural_accelerators,

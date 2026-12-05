@@ -16510,18 +16510,30 @@ TEST_CASE("sparse indexed attention reads keys and values from rows of several k
 		int datatype, T, H, kv_heads, D, value_dim, value_offset, row_width, rows, K;
 		float tolerance;
 	} cases[] = {
+		// The kernels are within 2.5e-4 of the reference here; tighter tolerances catch a score
+		// that misses half its dimensions (about 2e-2) in every case of both types.
 		// One query: direct (few rows) and split-reduce (many rows) decode.
-		{ CCV_16F, 1, 16, 2, 256, 256, 256, 512, 203, 40, 1e-2 },
-		{ CCV_16F, 1, 16, 2, 256, 256, 256, 512, 4099, 512, 1e-2 },
-		{ CCV_16BF, 1, 16, 2, 256, 256, 256, 512, 203, 40, 5e-2 },
+		{ CCV_16F, 1, 16, 2, 256, 256, 256, 512, 203, 40, 2e-3 },
+		{ CCV_16F, 1, 16, 2, 256, 256, 256, 512, 4099, 512, 2e-3 },
+		{ CCV_16BF, 1, 16, 2, 256, 256, 256, 512, 203, 40, 5e-3 },
 		// A few causal queries, as a speculative verify runs.
-		{ CCV_16F, 3, 16, 2, 256, 256, 256, 512, 50, 12, 1e-2 },
-		// Prefill chunks take the generic kernel.
-		{ CCV_16F, 32, 16, 2, 256, 256, 256, 512, 101, 20, 1e-2 },
+		{ CCV_16F, 3, 16, 2, 256, 256, 256, 512, 50, 12, 2e-3 },
+		// Prefill chunks: with neural accelerators, FP16 and BF16 take the grouped kernel for
+		// 256-wide heads, FP32 the generic kernel. Selections of every length, causal tails of 0
+		// to 3 rows, and groups of 8 or 16 heads of one or two key-value heads.
+		{ CCV_16F, 32, 16, 2, 256, 256, 256, 512, 101, 20, 2e-3 },
+		{ CCV_16F, 67, 16, 2, 256, 256, 256, 512, 4099, 512, 2e-3 },
+		{ CCV_16BF, 40, 16, 2, 256, 256, 256, 512, 1030, 77, 5e-3 },
+		{ CCV_16F, 21, 8, 1, 256, 256, 256, 512, 203, 9, 2e-3 },
+		{ CCV_16F, 19, 16, 1, 256, 256, 256, 512, 203, 33, 2e-3 },
+		// Partial head groups (< 8 and 9..15 query heads per key-value head).
+		{ CCV_16F, 17, 6, 2, 256, 256, 256, 512, 203, 15, 2e-3 },
+		{ CCV_16F, 17, 11, 1, 256, 256, 256, 512, 203, 19, 2e-3 },
+		{ CCV_16BF, 17, 26, 2, 256, 256, 256, 512, 203, 19, 5e-3 },
 		{ CCV_32F, 9, 16, 2, 256, 256, 256, 512, 101, 20, 1e-4 },
 		// Narrower values after a gap, one key-value head, and heads that do not fill a threadgroup.
-		{ CCV_16F, 1, 6, 1, 128, 64, 160, 256, 97, 9, 1e-2 },
-		{ CCV_16F, 13, 6, 3, 128, 64, 160, 256, 97, 9, 1e-2 },
+		{ CCV_16F, 1, 6, 1, 128, 64, 160, 256, 97, 9, 2e-3 },
+		{ CCV_16F, 13, 6, 3, 128, 64, 160, 256, 97, 9, 2e-3 },
 	};
 	int i;
 	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
