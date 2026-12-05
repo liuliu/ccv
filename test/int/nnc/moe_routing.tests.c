@@ -348,6 +348,10 @@ static int _moe_routing_records(const ccv_nnc_tensor_t* const tokens, const ccv_
 	return position == pair_count;
 }
 
+// With columns > 0, MPS reads the logits as the first columns of each row of a wider tensor whose
+// other columns would win the routing.
+static int _moe_routing_logits_padding = 0;
+
 static moe_routing_mps_result_t _moe_routing_mps_case(const int token_count, const int expert_count, const int kth, const int hidden, const int preselected, const int disable_mfa, const int routing_datatype, const int activation_datatype, const int command_flags, const float normalization_epsilon, const float logit_shift)
 {
 	const int pair_count = token_count * kth;
@@ -382,6 +386,14 @@ static moe_routing_mps_result_t _moe_routing_mps_case(const int token_count, con
 	hlogits_params.datatype = routing_datatype;
 	logits_params.datatype = routing_datatype;
 	ccv_nnc_tensor_t* const hlogits = ccv_nnc_tensor_new(0, hlogits_params, 0);
+	const int padding = _moe_routing_logits_padding;
+	ccv_nnc_tensor_param_t hwide_params = hlogits_params;
+	ccv_nnc_tensor_param_t wide_params = logits_params;
+	hwide_params.dim[1] = wide_params.dim[1] = expert_count + padding;
+	ccv_nnc_tensor_t* const hlogits_wide = ccv_nnc_tensor_new(0, hwide_params, 0);
+	ccv_nnc_tensor_t* const logits_wide = ccv_nnc_tensor_new(0, wide_params, 0);
+	int logits_stride[CCV_NNC_MAX_DIM_ALLOC] = {expert_count + padding, 1};
+	ccv_nnc_tensor_view_t* const logits_view = ccv_nnc_tensor_view_new(logits_wide, logits_params, DIM_ALLOC(), logits_stride);
 	ccv_nnc_tensor_t* const hroute = ccv_nnc_tensor_new(0, hroute_params, 0);
 	ccv_nnc_tensor_t* const hactivation = ccv_nnc_tensor_new(0, hactivation_params, 0);
 	ccv_nnc_tensor_t* const expected_gathered = ccv_nnc_tensor_new(0, hgathered_params, 0);
@@ -389,7 +401,6 @@ static moe_routing_mps_result_t _moe_routing_mps_case(const int token_count, con
 	ccv_nnc_tensor_t* const expected_tokens = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32S, pair_count), 0);
 	ccv_nnc_tensor_t* const expected_experts = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32S, group_count), 0);
 	ccv_nnc_tensor_t* const expected_counts = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32S, group_count), 0);
-	ccv_nnc_tensor_t* const logits = ccv_nnc_tensor_new(0, logits_params, 0);
 	ccv_nnc_tensor_t* const route = ccv_nnc_tensor_new(0, route_params, 0);
 	ccv_nnc_tensor_t* const activation = ccv_nnc_tensor_new(0, activation_params, 0);
 	ccv_nnc_tensor_t* const gathered = ccv_nnc_tensor_new(0, gathered_params, 0);
@@ -419,6 +430,19 @@ static moe_routing_mps_result_t _moe_routing_mps_case(const int token_count, con
 	else
 		ccv_float_to_half_precision(logits_values, (uint16_t*)hlogits->data.f16, logits_count);
 	free(logits_values);
+	{
+		const size_t element_size = CCV_GET_DATA_TYPE_SIZE(routing_datatype);
+		float junk[8] = {64, 64, 64, 64, 64, 64, 64, 64};
+		uint16_t half_junk[8];
+		ccv_float_to_half_precision(junk, half_junk, 8);
+		for (i = 0; i < token_count; i++)
+		{
+			memcpy(hlogits_wide->data.u8 + (size_t)i * (expert_count + padding) * element_size, hlogits->data.u8 + (size_t)i * expert_count * element_size, expert_count * element_size);
+			int j;
+			for (j = 0; j < padding; j++)
+				memcpy(hlogits_wide->data.u8 + ((size_t)i * (expert_count + padding) + expert_count + j) * element_size, routing_datatype == CCV_32F ? (void*)junk : (void*)half_junk, element_size);
+		}
+	}
 	if (preselected)
 	{
 		for (i = 0; i < token_count; i++)
@@ -462,13 +486,13 @@ static moe_routing_mps_result_t _moe_routing_mps_case(const int token_count, con
 	ccv_nnc_stream_context_t* const stream = ccv_nnc_stream_context_new(CCV_STREAM_CONTEXT_GPU);
 	if (result.status == CCV_NNC_EXEC_SUCCESS)
 		result.status = ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0,
-			TENSOR_LIST(hlogits, hroute, hactivation), TENSOR_LIST(logits, route, activation), stream);
+			TENSOR_LIST(hlogits_wide, hroute, hactivation), TENSOR_LIST(logits_wide, route, activation), stream);
 	ccv_nnc_cmd_t mps_cmd = CMD_MOE_ROUTING_FORWARD_FLAGS(kth, 1.25f, preselected, command_flags);
 	mps_cmd.backend = CCV_NNC_BACKEND_MPS;
 	mps_cmd.info.moe_routing.normalization_epsilon = normalization_epsilon;
 	if (result.status == CCV_NNC_EXEC_SUCCESS)
 		result.status = ccv_nnc_cmd_exec(mps_cmd, ccv_nnc_no_hint, 0,
-			TENSOR_LIST(logits, route, activation), TENSOR_LIST(gathered, weights, tokens, experts, counts), stream);
+			TENSOR_LIST(padding ? (ccv_nnc_tensor_t*)logits_view : logits_wide, route, activation), TENSOR_LIST(gathered, weights, tokens, experts, counts), stream);
 	if (result.status == CCV_NNC_EXEC_SUCCESS)
 		result.status = ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0,
 			TENSOR_LIST(gathered, weights, tokens, experts, counts),
@@ -521,7 +545,9 @@ static moe_routing_mps_result_t _moe_routing_mps_case(const int token_count, con
 	ccv_nnc_tensor_free(gathered);
 	ccv_nnc_tensor_free(activation);
 	ccv_nnc_tensor_free(route);
-	ccv_nnc_tensor_free(logits);
+	ccv_nnc_tensor_view_free(logits_view);
+	ccv_nnc_tensor_free(logits_wide);
+	ccv_nnc_tensor_free(hlogits_wide);
 	ccv_nnc_tensor_free(expected_counts);
 	ccv_nnc_tensor_free(expected_experts);
 	ccv_nnc_tensor_free(expected_tokens);
@@ -613,6 +639,138 @@ TEST_CASE("moe routing sigmoid scoring MFA and MPSGraph paths match CPU")
 	REQUIRE(saturated_graph.metadata_match, "sigmoid half-precision MPSGraph metadata should match CPU with saturated scores");
 	REQUIRE(saturated_graph.gathered_match, "sigmoid half-precision MPSGraph gathered activations should match CPU exactly");
 	REQUIRE(saturated_graph.max_weight_difference <= 5e-4f, "sigmoid half-precision MPSGraph weights should match CPU with saturated scores");
+}
+
+TEST_CASE("moe routing softmax scoring selects and normalizes with softmax on CPU")
+{
+	const int token_count = 2;
+	const int expert_count = 16;
+	const int kth = 4;
+	const int hidden = 3;
+	ccv_nnc_tensor_t* const logits = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, token_count, expert_count), 0);
+	ccv_nnc_tensor_t* const bias = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, expert_count), 0);
+	ccv_nnc_tensor_t* const activation = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, token_count, hidden), 0);
+	ccv_nnc_tensor_t* const gathered = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, token_count * kth, hidden), 0);
+	ccv_nnc_tensor_t* const weights = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, token_count * kth), 0);
+	ccv_nnc_tensor_t* const tokens = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32S, token_count * kth), 0);
+	ccv_nnc_tensor_t* const experts = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32S, ccv_min(token_count * kth, expert_count)), 0);
+	ccv_nnc_tensor_t* const counts = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32S, ccv_min(token_count * kth, expert_count)), 0);
+	int i, j;
+	for (i = 0; i < token_count * expert_count; i++)
+		logits->data.f32[i] = (float)(((i * 7) % 23) - 11) * 0.37f;
+	// The bias changes which experts are selected, but not their weights.
+	for (i = 0; i < expert_count; i++)
+		bias->data.f32[i] = (i % 3 == 0) ? 0.3f : 0;
+	for (i = 0; i < token_count * hidden; i++)
+		activation->data.f32[i] = (float)i;
+	ccv_nnc_cmd_t cmd = CMD_MOE_ROUTING_FORWARD_FLAGS(kth, 2.5f, 0, CCV_NNC_MOE_ROUTING_SOFTMAX);
+	cmd.info.moe_routing.normalization_epsilon = 1e-20f;
+	REQUIRE_EQ(ccv_nnc_cmd_exec(cmd, ccv_nnc_no_hint, 0,
+		TENSOR_LIST(logits, bias, activation), TENSOR_LIST(gathered, weights, tokens, experts, counts), 0),
+		CCV_NNC_EXEC_SUCCESS, "softmax CPU routing should execute");
+	// Independent reference: per token, pick the top-k of softmax + bias, then normalize the unbiased softmax.
+	float expected_weight[2][16];
+	for (i = 0; i < token_count; i++)
+	{
+		float score[16];
+		int chosen[16] = {0};
+		double total = 0;
+		for (j = 0; j < expert_count; j++)
+			total += exp((double)logits->data.f32[i * expert_count + j]);
+		for (j = 0; j < expert_count; j++)
+			score[j] = (float)(exp((double)logits->data.f32[i * expert_count + j]) / total);
+		float sum = 0;
+		int slot;
+		for (slot = 0; slot < kth; slot++)
+		{
+			int best = -1;
+			for (j = 0; j < expert_count; j++)
+				if (!chosen[j] && (best < 0 || score[j] + bias->data.f32[j] > score[best] + bias->data.f32[best]))
+					best = j;
+			chosen[best] = 1;
+			sum += score[best];
+		}
+		for (j = 0; j < expert_count; j++)
+			expected_weight[i][j] = chosen[j] ? score[j] / (sum + 1e-20f) * 2.5f : 0;
+	}
+	int position = 0;
+	int matched = 0;
+	for (i = 0; i < ccv_min(token_count * kth, expert_count); i++)
+	{
+		int c;
+		for (c = 0; c < counts->data.i32[i]; c++, position++)
+		{
+			const int token = tokens->data.i32[position];
+			const int expert = experts->data.i32[i];
+			REQUIRE(expected_weight[token][expert] > 0, "routed expert should be in the softmax top-k");
+			REQUIRE_EQ_WITH_TOLERANCE(weights->data.f32[position], expected_weight[token][expert], 1e-6, "route weight should be the normalized softmax score");
+			++matched;
+		}
+	}
+	REQUIRE_EQ(matched, token_count * kth, "every token should route to kth experts");
+	ccv_nnc_tensor_free(counts);
+	ccv_nnc_tensor_free(experts);
+	ccv_nnc_tensor_free(tokens);
+	ccv_nnc_tensor_free(weights);
+	ccv_nnc_tensor_free(gathered);
+	ccv_nnc_tensor_free(activation);
+	ccv_nnc_tensor_free(bias);
+	ccv_nnc_tensor_free(logits);
+}
+
+TEST_CASE("moe routing softmax scoring MFA and MPSGraph paths match CPU")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_MOE_ROUTING_FORWARD, CCV_NNC_BACKEND_MPS));
+	const int flags = CCV_NNC_MOE_ROUTING_SOFTMAX;
+	const moe_routing_mps_result_t cases[] = {
+		// Qwen4's decode: 256 experts, top 8, one input token.
+		_moe_routing_mps_case(1, 256, 8, 2048, 0, 0, CCV_32F, CCV_32F, flags | CCV_NNC_MOE_ROUTING_SINGLE_INPUT_TOKEN, 1e-20f, 0),
+		// The same shape with sigmoid scoring, so the cached pipelines must not be shared.
+		_moe_routing_mps_case(1, 256, 8, 2048, 0, 0, CCV_32F, CCV_32F, CCV_NNC_MOE_ROUTING_SIGMOID | CCV_NNC_MOE_ROUTING_SINGLE_INPUT_TOKEN, 1e-20f, 0),
+		_moe_routing_mps_case(1, 288, 8, 4096, 0, 0, CCV_32F, CCV_16BF, flags | CCV_NNC_MOE_ROUTING_SINGLE_INPUT_TOKEN, 1e-20f, 0),
+		_moe_routing_mps_case(1, 288, 8, 4096, 0, 1, CCV_32F, CCV_16BF, flags | CCV_NNC_MOE_ROUTING_SINGLE_INPUT_TOKEN, 1e-20f, 0),
+		// A few tokens take the MFA kernel unless it is disabled; more take MPSGraph.
+		_moe_routing_mps_case(7, 256, 8, 65, 0, 0, CCV_32F, CCV_32F, flags, 1e-20f, 0),
+		_moe_routing_mps_case(7, 256, 8, 65, 0, 1, CCV_32F, CCV_32F, flags, 1e-20f, 0),
+		_moe_routing_mps_case(33, 256, 8, 65, 0, 0, CCV_32F, CCV_32F, flags, 1e-20f, 0),
+		_moe_routing_mps_case(1, 288, 8, 128, 0, 0, CCV_16F, CCV_16F, flags, 0, -4),
+		_moe_routing_mps_case(2, 288, 8, 128, 0, 0, CCV_16F, CCV_16F, flags, 0, 4),
+		_moe_routing_mps_case(2, 288, 8, 128, 0, 1, CCV_16F, CCV_16F, flags, 0, 4),
+		// Preselected softmax covers the multi-SIMD softmax branch in moe_routing_t1 and moe_routing_tn.
+		_moe_routing_mps_case(1, 256, 8, 128, 1, 0, CCV_16F, CCV_16BF, flags, 1e-20f, 0),
+		_moe_routing_mps_case(7, 256, 8, 65, 1, 0, CCV_32F, CCV_32F, flags, 1e-20f, 0),
+	};
+	int i;
+	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+	{
+		REQUIRE_EQ(cases[i].status, CCV_NNC_EXEC_SUCCESS, "softmax routing case %d should execute", i);
+		REQUIRE(cases[i].metadata_match, "softmax routing case %d metadata should match CPU", i);
+		REQUIRE(cases[i].gathered_match, "softmax routing case %d gathered activations should match CPU exactly", i);
+		REQUIRE(cases[i].max_weight_difference <= 5e-4f, "softmax routing case %d weights should match CPU, difference %g", i, cases[i].max_weight_difference);
+	}
+}
+
+TEST_CASE("moe routing reads logits as rows of a wider tensor on MPS")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_MOE_ROUTING_FORWARD, CCV_NNC_BACKEND_MPS));
+	// Qwen4's router logits with the shared expert's gate logit after them.
+	_moe_routing_logits_padding = 1;
+	const int flags = CCV_NNC_MOE_ROUTING_SOFTMAX;
+	const moe_routing_mps_result_t cases[] = {
+		_moe_routing_mps_case(1, 256, 8, 2048, 0, 0, CCV_32F, CCV_32F, flags | CCV_NNC_MOE_ROUTING_SINGLE_INPUT_TOKEN, 1e-20f, 0),
+		_moe_routing_mps_case(7, 256, 8, 65, 0, 0, CCV_32F, CCV_32F, flags, 1e-20f, 0),
+		_moe_routing_mps_case(33, 256, 8, 65, 0, 0, CCV_32F, CCV_32F, flags, 1e-20f, 0),
+		_moe_routing_mps_case(7, 288, 8, 128, 0, 0, CCV_16F, CCV_16F, CCV_NNC_MOE_ROUTING_SIGMOID, 0, 0),
+	};
+	_moe_routing_logits_padding = 0;
+	int i;
+	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+	{
+		REQUIRE_EQ(cases[i].status, CCV_NNC_EXEC_SUCCESS, "strided logits case %d should execute", i);
+		REQUIRE(cases[i].metadata_match, "strided logits case %d metadata should match CPU", i);
+		REQUIRE(cases[i].gathered_match, "strided logits case %d gathered activations should match CPU exactly", i);
+		REQUIRE(cases[i].max_weight_difference <= 5e-4f, "strided logits case %d weights should match CPU, difference %g", i, cases[i].max_weight_difference);
+	}
 }
 
 TEST_CASE("multi-token moe routing ignores the single input token flag and matches CPU")

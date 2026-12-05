@@ -33,8 +33,10 @@ static MPSGraphTensor* _ccv_nnc_moe_routing_stable_log1p(MPSGraph* const graph, 
 	return [graph selectWithPredicateTensor:unchanged truePredicateTensor:x falsePredicateTensor:y name:nil];
 }
 
-static MPSGraphTensor* _ccv_nnc_moe_routing_probabilities(MPSGraph* const graph, MPSGraphTensor* const logits, const int sigmoid)
+static MPSGraphTensor* _ccv_nnc_moe_routing_probabilities(MPSGraph* const graph, MPSGraphTensor* const logits, const int sigmoid, const int softmax)
 {
+	if (softmax)
+		return [graph softMaxWithTensor:logits axis:1 name:nil];
 	if (sigmoid)
 		return [graph sigmoidWithTensor:logits name:nil];
 	MPSGraphTensor* const zero = [graph constantWithScalar:0.0 dataType:logits.dataType];
@@ -89,8 +91,9 @@ static int _ccv_nnc_moe_routing_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint
 	const int group_count = ccv_min(pair_count, expert_count);
 	const int single_input_token = token_count == 1 && (cmd.info.moe_routing.flags & CCV_NNC_MOE_ROUTING_SINGLE_INPUT_TOKEN);
 	const int sigmoid = !!(cmd.info.moe_routing.flags & CCV_NNC_MOE_ROUTING_SIGMOID);
+	const int softmax = !!(cmd.info.moe_routing.flags & CCV_NNC_MOE_ROUTING_SOFTMAX);
 	const int gathered_rows = single_input_token ? 1 : pair_count;
-	if (kth <= 0 || expert_count < kth || token_count <= 0 || hidden <= 0 || cmd.info.moe_routing.weight_scale <= 0 ||
+	if ((sigmoid && softmax) || kth <= 0 || expert_count < kth || token_count <= 0 || hidden <= 0 || cmd.info.moe_routing.weight_scale <= 0 ||
 		!isfinite(cmd.info.moe_routing.normalization_epsilon) || cmd.info.moe_routing.normalization_epsilon < 0 ||
 		(cmd.info.moe_routing.preselected != 0 && cmd.info.moe_routing.preselected != 1) ||
 		ccv_nnc_tensor_nd(logits->info.dim) != 2 || ccv_nnc_tensor_nd(activation->info.dim) != 2 || activation->info.dim[0] != token_count ||
@@ -101,7 +104,8 @@ static int _ccv_nnc_moe_routing_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint
 		gathered->info.dim[0] != gathered_rows || gathered->info.dim[1] != hidden ||
 		ccv_nnc_tensor_count(route_weights->info) != pair_count || ccv_nnc_tensor_count(token_indices->info) != pair_count ||
 		ccv_nnc_tensor_count(expert_indices->info) != group_count || ccv_nnc_tensor_count(expert_counts->info) != group_count ||
-		!CCV_IS_TENSOR_CONTIGUOUS(logits) || !CCV_IS_TENSOR_CONTIGUOUS(route) ||
+		// Logits may be rows of a wider tensor.
+		(!CCV_IS_TENSOR_CONTIGUOUS(logits) && logits->stride[1] != 1) || !CCV_IS_TENSOR_CONTIGUOUS(route) ||
 		!CCV_IS_TENSOR_CONTIGUOUS(activation) || !CCV_IS_TENSOR_CONTIGUOUS(gathered) ||
 		!CCV_IS_TENSOR_CONTIGUOUS(route_weights) || !CCV_IS_TENSOR_CONTIGUOUS(token_indices) ||
 		!CCV_IS_TENSOR_CONTIGUOUS(expert_indices) || !CCV_IS_TENSOR_CONTIGUOUS(expert_counts))
@@ -139,6 +143,8 @@ static int _ccv_nnc_moe_routing_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint
 					.normalization_epsilon = cmd.info.moe_routing.normalization_epsilon,
 					.sigmoid = (uint32_t)sigmoid,
 					.token_count = (uint32_t)token_count,
+					.softmax = (uint32_t)softmax,
+					.logits_stride = (uint32_t)(CCV_IS_TENSOR_CONTIGUOUS(logits) ? expert_count : logits->stride[0]),
 				};
 				ccv_nnc_mfa_prepare_moe_routing(context, params);
 				mtl_command_batch_t* const command_batch = ccv_nnc_stream_context_start_command_batch(stream_context);
@@ -176,7 +182,7 @@ static int _ccv_nnc_moe_routing_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint
 			[input_tensors addObject:input_activation];
 			[input_shapes addObject:ccv_nnc_mps_graph_tensor_input_shape(activation, activation->info.dim, activation->stride)];
 
-			if (cmd.info.moe_routing.normalization_epsilon > 0 || sigmoid ||
+			if (cmd.info.moe_routing.normalization_epsilon > 0 || sigmoid || softmax ||
 				(!cmd.info.moe_routing.preselected && route->info.datatype != logits->info.datatype))
 			{
 				// Compute scores and normalization in FP32 so small scores and epsilon survive FP16 inputs,
@@ -187,7 +193,7 @@ static int _ccv_nnc_moe_routing_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint
 				if (!cmd.info.moe_routing.preselected && mps_route.dataType != MPSDataTypeFloat32)
 					mps_route = [graph castTensor:mps_route toType:MPSDataTypeFloat32 name:nil];
 			}
-			MPSGraphTensor* const probabilities = _ccv_nnc_moe_routing_probabilities(graph, mps_logits, sigmoid);
+			MPSGraphTensor* const probabilities = _ccv_nnc_moe_routing_probabilities(graph, mps_logits, sigmoid, softmax);
 			MPSGraphTensor* selected;
 			if (cmd.info.moe_routing.preselected)
 				selected = mps_route;

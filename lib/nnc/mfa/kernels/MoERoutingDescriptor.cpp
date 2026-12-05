@@ -16,7 +16,9 @@ bool MoERoutingDescriptor::operator==(const MoERoutingDescriptor& rhs) const
 		singleInputToken == rhs.singleInputToken &&
 		normalizationEpsilon == rhs.normalizationEpsilon &&
 		sigmoid == rhs.sigmoid &&
-		tokenCount == rhs.tokenCount;
+		tokenCount == rhs.tokenCount &&
+		softmax == rhs.softmax &&
+		logitsStride == rhs.logitsStride;
 }
 
 std::size_t std::hash<MoERoutingDescriptor>::operator()(const MoERoutingDescriptor& hash) const noexcept
@@ -35,6 +37,8 @@ std::size_t std::hash<MoERoutingDescriptor>::operator()(const MoERoutingDescript
 	seed = combine_64(seed, std::hash<float>()(hash.normalizationEpsilon));
 	seed = combine_32(seed, hash.sigmoid ? 1 : 0);
 	seed = combine_32(seed, hash.tokenCount);
+	seed = combine_32(seed, hash.softmax ? 1 : 0);
+	seed = combine_32(seed, hash.logitsStride);
 	return seed;
 }
 
@@ -64,6 +68,8 @@ std::pair<MoERoutingKernelDescriptor, PipelineValue<MoERoutingKernel>*> MoERouti
 	constants->setConstantValue(&normalizationEpsilon, MTL::DataTypeFloat, NS::UInteger(6));
 	constants->setConstantValue(&sigmoid, MTL::DataTypeBool, NS::UInteger(7));
 	constants->setConstantValue(&tokenCount, MTL::DataTypeUInt, NS::UInteger(8));
+	constants->setConstantValue(&softmax, MTL::DataTypeBool, NS::UInteger(9));
+	constants->setConstantValue(&logitsStride, MTL::DataTypeUInt, NS::UInteger(10));
 	NS::Error* error = nil;
 	auto function = NS::TransferPtr(iterator->second->library->newFunction(NS::String::string(tokenCount > 1 ? "moe_routing_tn" : "moe_routing_t1", NS::UTF8StringEncoding), constants.get(), &error));
 	CCV_NNC_MFA_CHECK_ERROR(error);

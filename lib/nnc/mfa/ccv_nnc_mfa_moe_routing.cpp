@@ -18,6 +18,8 @@ void ccv_nnc_mfa_prepare_moe_routing(ccv_nnc_mfa_context_t* context, ccv_nnc_mfa
 		params.normalization_epsilon,
 		params.sigmoid != 0,
 		params.token_count,
+		params.softmax != 0,
+		params.logits_stride,
 	};
 	auto pool = NS::AutoreleasePool::alloc()->init();
 	context->kernel_cache.findKernel<MoERoutingKernel, MoERoutingDescriptor, MoERoutingKernelDescriptor>(descriptor, context->device.get(), DeviceProperties());
@@ -51,6 +53,8 @@ void ccv_nnc_mfa_encode_moe_routing(ccv_nnc_mfa_context_t* context, ccv_nnc_mfa_
 		params.normalization_epsilon,
 		params.sigmoid != 0,
 		params.token_count,
+		params.softmax != 0,
+		params.logits_stride,
 	};
 	auto pool = NS::AutoreleasePool::alloc()->init();
 	auto pipeline_value = context->kernel_cache.findKernel<MoERoutingKernel, MoERoutingDescriptor, MoERoutingKernelDescriptor>(descriptor, context->device.get(), DeviceProperties());

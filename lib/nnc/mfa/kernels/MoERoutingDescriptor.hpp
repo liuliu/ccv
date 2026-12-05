@@ -34,6 +34,8 @@ struct MoERoutingDescriptor {
 	float normalizationEpsilon;
 	bool sigmoid;
 	uint32_t tokenCount;
+	bool softmax;
+	uint32_t logitsStride;
 
 	bool operator==(const MoERoutingDescriptor& rhs) const;
 	uint32_t executionSIMDGroups() const noexcept;

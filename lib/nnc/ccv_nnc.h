@@ -135,6 +135,7 @@ enum {
 enum {
 	CCV_NNC_MOE_ROUTING_SINGLE_INPUT_TOKEN = 0x1, /**< Avoid duplicating the activation when routing a single input token. */
 	CCV_NNC_MOE_ROUTING_SIGMOID = 0x2, /**< Score experts with sigmoid(logit) instead of sqrt(softplus(logit)). */
+	CCV_NNC_MOE_ROUTING_SOFTMAX = 0x4, /**< Score experts with the softmax of the token's logits instead of sqrt(softplus(logit)). */
 };
 
 /**

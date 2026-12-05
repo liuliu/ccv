@@ -23,6 +23,21 @@ static float _ccv_nnc_moe_routing_probability(const float logit, const int sigmo
 	return sqrtf(ccv_max(logit, 0) + log1pf(expf(-fabsf(logit))));
 }
 
+// Softmax over the token's experts, in place.
+static void _ccv_nnc_moe_routing_softmax(float* const probabilities, const int expert_count)
+{
+	float max_logit = probabilities[0];
+	int expert;
+	for (expert = 1; expert < expert_count; expert++)
+		max_logit = ccv_max(max_logit, probabilities[expert]);
+	double sum = 0;
+	for (expert = 0; expert < expert_count; expert++)
+		sum += (probabilities[expert] = expf(probabilities[expert] - max_logit));
+	const float inverse = (float)(1.0 / sum);
+	for (expert = 0; expert < expert_count; expert++)
+		probabilities[expert] *= inverse;
+}
+
 static int _ccv_nnc_moe_routing_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint, const int flags, ccv_nnc_tensor_t* const* const inputs, const int input_size, ccv_nnc_tensor_t* const* const outputs, const int output_size, ccv_nnc_stream_context_t* const stream_context)
 {
 	if (input_size != 3 || output_size != 5)
@@ -40,11 +55,16 @@ static int _ccv_nnc_moe_routing_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint
 	const int kth = cmd.info.moe_routing.kth;
 	const int token_count = logits->info.dim[0];
 	const int expert_count = logits->info.dim[1];
+	// Logits may be rows of a wider tensor.
+	const int logits_stride = CCV_IS_TENSOR_CONTIGUOUS(logits) ? expert_count : logits->stride[0];
 	const int hidden = activation->info.dim[1];
 	const int pair_count = token_count * kth;
 	const int group_count = ccv_min(pair_count, expert_count);
 	const int single_input_token = token_count == 1 && (cmd.info.moe_routing.flags & CCV_NNC_MOE_ROUTING_SINGLE_INPUT_TOKEN);
 	const int sigmoid = !!(cmd.info.moe_routing.flags & CCV_NNC_MOE_ROUTING_SIGMOID);
+	const int softmax = !!(cmd.info.moe_routing.flags & CCV_NNC_MOE_ROUTING_SOFTMAX);
+	if (sigmoid && softmax)
+		return CCV_NNC_EXEC_INVALID;
 	const int gathered_rows = single_input_token ? 1 : pair_count;
 	if (kth <= 0 || expert_count < kth || token_count <= 0 || hidden <= 0 || cmd.info.moe_routing.weight_scale <= 0 ||
 		!isfinite(cmd.info.moe_routing.normalization_epsilon) || cmd.info.moe_routing.normalization_epsilon < 0 ||
@@ -57,7 +77,7 @@ static int _ccv_nnc_moe_routing_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint
 		gathered->info.dim[0] != gathered_rows || gathered->info.dim[1] != hidden ||
 		ccv_nnc_tensor_count(route_weights->info) != pair_count || ccv_nnc_tensor_count(token_indices->info) != pair_count ||
 		ccv_nnc_tensor_count(expert_indices->info) != group_count || ccv_nnc_tensor_count(expert_counts->info) != group_count ||
-		!CCV_IS_TENSOR_CONTIGUOUS(logits) || !CCV_IS_TENSOR_CONTIGUOUS(route) ||
+		(!CCV_IS_TENSOR_CONTIGUOUS(logits) && logits->stride[1] != 1) || !CCV_IS_TENSOR_CONTIGUOUS(route) ||
 		!CCV_IS_TENSOR_CONTIGUOUS(activation) || !CCV_IS_TENSOR_CONTIGUOUS(gathered) ||
 		!CCV_IS_TENSOR_CONTIGUOUS(route_weights) || !CCV_IS_TENSOR_CONTIGUOUS(token_indices) ||
 		!CCV_IS_TENSOR_CONTIGUOUS(expert_indices) || !CCV_IS_TENSOR_CONTIGUOUS(expert_counts))
@@ -94,14 +114,17 @@ static int _ccv_nnc_moe_routing_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint
 		int expert;
 		if (logits->info.datatype == CCV_16F)
 		{
-			ccv_half_precision_to_float((const uint16_t*)logits->data.f16 + token * expert_count, probabilities, expert_count);
-			for (expert = 0; expert < expert_count; expert++)
-				probabilities[expert] = _ccv_nnc_moe_routing_probability(probabilities[expert], sigmoid);
+			ccv_half_precision_to_float((const uint16_t*)logits->data.f16 + (size_t)token * logits_stride, probabilities, expert_count);
+			if (!softmax)
+				for (expert = 0; expert < expert_count; expert++)
+					probabilities[expert] = _ccv_nnc_moe_routing_probability(probabilities[expert], sigmoid);
 		} else {
-			const float* const token_logits = logits->data.f32 + token * expert_count;
+			const float* const token_logits = logits->data.f32 + (size_t)token * logits_stride;
 			for (expert = 0; expert < expert_count; expert++)
-				probabilities[expert] = _ccv_nnc_moe_routing_probability(token_logits[expert], sigmoid);
+				probabilities[expert] = softmax ? token_logits[expert] : _ccv_nnc_moe_routing_probability(token_logits[expert], sigmoid);
 		}
+		if (softmax)
+			_ccv_nnc_moe_routing_softmax(probabilities, expert_count);
 		int slot;
 		if (cmd.info.moe_routing.preselected)
 		{

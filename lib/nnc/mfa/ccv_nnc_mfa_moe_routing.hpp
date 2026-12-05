@@ -14,6 +14,8 @@ typedef struct {
 	float normalization_epsilon;
 	uint32_t sigmoid;
 	uint32_t token_count;
+	uint32_t softmax;
+	uint32_t logits_stride; // Elements between tokens' logits.
 } ccv_nnc_mfa_moe_routing_params_t;
 
 #ifdef __cplusplus

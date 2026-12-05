@@ -36,15 +36,18 @@ typedef {{ACTIVATION_TYPE}} activation_t;
 typedef {{ROUTING_TYPE}} routing_t;
 typedef {{BIAS_TYPE}} bias_t;
 
-constant uint expert_count [[function_constant(0)]];
-constant uint kth [[function_constant(1)]];
-constant uint hidden [[function_constant(2)]];
-constant float weight_scale [[function_constant(3)]];
-constant bool preselected [[function_constant(4)]];
-constant bool single_input_token [[function_constant(5)]];
-constant float normalization_epsilon [[function_constant(6)]];
-constant bool sigmoid_scoring [[function_constant(7)]];
-constant uint token_count [[function_constant(8)]];
+constant uint ExpertCount [[function_constant(0)]];
+constant uint Kth [[function_constant(1)]];
+constant uint Hidden [[function_constant(2)]];
+constant float WeightScale [[function_constant(3)]];
+constant bool Preselected [[function_constant(4)]];
+constant bool SingleInputToken [[function_constant(5)]];
+constant float NormalizationEpsilon [[function_constant(6)]];
+constant bool SigmoidScoring [[function_constant(7)]];
+constant uint TokenCount [[function_constant(8)]];
+constant bool SoftmaxScoring [[function_constant(9)]];
+// Elements between tokens' logits.
+constant uint LogitsStride [[function_constant(10)]];
 
 inline float stable_log1p(float x)
 {
@@ -58,7 +61,7 @@ inline float stable_log1p(float x)
 
 inline float routing_probability(float x)
 {
-	if (sigmoid_scoring)
+	if (SigmoidScoring)
 		return precise::divide(1.0f, 1.0f + precise::exp(-x));
 	const float positive = x > 0.0f ? x : 0.0f;
 	return sqrt(positive + stable_log1p(precise::exp(-abs(x))));
@@ -82,27 +85,154 @@ kernel void moe_routing_t1(
 	threadgroup float group_scores[{{SIMD_GROUPS}}];
 	threadgroup uint group_experts[{{SIMD_GROUPS}}];
 	threadgroup uint top_experts[32];
-	for (uint expert = tid; expert < expert_count; expert += ntg)
-		probabilities[expert] = routing_probability((float)logits[expert]);
+	threadgroup float softmax_partials[{{SIMD_GROUPS}}];
+	if (SoftmaxScoring && !Preselected && ExpertCount <= 32 * 16)
+	{
+		// One SIMD group routes in registers, with no threadgroup barriers: lane l holds experts l,
+		// l + 32, ... It selects as the search below does (ties to the lowest expert index, -INFINITY
+		// and NaN scores still selectable). Meanwhile the other SIMD groups gather the activation.
+		if (simd_group == 0)
+		{
+			const uint per_lane = (ExpertCount + 31) / 32;
+			float values[16];
+			float row_max = -INFINITY;
+			for (uint i = 0; i < 16; i++)
+			{
+				const uint expert = i * 32 + lane;
+				values[i] = i < per_lane && expert < ExpertCount ? (float)logits[expert] : -INFINITY;
+				row_max = max(row_max, values[i]);
+			}
+			row_max = simd_max(row_max);
+			float row_sum = 0;
+			for (uint i = 0; i < 16; i++)
+			{
+				const uint expert = i * 32 + lane;
+				values[i] = i < per_lane && expert < ExpertCount ? precise::exp(values[i] - row_max) : 0.0f;
+				row_sum += values[i];
+			}
+			row_sum = simd_sum(row_sum);
+			const float inverse = precise::divide(1.0f, row_sum);
+			float scores[16];
+			uint taken = 0;
+			for (uint i = 0; i < 16; i++)
+			{
+				const uint expert = i * 32 + lane;
+				values[i] *= inverse;
+				const float score = i < per_lane && expert < ExpertCount ? values[i] + (float)((device const bias_t*)route)[expert] : -INFINITY;
+				scores[i] = isnan(score) ? -INFINITY : score;
+				if (i >= per_lane || expert >= ExpertCount)
+					taken |= 1u << i;
+			}
+			// Lane s keeps slot s's expert and probability.
+			uint slot_expert = 0;
+			float slot_probability = 0;
+			for (uint slot = 0; slot < Kth; slot++)
+			{
+				float best_score = -INFINITY;
+				float best_probability = 0;
+				uint best_expert = 0xffffffffu;
+				for (uint i = 0; i < 16; i++)
+					if (!(taken & (1u << i)) && (best_expert == 0xffffffffu || scores[i] > best_score))
+					{
+						best_score = scores[i];
+						best_probability = values[i];
+						best_expert = i * 32 + lane;
+					}
+				const float simd_score = simd_max(best_score);
+				const uint selected = simd_min(best_score == simd_score ? best_expert : 0xffffffffu);
+				const float probability = simd_shuffle(best_probability, (ushort)(selected % 32));
+				if (lane == slot)
+				{
+					slot_expert = selected;
+					slot_probability = probability;
+				}
+				if (selected % 32 == lane)
+					taken |= 1u << (selected / 32);
+			}
+			// The sum stays serial, in slot order.
+			float selected_sum = 0.0f;
+			for (uint slot = 0; slot < Kth; slot++)
+				selected_sum += simd_shuffle(slot_probability, (ushort)slot);
+			const float denominator = NormalizationEpsilon > 0 ? selected_sum + NormalizationEpsilon : max(selected_sum, 6.103515625e-5f);
+			const float selected_scale = WeightScale / denominator;
+			if (lane < Kth)
+			{
+				route_weights[lane] = slot_probability * selected_scale;
+				token_indices[lane] = 0;
+				expert_indices[lane] = (int)slot_expert;
+				expert_counts[lane] = 1;
+			}
+			if (ntg > 32)
+				return;
+		}
+		const uint first = ntg > 32 ? tid - 32 : tid;
+		const uint threads = ntg > 32 ? ntg - 32 : ntg;
+		if (SingleInputToken)
+		{
+			for (uint index = first; index < Hidden; index += threads)
+				gathered[index] = activation[index];
+		} else {
+			const uint gathered_count = Kth * Hidden;
+			for (uint index = first; index < gathered_count; index += threads)
+				gathered[index] = activation[index % Hidden];
+		}
+		return;
+	}
+	if (SoftmaxScoring)
+	{
+		// Softmax over the experts: the row's maximum and sum reduce across the SIMD groups.
+		const uint simd_groups = (ntg + 31) / 32;
+		float row_max = -INFINITY;
+		for (uint expert = tid; expert < ExpertCount; expert += ntg)
+			row_max = max(row_max, (float)logits[expert]);
+		row_max = simd_max(row_max);
+		if (lane == 0)
+			softmax_partials[simd_group] = row_max;
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		row_max = softmax_partials[0];
+		for (uint group = 1; group < simd_groups; group++)
+			row_max = max(row_max, softmax_partials[group]);
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		float row_sum = 0;
+		for (uint expert = tid; expert < ExpertCount; expert += ntg)
+		{
+			const float value = precise::exp((float)logits[expert] - row_max);
+			probabilities[expert] = value;
+			row_sum += value;
+		}
+		row_sum = simd_sum(row_sum);
+		if (lane == 0)
+			softmax_partials[simd_group] = row_sum;
+		threadgroup_barrier(mem_flags::mem_threadgroup);
+		row_sum = 0;
+		for (uint group = 0; group < simd_groups; group++)
+			row_sum += softmax_partials[group];
+		const float inverse = precise::divide(1.0f, row_sum);
+		for (uint expert = tid; expert < ExpertCount; expert += ntg)
+			probabilities[expert] *= inverse;
+	} else {
+		for (uint expert = tid; expert < ExpertCount; expert += ntg)
+			probabilities[expert] = routing_probability((float)logits[expert]);
+	}
 	threadgroup_barrier(mem_flags::mem_threadgroup);
 
-	if (preselected)
+	if (Preselected)
 	{
 		if (tid == 0)
 		{
 			device const int* selected = (device const int*)route;
-			for (uint slot = 0; slot < kth; slot++)
+			for (uint slot = 0; slot < Kth; slot++)
 				top_experts[slot] = (uint)selected[slot];
 		}
-	} else if (expert_count <= 32 * 16) {
+	} else if (ExpertCount <= 32 * 16) {
 		// One SIMD group selects without threadgroup barriers: lane l holds experts l, l + 32, ...
 		// Ties go to the lowest expert index, as in the threadgroup-wide search below. Experts out
 		// of range or already selected are masked rather than scored -INFINITY, so experts whose
 		// score is -INFINITY (or NaN, scored as -INFINITY) stay selectable, as on the CPU.
 		// Meanwhile the other SIMD groups gather a single token's activation.
-		if (simd_group != 0 && single_input_token)
+		if (simd_group != 0 && SingleInputToken)
 		{
-			for (uint index = tid - 32; index < hidden; index += ntg - 32)
+			for (uint index = tid - 32; index < Hidden; index += ntg - 32)
 				gathered[index] = activation[index];
 		}
 		if (simd_group == 0)
@@ -112,12 +242,12 @@ kernel void moe_routing_t1(
 			for (uint i = 0; i < 16; i++)
 			{
 				const uint expert = i * 32 + lane;
-				const float score = expert < expert_count ? probabilities[expert] + (float)((device const bias_t*)route)[expert] : -INFINITY;
+				const float score = expert < ExpertCount ? probabilities[expert] + (float)((device const bias_t*)route)[expert] : -INFINITY;
 				scores[i] = isnan(score) ? -INFINITY : score;
-				if (expert >= expert_count)
+				if (expert >= ExpertCount)
 					taken |= 1u << i;
 			}
-			for (uint slot = 0; slot < kth; slot++)
+			for (uint slot = 0; slot < Kth; slot++)
 			{
 				float best_score = -INFINITY;
 				uint best_expert = 0xffffffffu;
@@ -136,8 +266,8 @@ kernel void moe_routing_t1(
 			}
 		}
 	} else {
-		float candidate_score = tid < expert_count ? probabilities[tid] + (float)((device const bias_t*)route)[tid] : -INFINITY;
-		for (uint slot = 0; slot < kth; slot++)
+		float candidate_score = tid < ExpertCount ? probabilities[tid] + (float)((device const bias_t*)route)[tid] : -INFINITY;
+		for (uint slot = 0; slot < Kth; slot++)
 		{
 			const float simd_score = simd_max(candidate_score);
 			const uint candidate_expert = candidate_score == simd_score ? tid : 0xffffffffu;
@@ -170,12 +300,12 @@ kernel void moe_routing_t1(
 		// The sum stays serial, in slot order; the slots' lanes write them.
 		float selected_sum = 0.0f;
 		if (lane == 0)
-			for (uint slot = 0; slot < kth; slot++)
+			for (uint slot = 0; slot < Kth; slot++)
 				selected_sum += probabilities[top_experts[slot]];
 		selected_sum = simd_broadcast_first(selected_sum);
-		const float denominator = normalization_epsilon > 0 ? selected_sum + normalization_epsilon : max(selected_sum, 6.103515625e-5f);
-		const float selected_scale = weight_scale / denominator;
-		for (uint slot = lane; slot < kth; slot += 32)
+		const float denominator = NormalizationEpsilon > 0 ? selected_sum + NormalizationEpsilon : max(selected_sum, 6.103515625e-5f);
+		const float selected_scale = WeightScale / denominator;
+		for (uint slot = lane; slot < Kth; slot += 32)
 		{
 			const uint expert = top_experts[slot];
 			route_weights[slot] = probabilities[expert] * selected_scale;
@@ -186,16 +316,16 @@ kernel void moe_routing_t1(
 	}
 
 	// The single SIMD group search gathered a single token's activation above.
-	if (single_input_token && !preselected && expert_count <= 32 * 16 && ntg > 32)
+	if (SingleInputToken && !Preselected && ExpertCount <= 32 * 16 && ntg > 32)
 		return;
-	if (single_input_token)
+	if (SingleInputToken)
 	{
-		for (uint index = tid; index < hidden; index += ntg)
+		for (uint index = tid; index < Hidden; index += ntg)
 			gathered[index] = activation[index];
 	} else {
-		const uint gathered_count = kth * hidden;
+		const uint gathered_count = Kth * Hidden;
 		for (uint index = tid; index < gathered_count; index += ntg)
-			gathered[index] = activation[index % hidden];
+			gathered[index] = activation[index % Hidden];
 	}
 }
 
@@ -220,31 +350,57 @@ kernel void moe_routing_tn(
 	threadgroup float pair_weights[128];
 	threadgroup uint sorted_keys[128];
 	threadgroup float sorted_weights[128];
-	const uint pair_count = token_count * kth;
-	if (simd_group < token_count)
+	const uint pair_count = TokenCount * Kth;
+	if (simd_group < TokenCount)
 	{
 		const uint token = simd_group;
 		float probabilities[16];
 		float scores[16];
 		uint taken = 0;
+		if (SoftmaxScoring)
+		{
+			// Softmax over the token's experts within its SIMD group.
+			float row_max = -INFINITY;
+			for (uint i = 0; i < 16; i++)
+			{
+				const uint expert = i * 32 + lane;
+				if (expert < ExpertCount)
+					row_max = max(row_max, (float)logits[token * LogitsStride + expert]);
+			}
+			row_max = simd_max(row_max);
+			float row_sum = 0;
+			for (uint i = 0; i < 16; i++)
+			{
+				const uint expert = i * 32 + lane;
+				probabilities[i] = expert < ExpertCount ? precise::exp((float)logits[token * LogitsStride + expert] - row_max) : 0.0f;
+				row_sum += probabilities[i];
+			}
+			const float inverse = precise::divide(1.0f, simd_sum(row_sum));
+			for (uint i = 0; i < 16; i++)
+				probabilities[i] *= inverse;
+		} else {
+			for (uint i = 0; i < 16; i++)
+			{
+				const uint expert = i * 32 + lane;
+				probabilities[i] = expert < ExpertCount ? routing_probability((float)logits[token * LogitsStride + expert]) : 0.0f;
+			}
+		}
 		for (uint i = 0; i < 16; i++)
 		{
 			const uint expert = i * 32 + lane;
-			const float probability = expert < expert_count ? routing_probability((float)logits[token * expert_count + expert]) : 0.0f;
-			probabilities[i] = probability;
-			const float score = expert < expert_count ? probability + (preselected ? 0.0f : (float)((device const bias_t*)route)[expert]) : -INFINITY;
+			const float score = expert < ExpertCount ? probabilities[i] + (Preselected ? 0.0f : (float)((device const bias_t*)route)[expert]) : -INFINITY;
 			scores[i] = isnan(score) ? -INFINITY : score;
-			if (expert >= expert_count)
+			if (expert >= ExpertCount)
 				taken |= 1u << i;
 		}
 		uint selected_experts[8];
 		float selected_probabilities[8];
 		float selected_sum = 0.0f;
-		for (uint slot = 0; slot < kth; slot++)
+		for (uint slot = 0; slot < Kth; slot++)
 		{
 			uint selected;
-			if (preselected)
-				selected = (uint)((device const int*)route)[token * kth + slot];
+			if (Preselected)
+				selected = (uint)((device const int*)route)[token * Kth + slot];
 			else {
 				float best_score = -INFINITY;
 				uint best_expert = 0xffffffffu;
@@ -264,13 +420,13 @@ kernel void moe_routing_tn(
 			selected_probabilities[slot] = probability;
 			selected_sum += probability;
 		}
-		const float denominator = normalization_epsilon > 0 ? selected_sum + normalization_epsilon : max(selected_sum, 6.103515625e-5f);
-		const float selected_scale = weight_scale / denominator;
+		const float denominator = NormalizationEpsilon > 0 ? selected_sum + NormalizationEpsilon : max(selected_sum, 6.103515625e-5f);
+		const float selected_scale = WeightScale / denominator;
 		if (lane == 0)
-			for (uint slot = 0; slot < kth; slot++)
+			for (uint slot = 0; slot < Kth; slot++)
 			{
-				pair_keys[token * kth + slot] = (selected_experts[slot] << 16) | (token << 8) | slot;
-				pair_weights[token * kth + slot] = selected_probabilities[slot] * selected_scale;
+				pair_keys[token * Kth + slot] = (selected_experts[slot] << 16) | (token << 8) | slot;
+				pair_weights[token * Kth + slot] = selected_probabilities[slot] * selected_scale;
 			}
 	}
 	threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -285,7 +441,7 @@ kernel void moe_routing_tn(
 		sorted_weights[rank] = pair_weights[tid];
 	}
 	threadgroup_barrier(mem_flags::mem_threadgroup);
-	const uint group_count = min(pair_count, expert_count);
+	const uint group_count = min(pair_count, ExpertCount);
 	if (tid < group_count)
 	{
 		uint groups = 1;
@@ -315,12 +471,12 @@ kernel void moe_routing_tn(
 			expert_counts[group] = (int)count;
 		}
 	}
-	const uint gathered_count = pair_count * hidden;
+	const uint gathered_count = pair_count * Hidden;
 	for (uint index = tid; index < gathered_count; index += ntg)
 	{
-		const uint row = index / hidden;
+		const uint row = index / Hidden;
 		const uint token = (sorted_keys[row] >> 8) & 0xffu;
-		gathered[index] = activation[token * hidden + (index - row * hidden)];
+		gathered[index] = activation[token * Hidden + (index - row * Hidden)];
 	}
 }
 )";
