@@ -2760,6 +2760,159 @@ static ccv_cnnp_model_t* _ccv_cnnp_message_gate_copy(const ccv_cnnp_model_t* con
 	return ccv_cnnp_message_gate(self->rank, self->epsilon, super->is_trainable, super->name);
 }
 
+// MARK - Gated Residual Layer
+
+typedef struct {
+	ccv_cnnp_model_t super;
+	int count;
+	int rank;
+	float epsilon;
+	float scale;
+	int has_write_gate;
+	int has_update;
+	int datatype;
+	int output_datatype;
+	ccv_nnc_tensor_symbol_t norm;
+	ccv_nnc_tensor_symbol_t down;
+	ccv_nnc_tensor_symbol_t up;
+	ccv_nnc_tensor_symbol_t write_gate_weight;
+	ccv_nnc_tensor_symbol_t outputs[3];
+} ccv_cnnp_model_gated_residual_t;
+
+static void _ccv_cnnp_gated_residual_build(ccv_cnnp_model_t* const super, ccv_nnc_symbolic_graph_t* const graph, const ccv_nnc_tensor_symbol_t* const inputs, const int input_size, ccv_nnc_tensor_symbol_t* const outputs, const int output_size)
+{
+	PRINT(CCV_CLI_VERBOSE, "[cnnp_gated_residual_build] -\n");
+	ccv_cnnp_model_gated_residual_t* const self = (ccv_cnnp_model_gated_residual_t*)super;
+	assert(input_size == (self->has_update ? 3 : 1));
+	assert(output_size == 1 + self->has_write_gate + self->has_update);
+	const ccv_nnc_tensor_param_t params = ccv_nnc_tensor_symbol_params(graph, inputs[0]);
+	const int streams_nd = ccv_nnc_tensor_nd(params.dim);
+	assert(streams_nd >= 1);
+	const int width = params.dim[streams_nd - 1];
+	assert(width % self->count == 0);
+	const int channels = width / self->count;
+	const int datatype = self->datatype ? self->datatype : params.datatype;
+	const int output_datatype = self->output_datatype ? self->output_datatype : datatype;
+	// The norm weights [1, count, C] in FP32, and the projections in the given type: down
+	// [rank, count * C], up [count * C, rank] and write_gate [count, count * C].
+	ccv_nnc_tensor_param_t weights_params = params;
+	weights_params.datatype = CCV_32F;
+	memset(weights_params.dim, 0, sizeof(weights_params.dim));
+	weights_params.dim[0] = 1;
+	weights_params.dim[1] = self->count;
+	weights_params.dim[2] = channels;
+	if (!self->norm.graph)
+		self->norm = ccv_nnc_tensor_symbol_new(graph, weights_params, "norm");
+	weights_params.datatype = datatype;
+	memset(weights_params.dim, 0, sizeof(weights_params.dim));
+	weights_params.dim[0] = self->rank;
+	weights_params.dim[1] = width;
+	if (!self->down.graph)
+		self->down = ccv_nnc_tensor_symbol_new(graph, weights_params, "down");
+	weights_params.dim[0] = width;
+	weights_params.dim[1] = self->rank;
+	if (!self->up.graph)
+		self->up = ccv_nnc_tensor_symbol_new(graph, weights_params, "up");
+	if (self->has_write_gate)
+	{
+		weights_params.dim[0] = self->count;
+		weights_params.dim[1] = width;
+		if (!self->write_gate_weight.graph)
+			self->write_gate_weight = ccv_nnc_tensor_symbol_new(graph, weights_params, "write_gate");
+	}
+	const ccv_nnc_tensor_symbol_t norm = ccv_cnnp_model_get_symbol(super, self->norm);
+	const ccv_nnc_tensor_symbol_t down = ccv_cnnp_model_get_symbol(super, self->down);
+	const ccv_nnc_tensor_symbol_t up = ccv_cnnp_model_get_symbol(super, self->up);
+	const ccv_nnc_tensor_symbol_t write_gate_weight = self->has_write_gate ? ccv_cnnp_model_get_symbol(super, self->write_gate_weight) : NO_TENSOR_SYMBOL;
+	// The mixed input [..., C] in the output type, write_gate [..., count] and updated_streams
+	// [..., count * C] in FP32.
+	ccv_nnc_tensor_param_t x_params = params;
+	x_params.datatype = output_datatype;
+	x_params.dim[streams_nd - 1] = channels;
+	ccv_nnc_tensor_param_t out_params = params;
+	out_params.datatype = CCV_32F;
+	int i = 0;
+	outputs[i++] = ccv_nnc_tensor_symbol_new(graph, x_params, 0);
+	ccv_nnc_tensor_symbol_t write_gate = NO_TENSOR_SYMBOL;
+	if (self->has_write_gate)
+	{
+		out_params.dim[streams_nd - 1] = self->count;
+		write_gate = outputs[i++] = ccv_nnc_tensor_symbol_new(graph, out_params, 0);
+	}
+	ccv_nnc_tensor_symbol_t updated_streams = NO_TENSOR_SYMBOL;
+	if (self->has_update)
+	{
+		out_params.dim[streams_nd - 1] = width;
+		updated_streams = outputs[i++] = ccv_nnc_tensor_symbol_new(graph, out_params, 0);
+	}
+	const ccv_nnc_tensor_symbol_t block = self->has_update ? inputs[1] : NO_TENSOR_SYMBOL;
+	const ccv_nnc_tensor_symbol_t prev_write_gate = self->has_update ? inputs[2] : NO_TENSOR_SYMBOL;
+	ccv_nnc_graph_exec_symbol_new(graph, CMD_GATED_RESIDUAL_FORWARD(self->count, self->epsilon, self->scale), TENSOR_SYMBOL_LIST(inputs[0], norm, down, up, write_gate_weight, block, prev_write_gate), TENSOR_SYMBOL_LIST(outputs[0], write_gate, updated_streams), "gated_residual");
+}
+
+static void _ccv_cnnp_gated_residual_init_states(ccv_cnnp_model_t* const super, ccv_nnc_symbolic_graph_t* const graph, const ccv_cnnp_state_initializer_f initializer, void* const context)
+{
+	ccv_cnnp_model_gated_residual_t* const self = (ccv_cnnp_model_gated_residual_t*)super;
+	initializer(context, CMD_SET_FORWARD(1), ccv_nnc_no_hint, 0, 0, self->norm);
+	initializer(context, CMD_SET_FORWARD(0), ccv_nnc_no_hint, 0, 0, self->down);
+	initializer(context, CMD_SET_FORWARD(0), ccv_nnc_no_hint, 0, 0, self->up);
+	if (self->has_write_gate)
+		initializer(context, CMD_SET_FORWARD(0), ccv_nnc_no_hint, 0, 0, self->write_gate_weight);
+}
+
+static void _ccv_cnnp_gated_residual_add_to_parameter(ccv_cnnp_model_t* const super, const ccv_cnnp_add_to_array_f add_to_array, void* const parameters, const int is_trainable)
+{
+	ccv_cnnp_model_gated_residual_t* const self = (ccv_cnnp_model_gated_residual_t*)super;
+	add_to_array(parameters, self->norm, is_trainable);
+	add_to_array(parameters, self->down, is_trainable);
+	add_to_array(parameters, self->up, is_trainable);
+	if (self->has_write_gate)
+		add_to_array(parameters, self->write_gate_weight, is_trainable);
+}
+
+static ccv_cnnp_model_t* _ccv_cnnp_gated_residual_copy(const ccv_cnnp_model_t* const self, void* const context);
+
+static const ccv_cnnp_model_vtab_t ccv_cnnp_gated_residual_isa = {
+	.build = _ccv_cnnp_gated_residual_build,
+	.init_states = _ccv_cnnp_gated_residual_init_states,
+	.add_to_parameter = _ccv_cnnp_gated_residual_add_to_parameter,
+	.copy = _ccv_cnnp_gated_residual_copy,
+};
+
+ccv_cnnp_model_t* ccv_cnnp_gated_residual(const int count, const int rank, const float epsilon, const float scale, const int has_write_gate, const int has_update, const int datatype, const int output_datatype, const int is_trainable, const char* const name)
+{
+	ccv_cnnp_model_gated_residual_t* const model_gated_residual = (ccv_cnnp_model_gated_residual_t*)cccalloc(1, sizeof(ccv_cnnp_model_gated_residual_t));
+	model_gated_residual->super.isa = &ccv_cnnp_gated_residual_isa;
+	model_gated_residual->super.input_size = has_update ? 3 : 1;
+	model_gated_residual->super.outputs = model_gated_residual->outputs;
+	model_gated_residual->super.output_size = 1 + !!has_write_gate + !!has_update;
+	model_gated_residual->super.is_trainable = is_trainable;
+	model_gated_residual->count = count;
+	model_gated_residual->rank = rank;
+	model_gated_residual->epsilon = epsilon;
+	model_gated_residual->scale = scale;
+	model_gated_residual->has_write_gate = !!has_write_gate;
+	model_gated_residual->has_update = !!has_update;
+	model_gated_residual->datatype = datatype;
+	model_gated_residual->output_datatype = output_datatype;
+	model_gated_residual->norm.d = CCV_NNC_NO_TENSOR_SYMBOL;
+	model_gated_residual->norm.graph = 0;
+	model_gated_residual->down.d = CCV_NNC_NO_TENSOR_SYMBOL;
+	model_gated_residual->down.graph = 0;
+	model_gated_residual->up.d = CCV_NNC_NO_TENSOR_SYMBOL;
+	model_gated_residual->up.graph = 0;
+	model_gated_residual->write_gate_weight.d = CCV_NNC_NO_TENSOR_SYMBOL;
+	model_gated_residual->write_gate_weight.graph = 0;
+	ccv_cnnp_model_copy_name(&model_gated_residual->super, name);
+	return (ccv_cnnp_model_t*)model_gated_residual;
+}
+
+static ccv_cnnp_model_t* _ccv_cnnp_gated_residual_copy(const ccv_cnnp_model_t* const super, void* const context)
+{
+	const ccv_cnnp_model_gated_residual_t* const self = (const ccv_cnnp_model_gated_residual_t*)super;
+	return ccv_cnnp_gated_residual(self->count, self->rank, self->epsilon, self->scale, self->has_write_gate, self->has_update, self->datatype, self->output_datatype, super->is_trainable, super->name);
+}
+
 // MARK - Walsh-Hadamard Transform Layer
 
 typedef struct {

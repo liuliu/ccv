@@ -321,6 +321,11 @@ typedef struct {
 			float epsilon; /**< [message_gate.epsilon] The epsilon of the RMS normalizations of the state and of the message. */
 		} message_gate;
 		struct {
+			int count; /**< [gated_residual.count] Number of residual streams. */
+			float epsilon; /**< [gated_residual.epsilon] The epsilon of each stream's RMS normalization. */
+			float scale; /**< [gated_residual.scale] Scale of the previous block output added to each stream before the mix. */
+		} gated_residual;
+		struct {
 			float min; /**< [clamp.min] The minimum, NaN is no min. */
 			float max; /**< [clamp.max] The maximum, NaN is no max. */
 		} clamp;
@@ -5129,6 +5134,31 @@ CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_rotate_half(const char* const name);
  * @return A model that is applied with two inputs and generates the gated state.
  */
 CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_message_gate(const int rank, const float epsilon, const int is_trainable, const char* const name);
+/**
+ * A gated residual over hyper-connection streams: the streams [..., count * C], each RMS-normalized
+ * and scaled by the norm weights, mix into one input for the block, mean over streams of
+ * sigmoid(up(swish(down(normalized)))) * normalized, and optionally into the sigmoid of a
+ * write-gate projection, the weights of the block's output in each stream. With update inputs, the
+ * streams first take the previous block's output [..., C] times scale times its write gate
+ * [..., count], which the model returns as the updated streams.
+ * @param count Number of residual streams.
+ * @param rank The width of the low-rank mix.
+ * @param epsilon The epsilon of each stream's RMS normalization.
+ * @param scale Scale of the previous block output added to each stream.
+ * @param has_write_gate Whether the model owns a write-gate projection and returns write_gate [..., count].
+ * @param has_update Whether the model takes the previous block's output and write gate, and returns
+ *        the updated streams.
+ * @param datatype The type of the projections, 0 for the streams' type.
+ * @param output_datatype The type of the mixed input, 0 for the projections' type.
+ * @param is_trainable Whether the parameters are trainable.
+ * @param name The unique name of the model.
+ * @return A model that takes the streams [..., count * C], then with update inputs the previous
+ *         block output and its write gate, and returns the mixed input [..., C], then write_gate
+ *         if has_write_gate, then updated_streams if has_update. It owns the norm weights
+ *         [1, count, C] in FP32, the down projection [rank, count * C], the up projection
+ *         [count * C, rank], then the write-gate projection [count, count * C], in that order.
+ */
+CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_gated_residual(const int count, const int rank, const float epsilon, const float scale, const int has_write_gate, const int has_update, const int datatype, const int output_datatype, const int is_trainable, const char* const name);
 /**
  * A depthwise causal convolution along the token axis that carries its previous rows, as the short
  * convolution before linear attention. Inputs are x [B, T, C] and the previous kernel_size - 1 rows

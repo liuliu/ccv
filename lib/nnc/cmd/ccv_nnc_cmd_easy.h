@@ -147,6 +147,8 @@
 #define CMD_GATED_DELTA_FORWARD_X_2(_log_decay, _state_checkpoint_count) ccv_nnc_cmd(CCV_NNC_GATED_DELTA_FORWARD, 0, ((ccv_nnc_cmd_param_t){.size={.dim={1,1,1}},.gated_delta={.log_decay=(_log_decay),.state_checkpoint_count=(_state_checkpoint_count)}}), 0)
 #define CMD_GATED_DELTA_FORWARD_X_SEL(_0, _1, _2, _FX, ...) _FX
 #define CMD_GATED_DELTA_FORWARD(...) CMD_GATED_DELTA_FORWARD_X_SEL(CMD_GATED_DELTA_FORWARD_X_F, ##__VA_ARGS__, CMD_GATED_DELTA_FORWARD_X_2, CMD_GATED_DELTA_FORWARD_X_F, CMD_GATED_DELTA_FORWARD_X_F)(__VA_ARGS__)
+// CCV_NNC_GATED_RESIDUAL_FORWARD
+#define CMD_GATED_RESIDUAL_FORWARD(_count, _epsilon, _scale) ccv_nnc_cmd(CCV_NNC_GATED_RESIDUAL_FORWARD, 0, ((ccv_nnc_cmd_param_t){.size={.dim={1,1,1}},.gated_residual={.count=(_count),.epsilon=(_epsilon),.scale=(_scale)}}), 0)
 // CCV_NNC_GELU_FORWARD
 #define CMD_GELU_FORWARD(_tanh) ccv_nnc_cmd(CCV_NNC_GELU_FORWARD, 0, (ccv_nnc_cmd_param_t){.size={.dim={1,1,1}},.gelu={.tanh=_tanh}}, 0)
 // CCV_NNC_GELU_BACKWARD

@@ -182,7 +182,7 @@ size_t ccv_nnc_mfa_gemm_reserved_scratch_size(ccv_nnc_mfa_gemm_params_t params)
     NAMatMulSmallMDescriptor desc = _ccv_nnc_mfa_make_na_matmul_small_m_descriptor(params);
     return desc.scratchOffsets().total;
   }
-  if (params.use_neural_accelerators) {
+  if (params.use_neural_accelerators && params.K < 65536) {
     // Branch on whether to use the new kernel.
     NAMatMulDescriptor gemmDesc;
     gemmDesc.matrixDimensions = simd::uint3 {
@@ -243,7 +243,8 @@ size_t ccv_nnc_mfa_gemm_reserved_scratch_size(ccv_nnc_mfa_gemm_params_t params)
     } else {
       gemmDesc.batchStrides = std::nullopt;
     }
-    return datatype_size * params.M * params.N * gemmDesc.splitK() * params.batch_dimension;
+    const uint16_t splitK = gemmDesc.splitK();
+    return splitK > 1 ? datatype_size * params.M * params.N * splitK * params.batch_dimension : 0;
   } else {
     return 0;
   }
