@@ -102,9 +102,17 @@ constant float q_scale [[function_constant(17)]];
 constant bool sigmoid_gate [[function_constant(18)]];
 constant float gate_lower_bound [[function_constant(19)]];
 constant bool sigmoid_beta [[function_constant(20)]];
+constant bool softplus_gate [[function_constant(21)]];
 
 inline float gated_delta_sigmoid(float x) {
   return precise::divide(1.0f, 1.0f + precise::exp(-x));
+}
+
+// EWSOFTPLUS's softplus: x + log1p(exp(-x)) for x > 0, log1p(exp(x)) otherwise; log1p(t) is t(1 - t/2)
+// below 1e-4, where log(1 + t) would round t away.
+inline float gated_delta_softplus(float x) {
+  const float t = precise::exp(-fabs(x));
+  return max(x, 0.0f) + (t < 1e-4f ? t * (1.0f - 0.5f * t) : precise::log(1.0f + t));
 }
 
 // q, k and v may be the raw outputs of a causal convolution.
@@ -177,7 +185,8 @@ kernel void gated_delta(
       key_norm = rsqrt(simd_sum(key_squares) + l2norm_epsilon);
       query_norm = rsqrt(simd_sum(query_squares) + l2norm_epsilon) * q_scale;
     }
-    const float head_decay = channel_decay ? 0.0f : (log_decay_input ? simd_broadcast_first((lane_id == 0) ? precise::exp(static_cast<float>(decay_ptr[0])) : 0.0f) : static_cast<float>(decay_ptr[0]));
+    const float head_gate = softplus_gate ? -gate_scale[hv] * gated_delta_softplus(static_cast<float>(decay_ptr[0]) + gate_bias[hv]) : static_cast<float>(decay_ptr[0]);
+    const float head_decay = channel_decay ? 0.0f : (log_decay_input ? simd_broadcast_first((lane_id == 0) ? precise::exp(head_gate) : 0.0f) : head_gate);
     float memory = 0.0f;
     for (uint i = 0; i < state_elements_per_lane; i++) {
       const uint dk = state_elements_per_lane * lane_id + i;
@@ -279,9 +288,17 @@ constant float q_scale [[function_constant(17)]];
 constant bool sigmoid_gate [[function_constant(18)]];
 constant float gate_lower_bound [[function_constant(19)]];
 constant bool sigmoid_beta [[function_constant(20)]];
+constant bool softplus_gate [[function_constant(21)]];
 
 inline float gated_delta_sigmoid(float x) {
   return precise::divide(1.0f, 1.0f + precise::exp(-x));
+}
+
+// EWSOFTPLUS's softplus: x + log1p(exp(-x)) for x > 0, log1p(exp(x)) otherwise; log1p(t) is t(1 - t/2)
+// below 1e-4, where log(1 + t) would round t away.
+inline float gated_delta_softplus(float x) {
+  const float t = precise::exp(-fabs(x));
+  return max(x, 0.0f) + (t < 1e-4f ? t * (1.0f - 0.5f * t) : precise::log(1.0f + t));
 }
 
 // q, k and v may be the raw outputs of a causal convolution.
@@ -362,6 +379,9 @@ kernel void gated_delta(
       float g = tt < steps ? static_cast<float>(decay[(b * T + t0 + tt) * decay_row_stride + hv * DECAY_WIDTH + d]) : 0.0f;
       if (sigmoid_gate) {
         g = gate_lower_bound * gated_delta_sigmoid(gate_scale[hv] * (g + gate_bias[hv * DECAY_WIDTH + d]));
+      }
+      if (softplus_gate && tt < steps) {
+        g = -gate_scale[hv] * gated_delta_softplus(g + gate_bias[hv]);
       }
       decay_stage[i] = log_decay_input ? precise::exp(g) : g;
     }

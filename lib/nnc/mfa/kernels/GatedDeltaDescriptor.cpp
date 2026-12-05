@@ -26,6 +26,7 @@ bool GatedDeltaDescriptor::operator==(const GatedDeltaDescriptor& rhs) const {
   sigmoidGate == rhs.sigmoidGate &&
   gateLowerBound == rhs.gateLowerBound &&
   sigmoidBeta == rhs.sigmoidBeta &&
+  softplusGate == rhs.softplusGate &&
   logDecay == rhs.logDecay &&
   channelDecay == rhs.channelDecay &&
   blocked == rhs.blocked;
@@ -46,7 +47,7 @@ std::size_t std::hash<GatedDeltaDescriptor>::operator()(const GatedDeltaDescript
   seed = combine_64(seed, hash.betaRowStride);
   seed = combine_64(seed, *(const uint32_t*)&hash.qScale);
   seed = combine_64(seed, *(const uint32_t*)&hash.gateLowerBound);
-  seed = combine_64(seed, (hash.qkL2Norm ? 2 : 0) | (hash.sigmoidGate ? 4 : 0) | (hash.sigmoidBeta ? 8 : 0));
+  seed = combine_64(seed, (hash.qkL2Norm ? 2 : 0) | (hash.sigmoidGate ? 4 : 0) | (hash.sigmoidBeta ? 8 : 0) | (hash.softplusGate ? 16 : 0));
   seed = combine_64(seed, hash.logDecay ? 1 : 0);
   seed = combine_64(seed, hash.channelDecay ? 1 : 0);
   seed = combine_64(seed, hash.loadM ? 1 : 0);
@@ -119,6 +120,7 @@ std::pair<GatedDeltaKernelDescriptor, PipelineValue<GatedDeltaKernel> *> GatedDe
     constants->setConstantValue(&sigmoidGate, MTL::DataTypeBool, NS::UInteger(18));
     constants->setConstantValue(&gateLowerBound, MTL::DataTypeFloat, NS::UInteger(19));
     constants->setConstantValue(&sigmoidBeta, MTL::DataTypeBool, NS::UInteger(20));
+    constants->setConstantValue(&softplusGate, MTL::DataTypeBool, NS::UInteger(21));
 
     NS::String* swiftName = NS::String::string("gated_delta", NS::UTF8StringEncoding);
     NS::Error* error = nil;

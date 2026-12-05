@@ -26,6 +26,7 @@ typedef struct {
   uint8_t qk_l2norm;
   uint8_t sigmoid_gate;
   uint8_t sigmoid_beta;
+  uint8_t softplus_gate;
 } ccv_nnc_mfa_gated_delta_params_t;
 
 #ifdef __cplusplus

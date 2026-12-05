@@ -37,6 +37,7 @@ void ccv_nnc_mfa_encode_gated_delta(ccv_nnc_mfa_context_t* context, ccv_nnc_mfa_
   descriptor.sigmoidGate = params.sigmoid_gate != 0;
   descriptor.gateLowerBound = params.sigmoid_gate ? params.gate_lower_bound : 0;
   descriptor.sigmoidBeta = params.sigmoid_beta != 0;
+  descriptor.softplusGate = params.softplus_gate != 0;
   CCV_NNC_MFA_PRECONDITION(params.data_type == MTL::DataTypeFloat || params.data_type == MTL::DataTypeHalf || params.data_type == MTL::DataTypeBFloat);
   CCV_NNC_MFA_PRECONDITION(params.beta_data_type == MTL::DataTypeFloat || params.beta_data_type == MTL::DataTypeHalf || params.beta_data_type == MTL::DataTypeBFloat);
   CCV_NNC_MFA_PRECONDITION(params.state_checkpoint_count < params.sequence_length);
@@ -64,7 +65,7 @@ void ccv_nnc_mfa_encode_gated_delta(ccv_nnc_mfa_context_t* context, ccv_nnc_mfa_
     encoder->setBytes(&params.sequence_length, sizeof(params.sequence_length), 8);
   }
   encoder->setThreadgroupMemoryLength(kernel->threadgroupMemoryAllocation, 0);
-  // The sigmoid gate's bias and per head scale; the caller binds the decay there without it.
+  // The sigmoid or softplus gate's bias and per head scale; the caller binds the decay there without one.
   encoder->setBuffer(tensors[9], tensor_offsets[9], NS::UInteger(9));
   encoder->setBuffer(tensors[10], tensor_offsets[10], NS::UInteger(10));
   encoder->useResource(tensors[9], MTL::ResourceUsageRead);

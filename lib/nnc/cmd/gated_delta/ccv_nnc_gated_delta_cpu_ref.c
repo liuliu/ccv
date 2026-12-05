@@ -45,7 +45,8 @@ static int _ccv_nnc_gated_delta_rows_are_packed(const ccv_nnc_tensor_t* const te
 static int _ccv_nnc_gated_delta_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint, const int flags, ccv_nnc_tensor_t* const* const inputs, const int input_size, ccv_nnc_tensor_t* const* const outputs, const int output_size, ccv_nnc_stream_context_t* const stream_context)
 {
 	const int sigmoid_gate = cmd.info.gated_delta.sigmoid_gate;
-	assert(input_size == (sigmoid_gate ? 8 : 6));
+	const int softplus_gate = cmd.info.gated_delta.softplus_gate;
+	assert(input_size == ((sigmoid_gate || softplus_gate) ? 8 : 6));
 	assert(output_size == 2);
 	const ccv_nnc_tensor_t* const q = inputs[0];
 	const ccv_nnc_tensor_t* const k = inputs[1];
@@ -140,8 +141,14 @@ static int _ccv_nnc_gated_delta_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint
 	const float gate_lower_bound = cmd.info.gated_delta.gate_lower_bound;
 	const int sigmoid_beta = cmd.info.gated_delta.sigmoid_beta;
 	assert(!sigmoid_gate || (log_decay_input && channel_decay));
-	const float* const gate_bias = sigmoid_gate ? inputs[6]->data.f32 : 0;
-	const float* const gate_scale = sigmoid_gate ? inputs[7]->data.f32 : 0;
+	assert(!softplus_gate || (log_decay_input && !channel_decay));
+	const float* const gate_bias = (sigmoid_gate || softplus_gate) ? inputs[6]->data.f32 : 0;
+	const float* const gate_scale = (sigmoid_gate || softplus_gate) ? inputs[7]->data.f32 : 0;
+	if (softplus_gate)
+	{
+		assert(inputs[6]->info.datatype == CCV_32F && CCV_IS_TENSOR_CONTIGUOUS(inputs[6]) && ccv_nnc_tensor_count(inputs[6]->info) == Hv);
+		assert(inputs[7]->info.datatype == CCV_32F && CCV_IS_TENSOR_CONTIGUOUS(inputs[7]) && ccv_nnc_tensor_count(inputs[7]->info) == Hv);
+	}
 	if (sigmoid_gate)
 	{
 		assert(inputs[6]->info.datatype == CCV_32F && CCV_IS_TENSOR_CONTIGUOUS(inputs[6]) && ccv_nnc_tensor_count(inputs[6]->info) == Hv * Dk);
@@ -199,7 +206,9 @@ static int _ccv_nnc_gated_delta_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint
 						}
 					}
 					const float* const decay_row = gp + row * gate_row_stride + (size_t)hv * (channel_decay ? Dk : 1);
-					const float head_decay = channel_decay ? 0 : (log_decay_input ? expf(decay_row[0]) : decay_row[0]);
+					// The softplus gate's log decay is -scale * softplus(gate + bias), with softplus as in EWSOFTPLUS.
+					const float head_gate = softplus_gate ? -gate_scale[hv] * ((decay_row[0] + gate_bias[hv] > 0) ? decay_row[0] + gate_bias[hv] + log1pf(expf(-(decay_row[0] + gate_bias[hv]))) : log1pf(expf(decay_row[0] + gate_bias[hv]))) : decay_row[0];
+					const float head_decay = channel_decay ? 0 : (log_decay_input ? expf(head_gate) : head_gate);
 					float memory = 0;
 					for (dk = 0; dk < Dk; dk++)
 					{

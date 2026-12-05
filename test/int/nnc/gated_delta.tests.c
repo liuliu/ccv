@@ -976,10 +976,17 @@ static float _gated_delta_test_sigmoid(const float x)
 	return 1 / (1 + expf(-x));
 }
 
-// The fused inputs: q, k and v are strided views of one convolution output, L2-normalized q and k, a raw sigmoid gate with bias and per head scale, and sigmoid(beta). The reference runs
-// the plain op on those inputs prepared on the CPU.
-static void _gated_delta_fused_case(char* __case_name__, int* __case_result__, const int T, const int Hk, const int Hv, const int Dk, const int Dv, const int half, const int state_checkpoint_count)
+static float _gated_delta_test_softplus(const float x)
 {
+	return (x > 0) ? x + log1pf(expf(-x)) : log1pf(expf(x));
+}
+
+// The fused inputs: q, k and v are strided views of one convolution output, L2-normalized q and k, a raw gate with bias and per head scale (a per key channel sigmoid gate, or with
+// softplus a per head softplus gate), and sigmoid(beta). The reference runs the plain op on those inputs prepared on the CPU.
+static void _gated_delta_fused_case(char* __case_name__, int* __case_result__, const int T, const int Hk, const int Hv, const int Dk, const int Dv, const int half, const int state_checkpoint_count, const int softplus)
+{
+	// The softplus gate is one per head.
+	const int G = softplus ? 1 : Dk;
 	const int B = 1;
 	const int width = 2 * Hk * Dk + Hv * Dv;
 	const int state_history_count = state_checkpoint_count + 1;
@@ -987,19 +994,20 @@ static void _gated_delta_fused_case(char* __case_name__, int* __case_result__, c
 	const float epsilon = 1e-6;
 	const float lower_bound = -5;
 	ccv_nnc_tensor_t* const hx = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, T, width), 0);
-	ccv_nnc_tensor_t* const hgate = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, B, T, Hv, Dk), 0);
+	ccv_nnc_tensor_t* const hgate = ccv_nnc_tensor_new(0, softplus ? CPU_TENSOR_NHWC(32F, B, T, Hv) : CPU_TENSOR_NHWC(32F, B, T, Hv, Dk), 0);
 	ccv_nnc_tensor_t* const hbeta = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, B, T, Hv), 0);
-	ccv_nnc_tensor_t* const hbias = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, Hv * Dk), 0);
+	ccv_nnc_tensor_t* const hbias = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, Hv * G), 0);
 	ccv_nnc_tensor_t* const hscale = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, Hv), 0);
 	ccv_nnc_tensor_t* const hstate_in = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, B, Hv, Dv, Dk), 0);
 	int i, t, h, d;
 	for (i = 0; i < T * width; i++)
 		hx->data.f32[i] = _gated_delta_int_value(i, 13, 31, 0.12f);
-	for (i = 0; i < T * Hv * Dk; i++)
-		hgate->data.f32[i] = _gated_delta_int_value(i, 7, 23, 0.2f);
+	// The softplus gates span both of its branches, past |x| > 9.2 too.
+	for (i = 0; i < T * Hv * G; i++)
+		hgate->data.f32[i] = _gated_delta_int_value(i, 7, 23, softplus ? 1.0f : 0.2f);
 	for (i = 0; i < T * Hv; i++)
 		hbeta->data.f32[i] = _gated_delta_int_value(i, 5, 11, 0.3f);
-	for (i = 0; i < Hv * Dk; i++)
+	for (i = 0; i < Hv * G; i++)
 		hbias->data.f32[i] = _gated_delta_int_value(i, 3, 17, 0.1f);
 	for (i = 0; i < Hv; i++)
 		hscale->data.f32[i] = 0.5f + 0.25f * (float)(i % 5);
@@ -1011,8 +1019,8 @@ static void _gated_delta_fused_case(char* __case_name__, int* __case_result__, c
 		uint16_t* const scratch = (uint16_t*)ccmalloc(sizeof(uint16_t) * T * width);
 		ccv_float_to_half_precision(hx->data.f32, scratch, T * width);
 		ccv_half_precision_to_float(scratch, hx->data.f32, T * width);
-		ccv_float_to_half_precision(hgate->data.f32, scratch, T * Hv * Dk);
-		ccv_half_precision_to_float(scratch, hgate->data.f32, T * Hv * Dk);
+		ccv_float_to_half_precision(hgate->data.f32, scratch, T * Hv * G);
+		ccv_half_precision_to_float(scratch, hgate->data.f32, T * Hv * G);
 		ccv_float_to_half_precision(hbeta->data.f32, scratch, T * Hv);
 		ccv_half_precision_to_float(scratch, hbeta->data.f32, T * Hv);
 		ccfree(scratch);
@@ -1021,7 +1029,7 @@ static void _gated_delta_fused_case(char* __case_name__, int* __case_result__, c
 	ccv_nnc_tensor_t* const pq = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, B, T, Hk, Dk), 0);
 	ccv_nnc_tensor_t* const pk = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, B, T, Hk, Dk), 0);
 	ccv_nnc_tensor_t* const pv = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, B, T, Hv, Dv), 0);
-	ccv_nnc_tensor_t* const pdecay = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, B, T, Hv, Dk), 0);
+	ccv_nnc_tensor_t* const pdecay = ccv_nnc_tensor_new(0, softplus ? CPU_TENSOR_NHWC(32F, B, T, Hv) : CPU_TENSOR_NHWC(32F, B, T, Hv, Dk), 0);
 	ccv_nnc_tensor_t* const pbeta = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, B, T, Hv), 0);
 	for (t = 0; t < T; t++)
 	{
@@ -1049,8 +1057,11 @@ static void _gated_delta_fused_case(char* __case_name__, int* __case_result__, c
 		}
 		for (h = 0; h < Hv; h++)
 		{
-			for (d = 0; d < Dk; d++)
-				pdecay->data.f32[(t * Hv + h) * Dk + d] = lower_bound * _gated_delta_test_sigmoid(hscale->data.f32[h] * (hgate->data.f32[(t * Hv + h) * Dk + d] + hbias->data.f32[h * Dk + d]));
+			if (softplus)
+				pdecay->data.f32[t * Hv + h] = -hscale->data.f32[h] * _gated_delta_test_softplus(hgate->data.f32[t * Hv + h] + hbias->data.f32[h]);
+			else
+				for (d = 0; d < Dk; d++)
+					pdecay->data.f32[(t * Hv + h) * Dk + d] = lower_bound * _gated_delta_test_sigmoid(hscale->data.f32[h] * (hgate->data.f32[(t * Hv + h) * Dk + d] + hbias->data.f32[h * Dk + d]));
 			pbeta->data.f32[t * Hv + h] = _gated_delta_test_sigmoid(hbeta->data.f32[t * Hv + h]);
 		}
 	}
@@ -1060,8 +1071,9 @@ static void _gated_delta_fused_case(char* __case_name__, int* __case_result__, c
 	ccv_nnc_cmd_t fused = CMD_GATED_DELTA_FORWARD(1, state_checkpoint_count);
 	fused.info.gated_delta.qk_l2norm = 1;
 	fused.info.gated_delta.q_scale = q_scale;
-	fused.info.gated_delta.sigmoid_gate = 1;
-	fused.info.gated_delta.gate_lower_bound = lower_bound;
+	fused.info.gated_delta.sigmoid_gate = !softplus;
+	fused.info.gated_delta.softplus_gate = softplus;
+	fused.info.gated_delta.gate_lower_bound = softplus ? 0 : lower_bound;
 	fused.info.gated_delta.sigmoid_beta = 1;
 	// Views of the convolution output with its row stride.
 	const int stride[CCV_NNC_MAX_DIM_ALLOC] = { T * width, width, Dk, 1 };
@@ -1083,19 +1095,21 @@ static void _gated_delta_fused_case(char* __case_name__, int* __case_result__, c
 	const int dt = half ? CCV_16F : CCV_32F;
 	ccv_nnc_tensor_param_t xp = GPU_TENSOR_NHWC(000, 32F, B, T, width / Dk, Dk);
 	xp.datatype = dt;
-	ccv_nnc_tensor_param_t gp = GPU_TENSOR_NHWC(000, 32F, B, T, Hv, Dk);
+	ccv_nnc_tensor_param_t gp = softplus ? GPU_TENSOR_NHWC(000, 32F, B, T, Hv) : GPU_TENSOR_NHWC(000, 32F, B, T, Hv, Dk);
 	gp.datatype = dt;
 	ccv_nnc_tensor_param_t bp = GPU_TENSOR_NHWC(000, 32F, B, T, Hv);
 	bp.datatype = dt;
 	ccv_nnc_tensor_t* const x = ccv_nnc_tensor_new(0, xp, 0);
 	ccv_nnc_tensor_t* const gate = ccv_nnc_tensor_new(0, gp, 0);
 	ccv_nnc_tensor_t* const beta = ccv_nnc_tensor_new(0, bp, 0);
-	ccv_nnc_tensor_t* const bias = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32F, Hv * Dk), 0);
+	ccv_nnc_tensor_t* const bias = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32F, Hv * G), 0);
 	ccv_nnc_tensor_t* const scale = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32F, Hv), 0);
 	ccv_nnc_tensor_t* const state_in = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32F, B, Hv, Dv, Dk), 0);
 	ccv_nnc_tensor_t hxg = ccv_nnc_tensor(hx->data.u8, CPU_TENSOR_NHWC(32F, B, T, width / Dk, Dk), 0);
 	ccv_nnc_tensor_t* const hxt = ccv_nnc_tensor_new(0, half ? CPU_TENSOR_NHWC(16F, B, T, width / Dk, Dk) : CPU_TENSOR_NHWC(32F, B, T, width / Dk, Dk), 0);
-	ccv_nnc_tensor_t* const hgt = ccv_nnc_tensor_new(0, half ? CPU_TENSOR_NHWC(16F, B, T, Hv, Dk) : CPU_TENSOR_NHWC(32F, B, T, Hv, Dk), 0);
+	ccv_nnc_tensor_param_t hgtp = softplus ? CPU_TENSOR_NHWC(32F, B, T, Hv) : CPU_TENSOR_NHWC(32F, B, T, Hv, Dk);
+	hgtp.datatype = dt;
+	ccv_nnc_tensor_t* const hgt = ccv_nnc_tensor_new(0, hgtp, 0);
 	ccv_nnc_tensor_t* const hbt = ccv_nnc_tensor_new(0, half ? CPU_TENSOR_NHWC(16F, B, T, Hv) : CPU_TENSOR_NHWC(32F, B, T, Hv), 0);
 	ccv_nnc_cmd_exec(CMD_DATATYPE_CONVERSION_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(&hxg, hgate, hbeta), TENSOR_LIST(hxt, hgt, hbt), 0);
 	ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(hxt, hgt, hbt, hbias, hscale, hstate_in), TENSOR_LIST(x, gate, beta, bias, scale, state_in), 0);
@@ -1118,8 +1132,8 @@ static void _gated_delta_fused_case(char* __case_name__, int* __case_result__, c
 	ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(y, state_out), TENSOR_LIST(hy, hstate_out), 0);
 	ccv_nnc_cmd_exec(CMD_DATATYPE_CONVERSION_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(hy), TENSOR_LIST(hy32), 0);
 	// The reference reads the same FP16-rounded inputs, so FP16 adds only the output's rounding.
-	REQUIRE_ARRAY_EQ_WITH_TOLERANCE(float, expected_y->data.f32, hy32->data.f32, T * Hv * Dv, 1e-4, "GPU fused gated delta output should match the prepared inputs (T %d, half %d)", T, half);
-	REQUIRE_ARRAY_EQ_WITH_TOLERANCE(float, expected_state->data.f32, hstate_out->data.f32, Hv * state_history_count * Dv * Dk, 1e-4, "GPU fused gated delta state should match the prepared inputs (T %d, half %d)", T, half);
+	REQUIRE_ARRAY_EQ_WITH_TOLERANCE(float, expected_y->data.f32, hy32->data.f32, T * Hv * Dv, 1e-4, "GPU fused gated delta output should match the prepared inputs (T %d, half %d, softplus %d)", T, half, softplus);
+	REQUIRE_ARRAY_EQ_WITH_TOLERANCE(float, expected_state->data.f32, hstate_out->data.f32, Hv * state_history_count * Dv * Dk, 1e-4, "GPU fused gated delta state should match the prepared inputs (T %d, half %d, softplus %d)", T, half, softplus);
 	ccv_nnc_tensor_view_free(qv);
 	ccv_nnc_tensor_view_free(kv);
 	ccv_nnc_tensor_view_free(vv);
@@ -1161,11 +1175,22 @@ TEST_CASE("compare fused gated delta with prepared inputs")
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_GATED_DELTA_FORWARD, CCV_NNC_BACKEND_MPS));
 	// Decode and verify lengths take the per-column kernel, with state checkpoints.
-	_gated_delta_fused_case(__case_name__, __case_result__, 1, 4, 4, 128, 128, 0, 0);
-	_gated_delta_fused_case(__case_name__, __case_result__, 5, 4, 4, 128, 128, 1, 3);
+	_gated_delta_fused_case(__case_name__, __case_result__, 1, 4, 4, 128, 128, 0, 0, 0);
+	_gated_delta_fused_case(__case_name__, __case_result__, 5, 4, 4, 128, 128, 1, 3, 0);
 	// Prefill lengths take the blocked kernel, with a partial last time block.
-	_gated_delta_fused_case(__case_name__, __case_result__, 261, 2, 2, 128, 128, 0, 0);
-	_gated_delta_fused_case(__case_name__, __case_result__, 261, 2, 2, 128, 128, 1, 2);
+	_gated_delta_fused_case(__case_name__, __case_result__, 261, 2, 2, 128, 128, 0, 0, 0);
+	_gated_delta_fused_case(__case_name__, __case_result__, 261, 2, 2, 128, 128, 1, 2, 0);
+}
+
+TEST_CASE("compare fused gated delta softplus gate with prepared inputs")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_GATED_DELTA_FORWARD, CCV_NNC_BACKEND_MPS));
+	// Qwen3-Next's shape: more value heads than key heads, a per head gate.
+	_gated_delta_fused_case(__case_name__, __case_result__, 1, 2, 4, 128, 128, 0, 0, 1);
+	_gated_delta_fused_case(__case_name__, __case_result__, 1, 2, 4, 128, 128, 1, 0, 1);
+	_gated_delta_fused_case(__case_name__, __case_result__, 5, 2, 4, 128, 128, 1, 3, 1);
+	_gated_delta_fused_case(__case_name__, __case_result__, 261, 2, 4, 128, 128, 0, 0, 1);
+	_gated_delta_fused_case(__case_name__, __case_result__, 261, 2, 4, 128, 128, 1, 2, 1);
 }
 
 #include "case_main.h"

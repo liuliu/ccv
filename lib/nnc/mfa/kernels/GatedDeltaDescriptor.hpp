@@ -75,6 +75,9 @@ struct GatedDeltaDescriptor {
 
   bool sigmoidBeta;
 
+  // Per head log decay -scale[head] * softplus(gate + bias[head]) from a raw gate (Qwen3-Next).
+  bool softplusGate;
+
   bool logDecay;
 
   bool channelDecay;
