@@ -54,8 +54,7 @@ void ccv_nnc_mfa_encode_gated_delta(ccv_nnc_mfa_context_t* context, ccv_nnc_mfa_
 
   auto pool = NS::AutoreleasePool::alloc()->init();
   auto& shaderCache = context->kernel_cache;
-  DeviceProperties dprops = DeviceProperties();
-  auto pipelineValue = shaderCache.findKernel<GatedDeltaKernel, GatedDeltaDescriptor, GatedDeltaKernelDescriptor>(descriptor, context->device.get(), dprops);
+  auto pipelineValue = shaderCache.findKernel<GatedDeltaKernel, GatedDeltaDescriptor, GatedDeltaKernelDescriptor>(descriptor, context->device.get(), context->device_properties);
   pool->drain();
   auto kernel = pipelineValue->kernel;
   auto pipeline = pipelineValue->pipeline;

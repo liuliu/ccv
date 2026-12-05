@@ -1,4 +1,5 @@
 #include "GatedDeltaKernel.hpp"
+#include "CodeWriter.hpp"
 #include "../ccv_nnc_mfa.hpp"
 
 GatedDeltaKernel::GatedDeltaKernel(GatedDeltaKernelDescriptor descriptor, MTL::Device* const device) {
@@ -12,6 +13,7 @@ GatedDeltaKernel::GatedDeltaKernel(GatedDeltaKernelDescriptor descriptor, MTL::D
   channelDecay = descriptor.channelDecay;
   timeBlock = descriptor.timeBlock;
   simdGroups = descriptor.simdGroups;
+  prefetch = descriptor.prefetch;
   columnsPerThreadgroup = blocked ? 4 * simdGroups : 4;
 
   source = blocked ? createBlockedSource() : createSource();
@@ -263,6 +265,36 @@ constant uint state_history_count = state_checkpoint_count + 1;
       }
 )" : "";
   const std::string decayRead = channelDecay ? "tdecay[tt * (DK / 4) + c * 8 + j]" : "float4(tdecay[tt])";
+  // Loads each thread's share of the timestep block starting at t0 into registers.
+  const auto fetchBlock = [](const std::string& t0) {
+    CodeWriter source;
+    source.SetValue("T0", t0);
+    source += R"(    {
+      const uint fetch_steps = min((uint)TB, T - ({{T0}}));
+      for (uint e = 0; e < QK_PER_THREAD; e++) {
+        const uint i = tid + e * THREADS;
+        const uint tt = i / DK;
+        const uint d = i - tt * DK;
+        const uint row = b * T + ({{T0}}) + tt;
+        next_q[e] = (i < TB * DK && tt < fetch_steps) ? q[row * q_row_stride + hk * DK + d] : input_t(0);
+        next_k[e] = (i < TB * DK && tt < fetch_steps) ? k[row * k_row_stride + hk * DK + d] : input_t(0);
+      }
+      for (uint e = 0; e < DECAY_PER_THREAD; e++) {
+        const uint i = tid + e * THREADS;
+        const uint tt = i / DECAY_WIDTH;
+        const uint d = i - tt * DECAY_WIDTH;
+        next_decay[e] = (i < TB * DECAY_WIDTH && tt < fetch_steps) ? static_cast<float>(decay[(b * T + ({{T0}}) + tt) * decay_row_stride + hv * DECAY_WIDTH + d]) : 0.0f;
+      }
+      for (uint e = 0; e < V_PER_THREAD; e++) {
+        const uint i = tid + e * THREADS;
+        const uint tt = i / COLUMNS;
+        const uint c = i - tt * COLUMNS;
+        next_v[e] = (i < TB * COLUMNS && tt < fetch_steps && dv_base + c < Dv) ? v[(b * T + ({{T0}}) + tt) * v_row_stride + hv * Dv + dv_base + c] : input_t(0);
+      }
+      next_beta = tid < fetch_steps ? static_cast<float>(beta[(b * T + ({{T0}}) + tid) * beta_row_stride + hv]) : 0.0f;
+    })";
+    return source.ToString();
+  };
   std::string shader = R"(
 #include <metal_stdlib>
 using namespace metal;
@@ -355,47 +387,49 @@ kernel void gated_delta(
         state[c][e] = active ? state_in[offset + c * 32 + j * 4 + e] : 0.0f;
   }
 
-  for (uint t0 = 0; t0 < T; t0 += TB) {
+  // Each thread loads its share of a block into registers, then stages it. With prefetch, it loads
+  // the next block while the current one runs, so the device latency hides behind the recurrence.
+  constexpr uint QK_PER_THREAD = (TB * DK + THREADS - 1) / THREADS;
+  constexpr uint DECAY_PER_THREAD = (TB * DECAY_WIDTH + THREADS - 1) / THREADS;
+  constexpr uint V_PER_THREAD = (TB * COLUMNS + THREADS - 1) / THREADS;
+  input_t next_q[QK_PER_THREAD], next_k[QK_PER_THREAD], next_v[V_PER_THREAD];
+  float next_decay[DECAY_PER_THREAD], next_beta = 0.0f;
+)" + (prefetch ? fetchBlock("0") : "") + R"(  for (uint t0 = 0; t0 < T; t0 += TB) {
     const uint steps = min((uint)TB, T - t0);
-    threadgroup input_t* const q_stage = (threadgroup input_t*)tq;
+)" + (prefetch ? "" : fetchBlock("t0")) + R"(    threadgroup input_t* const q_stage = (threadgroup input_t*)tq;
     threadgroup input_t* const k_stage = (threadgroup input_t*)tk;
     threadgroup float* const decay_stage = (threadgroup float*)tdecay;
-    for (uint i = tid; i < TB * DK; i += THREADS) {
-      const uint tt = i / DK;
-      const uint d = i - tt * DK;
-      input_t q_value = 0;
-      input_t k_value = 0;
-      if (tt < steps) {
-        const uint row = b * T + t0 + tt;
-        q_value = q[row * q_row_stride + hk * DK + d];
-        k_value = k[row * k_row_stride + hk * DK + d];
+    for (uint e = 0; e < QK_PER_THREAD; e++) {
+      const uint i = tid + e * THREADS;
+      if (i < TB * DK) {
+        q_stage[i] = next_q[e];
+        k_stage[i] = next_k[e];
       }
-      q_stage[i] = q_value;
-      k_stage[i] = k_value;
     }
-    for (uint i = tid; i < TB * DECAY_WIDTH; i += THREADS) {
-      const uint tt = i / DECAY_WIDTH;
-      const uint d = i - tt * DECAY_WIDTH;
-      float g = tt < steps ? static_cast<float>(decay[(b * T + t0 + tt) * decay_row_stride + hv * DECAY_WIDTH + d]) : 0.0f;
-      if (sigmoid_gate) {
-        g = gate_lower_bound * gated_delta_sigmoid(gate_scale[hv] * (g + gate_bias[hv * DECAY_WIDTH + d]));
+    for (uint e = 0; e < DECAY_PER_THREAD; e++) {
+      const uint i = tid + e * THREADS;
+      if (i < TB * DECAY_WIDTH) {
+        const uint tt = i / DECAY_WIDTH;
+        const uint d = i - tt * DECAY_WIDTH;
+        float g = next_decay[e];
+        if (sigmoid_gate) {
+          g = gate_lower_bound * gated_delta_sigmoid(gate_scale[hv] * (g + gate_bias[hv * DECAY_WIDTH + d]));
+        }
+        if (softplus_gate && tt < steps) {
+          g = -gate_scale[hv] * gated_delta_softplus(g + gate_bias[hv]);
+        }
+        decay_stage[i] = log_decay_input ? precise::exp(g) : g;
       }
-      if (softplus_gate && tt < steps) {
-        g = -gate_scale[hv] * gated_delta_softplus(g + gate_bias[hv]);
-      }
-      decay_stage[i] = log_decay_input ? precise::exp(g) : g;
     }
-    for (uint i = tid; i < TB * COLUMNS; i += THREADS) {
-      const uint tt = i / COLUMNS;
-      const uint c = i - tt * COLUMNS;
-      tv[i] = (tt < steps && dv_base + c < Dv) ? v[(b * T + t0 + tt) * v_row_stride + hv * Dv + dv_base + c] : input_t(0);
+    for (uint e = 0; e < V_PER_THREAD; e++) {
+      const uint i = tid + e * THREADS;
+      if (i < TB * COLUMNS)
+        tv[i] = next_v[e];
     }
-    if (tid < TB) {
-      const float beta_value = tid < steps ? static_cast<float>(beta[(b * T + t0 + tid) * beta_row_stride + hv]) : 0.0f;
-      tbeta[tid] = (sigmoid_beta && tid < steps) ? gated_delta_sigmoid(beta_value) : beta_value;
-    }
+    if (tid < TB)
+      tbeta[tid] = (sigmoid_beta && tid < steps) ? gated_delta_sigmoid(next_beta) : next_beta;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (qk_l2norm) {
+)" + (prefetch ? "    if (t0 + TB < T)\n" + fetchBlock("t0 + TB") : "") + R"(    if (qk_l2norm) {
       // A SIMD group per staged step reduces the norms of its query and key.
       for (uint tt = sg; tt < TB; tt += SIMD_GROUPS) {
         float query_squares = 0.0f;

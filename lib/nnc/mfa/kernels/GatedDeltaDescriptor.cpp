@@ -78,9 +78,20 @@ std::pair<GatedDeltaKernelDescriptor, PipelineValue<GatedDeltaKernel> *> GatedDe
   kernelDesc.loadM = loadM;
   kernelDesc.channelDecay = blocked && channelDecay;
   // Four value columns per SIMD group. Wider threadgroups share each staged timestep with
-  // more columns (Dv = 128: 16 SIMD groups and 16-step blocks were fastest on M5 Ultra);
-  // narrower ones keep partial threadgroups small for other value dims.
-  kernelDesc.simdGroups = blocked ? (valueDim % 64 == 0 ? 16 : (valueDim % 32 == 0 ? 8 : 4)) : 0;
+  // more columns, and enough of them hide the loads of one behind the others (GLM-5.3's 64
+  // heads, Dv = 128: 16 SIMD groups and 16-step blocks were fastest on M5 Ultra and M5 Max).
+  // With fewer such threadgroups than cores (Qwen4's 32 value heads give 64, against M5
+  // Ultra's 80), 8 SIMD groups give twice as many, and each loads its next block into
+  // registers while the current one runs: on M5 Ultra 1.44 -> 0.75 ms over 2,048 steps,
+  // against 0.89 ms without the prefetch. Where they fill the cores, the prefetch is slower:
+  // on M5 Max (40 cores) Qwen4 takes 1.43 ms with it and 1.32 ms with 16 SIMD groups.
+  // Narrower groups keep partial threadgroups small for other value dims.
+  const uint8_t baseSIMDGroups = valueDim % 64 == 0 ? 16 : (valueDim % 32 == 0 ? 8 : 4);
+  const uint32_t baseColumns = 4 * baseSIMDGroups;
+  const uint64_t baseThreadgroups = (uint64_t)batchSize * valueHeadCount * ((valueDim + baseColumns - 1) / baseColumns);
+  const bool fewThreadgroups = baseThreadgroups < dprops.coreCount;
+  kernelDesc.simdGroups = blocked ? (baseSIMDGroups == 16 && fewThreadgroups ? 8 : baseSIMDGroups) : 0;
+  kernelDesc.prefetch = blocked && fewThreadgroups;
   kernelDesc.timeBlock = blocked ? (kernelDesc.simdGroups >= 8 ? 16 : 8) : 0;
   if (blocked) {
     // Each staged step holds q, k, the decay, v, y and beta (see createBlockedSource). FP32

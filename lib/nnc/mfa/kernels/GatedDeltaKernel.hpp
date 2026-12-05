@@ -34,6 +34,8 @@ struct GatedDeltaKernel {
 
   uint8_t simdGroups;
 
+  bool prefetch;
+
   /// Value columns per threadgroup; the grid's y dimension covers the value dim with these.
   unsigned short columnsPerThreadgroup;
 

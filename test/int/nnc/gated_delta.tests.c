@@ -944,7 +944,7 @@ TEST_CASE("compare blocked gated delta per key channel decay with gpu")
 TEST_CASE("compare blocked gated delta state checkpoints with gpu")
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_GATED_DELTA_FORWARD, CCV_NNC_BACKEND_MPS) || ccv_nnc_cmd_ok(CCV_NNC_GATED_DELTA_FORWARD, CCV_NNC_BACKEND_GPU_REF));
-	// 64-column threadgroups (Dv 64), per head linear decay.
+	// Four heads of Dv 64 are too few for 64-column threadgroups: 32-column ones with prefetch, per head linear decay.
 	_gated_delta_blocked_case(__case_name__, __case_result__, 1, 300, 2, 4, 128, 64, 0, 0, 3, 0, 0, 0);
 }
 
@@ -960,6 +960,15 @@ TEST_CASE("compare half blocked gated delta with gpu")
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_GATED_DELTA_FORWARD, CCV_NNC_BACKEND_MPS) || ccv_nnc_cmd_ok(CCV_NNC_GATED_DELTA_FORWARD, CCV_NNC_BACKEND_GPU_REF));
 	// GLM-5.3 KDA head shape (Dk 128, Dv 128) with FP16 inputs and per key channel log decay.
 	_gated_delta_blocked_case(__case_name__, __case_result__, 1, 257, 2, 2, 128, 128, 1, 1, 0, 1, 0, 0);
+}
+
+TEST_CASE("compare blocked gated delta across enough heads to skip the prefetch with gpu")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_GATED_DELTA_FORWARD, CCV_NNC_BACKEND_MPS));
+	// 64 value heads of 128 give 128 threadgroups of 16 SIMD groups, as GLM-5.3's KDA: these stage each
+	// block as they reach it. The other blocked cases have fewer heads and prefetch the next block.
+	_gated_delta_blocked_case(__case_name__, __case_result__, 1, 300, 64, 64, 128, 128, 1, 1, 0, 0, 0, 0);
+	_gated_delta_blocked_case(__case_name__, __case_result__, 1, 300, 32, 64, 128, 128, 0, 1, 0, 1, 0, 1);
 }
 
 TEST_CASE("compare blocked gated delta with shorter time blocks for threadgroup memory with gpu")
