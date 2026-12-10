@@ -104,7 +104,7 @@ static inline off_t ccv_nnc_tensor_view_offset(const int datatype, const int str
 	int nd = ccv_nnc_tensor_nd(stride);
 	off_t offset = 0;
 	for (i = nd - 1; i >= 0; i--)
-		offset += ofs[i] * stride[i] * CCV_GET_DATA_TYPE_SIZE(datatype);
+		offset += (off_t)ofs[i] * stride[i] * CCV_GET_DATA_TYPE_SIZE(datatype);
 	return offset;
 }
 
@@ -136,7 +136,8 @@ static inline int ccv_nnc_tensor_view_is_contiguous(const int dim[CCV_NNC_MAX_DI
 		return 1;
 	// Check if from 0 to first_none_one_dim_idx, it is 1.
 	assert(first_none_one_dim_idx < CCV_NNC_MAX_DIM_ALLOC);
-	int cstride = 1;
+	// Each stride it is compared with fits an int, so its product with the next dimension fits 64 bits.
+	int64_t cstride = 1;
 	for (i = nd - 1; i >= first_none_one_dim_idx; i--)
 	{
 		if (stride[i] != cstride)

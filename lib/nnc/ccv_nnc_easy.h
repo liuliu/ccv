@@ -196,9 +196,9 @@ static inline size_t ccv_nnc_dimension_upper_bound(const int dim[CCV_NNC_MAX_DIM
 	if (dim[0] == 0 || stride[0] == 0)
 		return 0;
 	int i;
-	size_t count = 1 + (dim[0] - 1) * stride[0];
+	size_t count = 1 + (size_t)(dim[0] - 1) * stride[0];
 	for (i = 1; i < CCV_NNC_MAX_DIM_ALLOC && dim[i] > 0 && stride[i] > 0; i++)
-		count += (dim[i] - 1) * stride[i];
+		count += (size_t)(dim[i] - 1) * stride[i];
 	return count;
 }
 

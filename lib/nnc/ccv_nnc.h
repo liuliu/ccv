@@ -326,6 +326,16 @@ typedef struct {
 			float scale; /**< [gated_residual.scale] Scale of the previous block output added to each stream before the mix. */
 		} gated_residual;
 		struct {
+			int ngram; /**< [ngram_hash.ngram] The longest n-gram: heads hash a token with the 1 to ngram - 1 tokens before it. */
+			int heads_per_ngram; /**< [ngram_hash.heads_per_ngram] Heads per n-gram length, bigrams first. */
+			int eos; /**< [ngram_hash.eos] The end of sequence token: older tokens before one read as it. Negative for none. */
+			int state_checkpoint_count; /**< [ngram_hash.state_checkpoint_count] Number of tokens past ngram - 1 the next context keeps, so the context before each of the last tokens is kept too. */
+		} ngram_hash;
+		struct {
+			int head_dim; /**< [ngram_lookup.head_dim] Values per row, a multiple of 32: a row is head_dim E4M3 bytes, then head_dim / 32 E8M0 scales. */
+			int cache_rows; /**< [ngram_lookup.cache_rows] Rows a table read from its file keeps in memory, 0 for the default. */
+		} ngram_lookup;
+		struct {
 			float min; /**< [clamp.min] The minimum, NaN is no min. */
 			float max; /**< [clamp.max] The maximum, NaN is no max. */
 		} clamp;

@@ -38,6 +38,8 @@ SRCS += ccv_nnc_mfa_attention_residual.cpp kernels/AttentionResidualDescriptor.c
 
 SRCS += ccv_nnc_mfa_message_gate.cpp kernels/MessageGateDescriptor.cpp kernels/MessageGateKernel.cpp
 SRCS += ccv_nnc_mfa_gated_residual.cpp kernels/GatedResidualDescriptor.cpp kernels/GatedResidualKernel.cpp
+SRCS += ccv_nnc_mfa_ngram_hash.cpp kernels/NGramHashDescriptor.cpp kernels/NGramHashKernel.cpp
+SRCS += ccv_nnc_mfa_ngram_lookup.cpp kernels/NGramLookupDescriptor.cpp kernels/NGramLookupKernel.cpp
 
 SRCS += ccv_nnc_mfa_fill_if_less_than.cpp kernels/FillIfLessThanDescriptor.cpp kernels/FillIfLessThanKernel.cpp
 

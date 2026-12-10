@@ -61,6 +61,8 @@ extern "C" {
 #include "ccv_nnc_mfa_attention_residual.hpp"
 #include "ccv_nnc_mfa_message_gate.hpp"
 #include "ccv_nnc_mfa_gated_residual.hpp"
+#include "ccv_nnc_mfa_ngram_hash.hpp"
+#include "ccv_nnc_mfa_ngram_lookup.hpp"
 #include "ccv_nnc_mfa_scaled_dot_product_arg_partition.hpp"
 #include "ccv_nnc_mfa_sparse_indexed_attention.hpp"
 #include "ccv_nnc_mfa_walsh_hadamard_transform.hpp"

@@ -229,6 +229,10 @@
 #define CMD_MOE_WEIGHTS_STREAMING_FORWARD(_resident_slots, _routing_width) ccv_nnc_cmd(CCV_NNC_MOE_WEIGHTS_STREAMING_FORWARD, 0, ((ccv_nnc_cmd_param_t){.size={.dim={1,1,1}},.moe_weights_streaming={.resident_slots=(_resident_slots),.routing_width=(_routing_width)}}), 0)
 // CCV_NNC_MOE_WEIGHTS_STREAMING_BACKWARD
 #define CMD_MOE_WEIGHTS_STREAMING_BACKWARD(_resident_slots, _routing_width) ccv_nnc_cmd(CCV_NNC_MOE_WEIGHTS_STREAMING_BACKWARD, 0, ((ccv_nnc_cmd_param_t){.size={.dim={1,1,1}},.moe_weights_streaming={.resident_slots=(_resident_slots),.routing_width=(_routing_width)}}), 0)
+// CCV_NNC_NGRAM_HASH_FORWARD
+#define CMD_NGRAM_HASH_FORWARD(_ngram, _heads_per_ngram, _eos, _state_checkpoint_count) ccv_nnc_cmd(CCV_NNC_NGRAM_HASH_FORWARD, 0, ((ccv_nnc_cmd_param_t){.size={.dim={1,1,1}},.ngram_hash={.ngram=(_ngram),.heads_per_ngram=(_heads_per_ngram),.eos=(_eos),.state_checkpoint_count=(_state_checkpoint_count)}}), 0)
+// CCV_NNC_NGRAM_LOOKUP_FORWARD
+#define CMD_NGRAM_LOOKUP_FORWARD(_head_dim, _cache_rows) ccv_nnc_cmd(CCV_NNC_NGRAM_LOOKUP_FORWARD, 0, ((ccv_nnc_cmd_param_t){.size={.dim={1,1,1}},.ngram_lookup={.head_dim=(_head_dim),.cache_rows=(_cache_rows)}}), 0)
 // CCV_NNC_NMS_FORWARD
 #define CMD_NMS_FORWARD(_iou_threshold) ccv_nnc_cmd(CCV_NNC_NMS_FORWARD, 0, ((ccv_nnc_cmd_param_t){.nms={.iou_threshold=_iou_threshold}}), 0)
 // CCV_NNC_NMS_BACKWARD

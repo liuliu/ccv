@@ -13,7 +13,7 @@ TARGETS += rmsnorm_gated.tests signed_sqrt.tests scaled_dot_product_arg_partitio
 
 TARGETS += sol_attention.tests
 
-TARGETS += relative_bias_attention.tests attention_residual.tests message_gate.tests gated_residual.tests
+TARGETS += relative_bias_attention.tests attention_residual.tests message_gate.tests gated_residual.tests ngram_hash.tests
 
 TARGETS += tmcq_mps.tests tmcq_cuda.tests tmcq_codebook_paths_mps.tests ftq.tests ftq_mps.tests
 

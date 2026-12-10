@@ -360,4 +360,43 @@ TEST_CASE("compare permute with transpose")
 	ccv_nnc_tensor_free(c);
 }
 
+TEST_CASE("data transfer of 64S and 8U tensors and views")
+{
+	ccv_nnc_tensor_t* const a64 = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(64S, 4, 6), 0);
+	ccv_nnc_tensor_t* const b64 = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(64S, 4, 6), 0);
+	int i, j;
+	for (i = 0; i < 4 * 6; i++)
+		a64->data.i64[i] = (i == 8) ? (int64_t)0x7ff0000000000001ll : (int64_t)i * 76632096046245ll - 17ll;
+	REQUIRE_EQ(ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(a64), TENSOR_LIST(b64), 0), CCV_NNC_EXEC_SUCCESS, "CPU 64S data transfer should execute");
+	REQUIRE_ARRAY_EQ(int64_t, a64->data.i64, b64->data.i64, 4 * 6, "CPU 64S contiguous transfer should preserve every bit");
+	ccv_nnc_tensor_t* const s64 = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(64S, 2, 3), 0);
+	ccv_nnc_tensor_view_t av64 = ccv_nnc_tensor_view(a64, CPU_TENSOR_NHWC(64S, 2, 3), DIM_ALLOC(1, 0), DIM_ALLOC(6, 2));
+	REQUIRE_EQ(ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST((ccv_nnc_tensor_t*)&av64), TENSOR_LIST(s64), 0), CCV_NNC_EXEC_SUCCESS, "CPU 64S strided view data transfer should execute");
+	int64_t expected64[6];
+	for (i = 0; i < 2; i++)
+		for (j = 0; j < 3; j++)
+			expected64[i * 3 + j] = a64->data.i64[(1 + i) * 6 + j * 2];
+	REQUIRE_ARRAY_EQ(int64_t, expected64, s64->data.i64, 6, "CPU 64S strided view transfer should preserve every bit");
+	ccv_nnc_tensor_t* const a8 = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(8U, 4, 6), 0);
+	ccv_nnc_tensor_t* const b8 = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(8U, 4, 6), 0);
+	for (i = 0; i < 4 * 6; i++)
+		a8->data.u8[i] = (uint8_t)(i * 11 + 3);
+	REQUIRE_EQ(ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(a8), TENSOR_LIST(b8), 0), CCV_NNC_EXEC_SUCCESS, "CPU 8U data transfer should execute");
+	REQUIRE_ARRAY_EQ(uint8_t, a8->data.u8, b8->data.u8, 4 * 6, "CPU 8U contiguous transfer should match");
+	ccv_nnc_tensor_t* const s8 = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(8U, 2, 3), 0);
+	ccv_nnc_tensor_view_t av8 = ccv_nnc_tensor_view(a8, CPU_TENSOR_NHWC(8U, 2, 3), DIM_ALLOC(1, 0), DIM_ALLOC(6, 2));
+	REQUIRE_EQ(ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST((ccv_nnc_tensor_t*)&av8), TENSOR_LIST(s8), 0), CCV_NNC_EXEC_SUCCESS, "CPU 8U strided view data transfer should execute");
+	uint8_t expected8[6];
+	for (i = 0; i < 2; i++)
+		for (j = 0; j < 3; j++)
+			expected8[i * 3 + j] = a8->data.u8[(1 + i) * 6 + j * 2];
+	REQUIRE_ARRAY_EQ(uint8_t, expected8, s8->data.u8, 6, "CPU 8U strided view transfer should match");
+	ccv_nnc_tensor_free(a64);
+	ccv_nnc_tensor_free(b64);
+	ccv_nnc_tensor_free(s64);
+	ccv_nnc_tensor_free(a8);
+	ccv_nnc_tensor_free(b8);
+	ccv_nnc_tensor_free(s8);
+}
+
 #include "case_main.h"

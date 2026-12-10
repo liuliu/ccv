@@ -130,6 +130,19 @@ void ccv_nnc_mps_moe_weights_encode_wait(const ccv_nnc_tensor_t* tensor, MTLComm
 int ccv_nnc_mps_moe_weights_resolve(const ccv_nnc_tensor_t* tensor, ccv_nnc_mps_moe_weights_view_t* view);
 /** Finishes a consumer batch and retires the prefill staging leases used by its weight tensors. */
 void ccv_nnc_mps_moe_weights_finish_command_batch(ccv_nnc_tensor_t* const* tensors, int tensor_count, ccv_nnc_stream_context_t* stream_context, MTLCommandBatch* command_batch);
+typedef struct {
+	id<MTLBuffer> generation_buffer; /**< Borrowed: the word NGRAM_HASH's signal advances once its rows are visible to the CPU. */
+	uint32_t generation; /**< The latest signal's value. */
+	int committed; /**< Whether the command buffer with the latest signal is committed. */
+	off_t offset; /**< The latest NGRAM_HASH's rows, [L, T, heads], in the buffer. */
+	size_t size;
+} ccv_nnc_mps_ngram_hash_signal_t;
+
+/** Returns 1 with the signal of the latest NGRAM_HASH into rows_buffer, which it encodes once its rows are visible to the CPU,
+ * or 0 without one. Later GPU work may have written the rows since. */
+int ccv_nnc_mps_ngram_hash_signal(id<MTLBuffer> rows_buffer, ccv_nnc_mps_ngram_hash_signal_t* signal);
+/** Records that the command buffer with the signal of this generation is committed. */
+void ccv_nnc_mps_ngram_hash_signal_committed(id<MTLBuffer> rows_buffer, uint32_t generation);
 int ccv_nnc_mps_encode_tensor_fast_fence(MPSCommandBuffer* const command_buffer, ccv_nnc_tensor_t* const tensor, id<MTLBuffer> const buffer, unsigned char* const aligned_ptr, const size_t aligned_size, const off_t offset, const size_t size);
 CCV_WARN_UNUSED(MPSGraphExecutable*) ccv_nnc_mps_graph_executable_cache(const ccv_nnc_mps_graph_key_t key, int* indices, void(NS_NOESCAPE ^block)(MPSGraph* graph, NSMutableArray<MPSGraphTensor*>* inputTensors, NSMutableArray<MPSGraphShapedType*>* inputShapedTypes, NSMutableArray<MPSGraphTensor*>* resultTensors));
 CCV_WARN_UNUSED(ccv_nnc_mps_graph_key_t) ccv_nnc_mps_graph_key_new(const ccv_nnc_cmd_t cmd, const int index, const ccv_nnc_hint_t hint, const int flags, ccv_nnc_tensor_t* const* const inputs, const int input_size, ccv_nnc_tensor_t* const* const outputs, const int output_size);

@@ -258,18 +258,18 @@ void _ccv_nnc_tensor_transfer_cpu_ref_f64(const ccv_nnc_tensor_view_t* const a, 
 	ccv_nnc_tensor_view_get_stride(b, bstride);
 	assert(CCV_NNC_MAX_DIM == 2); // Need to change this logic for CCV_NNC_MAX_DIM == other number.
 	int i[CCV_NNC_MAX_DIM + 2];
-	double* ap = a->data.f64;
-	double* bp = b->data.f64;
+	int64_t* ap = a->data.i64;
+	int64_t* bp = b->data.i64;
 	if (astride[2] == dim[3] && bstride[2] == dim[3])
 	{
 		// Special casing if the ainc[3] is the same as dim[3] (do memcpy for the last two dim)
 		for (i[0] = 0; i[0] < dim[0]; i[0]++)
 		{
-			double* ap0 = ap + i[0] * astride[0];
-			double* bp0 = bp + i[0] * bstride[0];
+			int64_t* ap0 = ap + i[0] * astride[0];
+			int64_t* bp0 = bp + i[0] * bstride[0];
 			for (i[1] = 0; i[1] < dim[1]; i[1]++)
 			{
-				memcpy(bp0, ap0, dim[2] * dim[3] * sizeof(double));
+				memcpy(bp0, ap0, dim[2] * dim[3] * sizeof(int64_t));
 				ap0 += astride[1];
 				bp0 += bstride[1];
 			}
@@ -279,15 +279,15 @@ void _ccv_nnc_tensor_transfer_cpu_ref_f64(const ccv_nnc_tensor_view_t* const a, 
 		// The case the last dimension is packed.
 		for (i[0] = 0; i[0] < dim[0]; i[0]++)
 		{
-			double* const ap0 = ap + i[0] * astride[0];
-			double* const bp0 = bp + i[0] * bstride[0];
+			int64_t* const ap0 = ap + i[0] * astride[0];
+			int64_t* const bp0 = bp + i[0] * bstride[0];
 			for (i[1] = 0; i[1] < dim[1]; i[1]++)
 			{
-				double* ap1 = ap0 + i[1] * astride[1];
-				double* bp1 = bp0 + i[1] * bstride[1];
+				int64_t* ap1 = ap0 + i[1] * astride[1];
+				int64_t* bp1 = bp0 + i[1] * bstride[1];
 				for (i[2] = 0; i[2] < dim[2]; i[2]++)
 				{
-					memcpy(bp1, ap1, dim[3] * sizeof(double));
+					memcpy(bp1, ap1, dim[3] * sizeof(int64_t));
 					ap1 += astride[2];
 					bp1 += bstride[2];
 				}
@@ -298,12 +298,12 @@ void _ccv_nnc_tensor_transfer_cpu_ref_f64(const ccv_nnc_tensor_view_t* const a, 
 	// Non-optimal case, need to do skip copy.
 	for (i[0] = 0; i[0] < dim[0]; i[0]++)
 	{
-		double* const ap0 = ap + i[0] * astride[0];
-		double* const bp0 = bp + i[0] * bstride[0];
+		int64_t* const ap0 = ap + i[0] * astride[0];
+		int64_t* const bp0 = bp + i[0] * bstride[0];
 		for (i[1] = 0; i[1] < dim[1]; i[1]++)
 		{
-			double* ap1 = ap0 + i[1] * astride[1];
-			double* bp1 = bp0 + i[1] * bstride[1];
+			int64_t* ap1 = ap0 + i[1] * astride[1];
+			int64_t* bp1 = bp0 + i[1] * bstride[1];
 			for (i[2] = 0; i[2] < dim[2]; i[2]++)
 			{
 				for (i[3] = 0; i[3] < dim[3]; i[3]++)
@@ -678,7 +678,7 @@ static int _ccv_nnc_data_transfer(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t 
 				_ccv_nnc_tensor_transfer_cpu_ref_f16(a, b);
 			else if (a->info.datatype == CCV_32F || a->info.datatype == CCV_32S)
 				_ccv_nnc_tensor_transfer_cpu_ref_f32(a, b);
-			else if (a->info.datatype == CCV_64F)
+			else if (a->info.datatype == CCV_64F || a->info.datatype == CCV_64S)
 				_ccv_nnc_tensor_transfer_cpu_ref_f64(a, b);
 			else if (a->info.datatype == CCV_8U)
 				_ccv_nnc_tensor_transfer_cpu_ref_u8(a, b);
@@ -690,7 +690,7 @@ static int _ccv_nnc_data_transfer(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t 
 REGISTER_COMMAND_BACKEND(CCV_NNC_DATA_TRANSFER_FORWARD, CCV_NNC_BACKEND_CPU_REF)(ccv_nnc_cmd_backend_registry_t* const registry)
 {
 	registry->tensor_formats = CCV_TENSOR_FORMAT_NCHW | CCV_TENSOR_FORMAT_NHWC | CCV_TENSOR_FORMAT_CHWN;
-	registry->tensor_datatypes = CCV_64F | CCV_32F | CCV_16F | CCV_32S | CCV_16BF;
+	registry->tensor_datatypes = CCV_64F | CCV_32F | CCV_16F | CCV_32S | CCV_64S | CCV_16BF | CCV_8U;
 	registry->tensor_memory = CCV_TENSOR_CPU_MEMORY;
 	registry->algorithms = 1;
 	registry->exec = _ccv_nnc_data_transfer;
@@ -699,7 +699,7 @@ REGISTER_COMMAND_BACKEND(CCV_NNC_DATA_TRANSFER_FORWARD, CCV_NNC_BACKEND_CPU_REF)
 REGISTER_COMMAND_BACKEND(CCV_NNC_DATA_TRANSFER_BACKWARD, CCV_NNC_BACKEND_CPU_REF)(ccv_nnc_cmd_backend_registry_t* const registry)
 {
 	registry->tensor_formats = CCV_TENSOR_FORMAT_NCHW | CCV_TENSOR_FORMAT_NHWC | CCV_TENSOR_FORMAT_CHWN;
-	registry->tensor_datatypes = CCV_64F | CCV_32F | CCV_16F | CCV_32S | CCV_16BF;
+	registry->tensor_datatypes = CCV_64F | CCV_32F | CCV_16F | CCV_32S | CCV_64S | CCV_16BF | CCV_8U;
 	registry->tensor_memory = CCV_TENSOR_CPU_MEMORY;
 	registry->algorithms = 1;
 	registry->exec = _ccv_nnc_data_transfer;
