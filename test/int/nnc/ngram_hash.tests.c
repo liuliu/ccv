@@ -1521,4 +1521,217 @@ TEST_CASE("n-gram lookup of a file from many threads")
 	unlink(path);
 }
 
+// DeepSeek's Engram as models: the hash, then each layer's lookup of its slice of the rows in its table, a slice of
+// one tensor that holds both as the .engram file does. Each model runs on a resident copy of the file and on the file
+// mapped on demand, two steps on a stream before a wait, the second hashing from the first's next context.
+TEST_CASE("n-gram hash and lookup models read two tables of a file")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_NGRAM_HASH_FORWARD, CCV_NNC_BACKEND_MPS) && ccv_nnc_cmd_ok(CCV_NNC_NGRAM_LOOKUP_FORWARD, CCV_NNC_BACKEND_MPS));
+	int32_t sizes[2][24], offsets[2][24];
+	int table_rows[2];
+	_small_engram_tables(sizes, offsets, table_rows);
+	const int total_rows = table_rows[0] + table_rows[1];
+	ccv_nnc_tensor_t* const hfile = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(8U, total_rows, 264), 0);
+	_engram_table(hfile->data.u8, total_rows, 256, 171);
+	const ccv_nnc_tensor_param_t file_params = GPU_TENSOR_NHWC(000, 8U, total_rows, 264);
+	char path[] = "/tmp/ccv-ngram-lookup-XXXXXX";
+	REQUIRE(_write_file(hfile->data.u8, (size_t)total_rows * 264, ccv_nnc_tensor_data_size(file_params), path), "the tables should be written to a temporary file");
+	ccv_nnc_tensor_t* const files[2] = {
+		_gpu_copy(hfile),
+		ccv_nnc_tensor_new_from_file(file_params, path, 0, CCV_NNC_TENSOR_MEMORY_MAP_ON_DEMAND),
+	};
+	ccv_nnc_tensor_view_t* htables[2];
+	int i, l, f, k, c;
+	for (l = 0; l < 2; l++)
+	{
+		int ofs[CCV_NNC_MAX_DIM_ALLOC] = { l ? table_rows[0] : 0, 0 };
+		int stride[CCV_NNC_MAX_DIM_ALLOC] = { 264, 1 };
+		htables[l] = ccv_nnc_tensor_view_new(hfile, CPU_TENSOR_NHWC(8U, table_rows[l], 264), ofs, stride);
+	}
+	int32_t* const token_map = _deepseek_token_map();
+	const ngram_hash_setup_t s = {
+		.L = 2, .ngram = 4, .heads_per_ngram = 8, .eos = -1, .vocabulary = DEEPSEEK_VOCABULARY, .multipliers_2d = 1,
+		.multipliers = &deepseek_multipliers[0][0], .sizes = &sizes[0][0], .offsets = &offsets[0][0], .token_map = token_map,
+	};
+	ccv_nnc_tensor_t* hparameters[4];
+	_ngram_hash_parameters(&s, hparameters);
+	ccv_nnc_tensor_t* parameters[4];
+	for (i = 0; i < 4; i++)
+		parameters[i] = _gpu_copy(hparameters[i]);
+	ccv_nnc_stream_context_t* const stream = ccv_nnc_stream_context_new(CCV_STREAM_CONTEXT_GPU);
+	// A decode step, and a prefill chunk past the persistent staging, both past the 64 cached rows.
+	const int Ts[] = { 1, 515 };
+	for (c = 0; c < 2; c++)
+	{
+		const int T = Ts[c];
+		const int N = T * 24;
+		const ccv_cnnp_model_io_t context_input = ccv_cnnp_input();
+		const ccv_cnnp_model_io_t tokens_input = ccv_cnnp_input();
+		const ccv_cnnp_model_io_t multipliers_input = ccv_cnnp_input();
+		const ccv_cnnp_model_io_t sizes_input = ccv_cnnp_input();
+		const ccv_cnnp_model_io_t offsets_input = ccv_cnnp_input();
+		const ccv_cnnp_model_io_t token_map_input = ccv_cnnp_input();
+		const ccv_cnnp_model_io_t file_input = ccv_cnnp_input();
+		const ccv_cnnp_model_io_t hashed = ccv_cnnp_model_apply(ccv_cnnp_ngram_hash(4, 8, -1, 0, "hash"), MODEL_IO_LIST(context_input, tokens_input, multipliers_input, sizes_input, offsets_input, token_map_input));
+		const ccv_cnnp_model_io_t rows = ccv_cnnp_model_apply(ccv_cnnp_extract(0, "rows"), MODEL_IO_LIST(hashed));
+		const ccv_cnnp_model_io_t next = ccv_cnnp_model_apply(ccv_cnnp_extract(1, "next"), MODEL_IO_LIST(hashed));
+		ccv_cnnp_model_io_t embeddings[2];
+		for (l = 0; l < 2; l++)
+		{
+			const ccv_cnnp_model_io_t layer_rows = ccv_cnnp_model_apply(ccv_cnnp_reshape(0, DIM_ALLOC(T, 24), DIM_ALLOC(l * T, 0), DIM_ALLOC(24, 1), 0), MODEL_IO_LIST(rows));
+			const ccv_cnnp_model_io_t table = ccv_cnnp_model_apply(ccv_cnnp_reshape(0, DIM_ALLOC(table_rows[l], 264), DIM_ALLOC(l ? table_rows[0] : 0, 0), DIM_ALLOC(264, 1), 0), MODEL_IO_LIST(file_input));
+			embeddings[l] = ccv_cnnp_model_apply(ccv_cnnp_ngram_lookup(256, 64, CCV_16F, 0), MODEL_IO_LIST(table, layer_rows));
+		}
+		ccv_cnnp_model_t* const model = ccv_cnnp_model_new(MODEL_IO_LIST(context_input, tokens_input, multipliers_input, sizes_input, offsets_input, token_map_input, file_input), MODEL_IO_LIST(embeddings[0], embeddings[1], next), 0, "engram");
+		ccv_cnnp_model_compile(model, TENSOR_PARAM_LIST(GPU_TENSOR_NHWC(000, 32S, 3), GPU_TENSOR_NHWC(000, 32S, T), parameters[0]->info, parameters[1]->info, parameters[2]->info, parameters[3]->info, file_params), CMD_NOOP(), CMD_NOOP());
+		for (f = 0; f < 2; f++)
+		{
+			int32_t* const raw = _random_tokens(3 + 2 * T, DEEPSEEK_VOCABULARY, 181 + c * 2 + f);
+			ccv_nnc_tensor_t* const hcontext = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32S, 3), 0);
+			memcpy(hcontext->data.i32, raw, sizeof(int32_t) * 3);
+			ccv_nnc_tensor_t* const context = _gpu_copy(hcontext);
+			ccv_nnc_tensor_t* tokens[2];
+			ccv_nnc_tensor_t* outputs[2][3];
+			for (k = 0; k < 2; k++)
+			{
+				ccv_nnc_tensor_t* const htokens = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32S, T), 0);
+				memcpy(htokens->data.i32, raw + 3 + k * T, sizeof(int32_t) * T);
+				tokens[k] = _gpu_copy(htokens);
+				ccv_nnc_tensor_free(htokens);
+				outputs[k][0] = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 16F, T, 24 * 256), 0);
+				outputs[k][1] = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 16F, T, 24 * 256), 0);
+				outputs[k][2] = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32S, 3), 0);
+			}
+			// The second step reads the first's next context, with no wait between them.
+			for (k = 0; k < 2; k++)
+				ccv_cnnp_model_evaluate(model, (ccv_cnnp_evaluate_param_t){.requires_grad = 0, .is_test = 1}, TENSOR_LIST(k ? outputs[0][2] : context, tokens[k], parameters[0], parameters[1], parameters[2], parameters[3], files[f]), outputs[k], 3, 0, stream);
+			ccv_nnc_stream_context_wait(stream);
+			int32_t* const expected_rows = (int32_t*)ccmalloc(sizeof(int32_t) * 2 * N);
+			for (k = 0; k < 2; k++)
+			{
+				_ngram_hash_expected(&s, raw + k * T, T, expected_rows);
+				for (l = 0; l < 2; l++)
+				{
+					ccv_nnc_tensor_t* const expected = _engram_expected((ccv_nnc_tensor_t*)htables[l], expected_rows + l * N, N);
+					ccv_nnc_tensor_t* const out = _host_copy(outputs[k][l]);
+					size_t first;
+					REQUIRE(!_bits_differ(out->data.u8, expected->data.u8, (size_t)N * 256, sizeof(uint16_t), &first), "step %d of layer %d should match the CPU (T %d, %s table, first difference at row %d)", k, l, T, f ? "file" : "resident", (int)(first / 256));
+					ccv_nnc_tensor_free(expected);
+					ccv_nnc_tensor_free(out);
+				}
+				ccv_nnc_tensor_t* const hnext = _host_copy(outputs[k][2]);
+				REQUIRE_ARRAY_EQ(int32_t, hnext->data.i32, raw + (k + 1) * T, 3, "step %d's next context should be its last 3 tokens (T %d, %s table)", k, T, f ? "file" : "resident");
+				ccv_nnc_tensor_free(hnext);
+			}
+			ccfree(expected_rows);
+			for (k = 0; k < 2; k++)
+			{
+				ccv_nnc_tensor_free(tokens[k]);
+				for (i = 0; i < 3; i++)
+					ccv_nnc_tensor_free(outputs[k][i]);
+			}
+			ccv_nnc_tensor_free(context);
+			ccv_nnc_tensor_free(hcontext);
+			ccfree(raw);
+		}
+		ccv_cnnp_model_free(model);
+	}
+	ccv_nnc_stream_context_free(stream);
+	for (i = 0; i < 4; i++)
+	{
+		ccv_nnc_tensor_free(hparameters[i]);
+		ccv_nnc_tensor_free(parameters[i]);
+	}
+	for (l = 0; l < 2; l++)
+		ccv_nnc_tensor_view_free(htables[l]);
+	ccv_nnc_tensor_free(files[0]);
+	ccv_nnc_tensor_free(files[1]);
+	ccv_nnc_tensor_free(hfile);
+	unlink(path);
+	ccfree(token_map);
+}
+
+// Qwen4's per-layer embedding as models: a hash without a token map, whose rows [T, heads] the lookup reads whole
+// from one resident table, with ends of sequence among the tokens.
+TEST_CASE("n-gram hash and lookup models of qwen4 without a token map")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_NGRAM_HASH_FORWARD, CCV_NNC_BACKEND_MPS) && ccv_nnc_cmd_ok(CCV_NNC_NGRAM_LOOKUP_FORWARD, CCV_NNC_BACKEND_MPS));
+	const int T = 7;
+	int32_t sizes[16], offsets[16];
+	int table_rows = 0;
+	int i;
+	for (i = 0; i < 16; i++)
+	{
+		sizes[i] = 1009 + 8 * i;
+		offsets[i] = table_rows;
+		table_rows += sizes[i];
+	}
+	const ngram_hash_setup_t s = {
+		.L = 1, .ngram = 3, .heads_per_ngram = 8, .eos = QWEN4_EOS, .vocabulary = 0, .multipliers_2d = 0,
+		.multipliers = qwen4_multipliers, .sizes = sizes, .offsets = offsets, .token_map = 0,
+	};
+	ccv_nnc_tensor_t* hparameters[4];
+	_ngram_hash_parameters(&s, hparameters);
+	ccv_nnc_tensor_t* parameters[3];
+	for (i = 0; i < 3; i++)
+		parameters[i] = _gpu_copy(hparameters[i]);
+	ccv_nnc_tensor_t* const htable = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(8U, table_rows, 264), 0);
+	_engram_table(htable->data.u8, table_rows, 256, 191);
+	ccv_nnc_tensor_t* const table = _gpu_copy(htable);
+	int32_t* const raw = _random_tokens(2 + T, QWEN4_VOCABULARY, 197);
+	raw[1] = QWEN4_EOS;
+	raw[5] = QWEN4_EOS;
+	ccv_nnc_tensor_t* const hcontext = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32S, 2), 0);
+	memcpy(hcontext->data.i32, raw, sizeof(int32_t) * 2);
+	ccv_nnc_tensor_t* const htokens = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32S, T), 0);
+	memcpy(htokens->data.i32, raw + 2, sizeof(int32_t) * T);
+	ccv_nnc_tensor_t* const context = _gpu_copy(hcontext);
+	ccv_nnc_tensor_t* const tokens = _gpu_copy(htokens);
+	const ccv_cnnp_model_io_t context_input = ccv_cnnp_input();
+	const ccv_cnnp_model_io_t tokens_input = ccv_cnnp_input();
+	const ccv_cnnp_model_io_t multipliers_input = ccv_cnnp_input();
+	const ccv_cnnp_model_io_t sizes_input = ccv_cnnp_input();
+	const ccv_cnnp_model_io_t offsets_input = ccv_cnnp_input();
+	const ccv_cnnp_model_io_t table_input = ccv_cnnp_input();
+	const ccv_cnnp_model_io_t hashed = ccv_cnnp_model_apply(ccv_cnnp_ngram_hash(3, 8, QWEN4_EOS, 0, "hash"), MODEL_IO_LIST(context_input, tokens_input, multipliers_input, sizes_input, offsets_input));
+	const ccv_cnnp_model_io_t rows = ccv_cnnp_model_apply(ccv_cnnp_extract(0, "rows"), MODEL_IO_LIST(hashed));
+	const ccv_cnnp_model_io_t next = ccv_cnnp_model_apply(ccv_cnnp_extract(1, "next"), MODEL_IO_LIST(hashed));
+	const ccv_cnnp_model_io_t embeddings = ccv_cnnp_model_apply(ccv_cnnp_ngram_lookup(256, 0, CCV_32F, "lookup"), MODEL_IO_LIST(table_input, rows));
+	ccv_cnnp_model_t* const model = ccv_cnnp_model_new(MODEL_IO_LIST(context_input, tokens_input, multipliers_input, sizes_input, offsets_input, table_input), MODEL_IO_LIST(embeddings, next), 0, "qwen4");
+	ccv_cnnp_model_compile(model, TENSOR_PARAM_LIST(context->info, tokens->info, parameters[0]->info, parameters[1]->info, parameters[2]->info, table->info), CMD_NOOP(), CMD_NOOP());
+	ccv_nnc_tensor_t* const out = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32F, T, 16 * 256), 0);
+	ccv_nnc_tensor_t* const next_tensor = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32S, 2), 0);
+	ccv_cnnp_model_evaluate(model, (ccv_cnnp_evaluate_param_t){.requires_grad = 0, .is_test = 1}, TENSOR_LIST(context, tokens, parameters[0], parameters[1], parameters[2], table), TENSOR_LIST(out, next_tensor), 0, 0);
+	int32_t expected_rows[7 * 16];
+	_ngram_hash_expected(&s, raw, T, expected_rows);
+	ccv_nnc_tensor_t* const hrows = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32S, T, 16), 0);
+	memcpy(hrows->data.i32, expected_rows, sizeof(expected_rows));
+	ccv_nnc_tensor_t* const expected = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, T, 16 * 256), 0);
+	REQUIRE_EQ(ccv_nnc_cmd_exec(CMD_NGRAM_LOOKUP_FORWARD(256, 0), ccv_nnc_no_hint, 0, TENSOR_LIST(htable, hrows), TENSOR_LIST(expected), 0), CCV_NNC_EXEC_SUCCESS, "CPU n-gram lookup should execute");
+	ccv_nnc_tensor_t* const hout = _host_copy(out);
+	size_t first;
+	REQUIRE(!_bits_differ(hout->data.u8, expected->data.u8, (size_t)T * 16 * 256, sizeof(float), &first), "the model should match the CPU bit for bit (first difference at row %d)", (int)(first / 256));
+	ccv_nnc_tensor_t* const hnext = _host_copy(next_tensor);
+	REQUIRE_ARRAY_EQ(int32_t, hnext->data.i32, raw + T, 2, "the next context should be the last 2 tokens");
+	ccv_cnnp_model_free(model);
+	ccv_nnc_tensor_free(hnext);
+	ccv_nnc_tensor_free(hout);
+	ccv_nnc_tensor_free(expected);
+	ccv_nnc_tensor_free(hrows);
+	ccv_nnc_tensor_free(next_tensor);
+	ccv_nnc_tensor_free(out);
+	ccv_nnc_tensor_free(tokens);
+	ccv_nnc_tensor_free(context);
+	ccv_nnc_tensor_free(htokens);
+	ccv_nnc_tensor_free(hcontext);
+	ccfree(raw);
+	ccv_nnc_tensor_free(table);
+	ccv_nnc_tensor_free(htable);
+	for (i = 0; i < 3; i++)
+	{
+		ccv_nnc_tensor_free(hparameters[i]);
+		ccv_nnc_tensor_free(parameters[i]);
+	}
+}
+
 #include "case_main.h"

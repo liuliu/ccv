@@ -6498,3 +6498,122 @@ static ccv_cnnp_model_t* _ccv_cnnp_moe_weights_streaming_copy(const ccv_cnnp_mod
 	const ccv_cnnp_model_moe_weights_streaming_t* const self = (const ccv_cnnp_model_moe_weights_streaming_t*)super;
 	return ccv_cnnp_moe_weights_streaming(self->resident_slots, self->routing_width, self->super.name);
 }
+
+// MARK - N-Gram Hash
+
+typedef struct {
+	ccv_cnnp_model_t super;
+	ccv_nnc_tensor_symbol_t outputs[2];
+	int ngram;
+	int heads_per_ngram;
+	int eos;
+	int state_checkpoint_count;
+} ccv_cnnp_model_ngram_hash_t;
+
+static void _ccv_cnnp_ngram_hash_build(ccv_cnnp_model_t* const super, ccv_nnc_symbolic_graph_t* const graph, const ccv_nnc_tensor_symbol_t* const inputs, const int input_size, ccv_nnc_tensor_symbol_t* const outputs, const int output_size)
+{
+	ccv_cnnp_model_ngram_hash_t* const self = (ccv_cnnp_model_ngram_hash_t*)super;
+	PRINT(CCV_CLI_VERBOSE, "[cnnp_ngram_hash_build] - ngram: %d, heads_per_ngram: %d, eos: %d, state_checkpoint_count: %d\n", self->ngram, self->heads_per_ngram, self->eos, self->state_checkpoint_count);
+	// The token map is the optional sixth input.
+	assert(input_size == 5 || input_size == 6);
+	assert(output_size == 2);
+	const ccv_nnc_cmd_t cmd = CMD_NGRAM_HASH_FORWARD(self->ngram, self->heads_per_ngram, self->eos, self->state_checkpoint_count);
+	ccv_nnc_tensor_param_t input_params[6];
+	ccv_nnc_tensor_param_t output_params[2];
+	int i;
+	for (i = 0; i < input_size; i++)
+		input_params[i] = ccv_nnc_tensor_symbol_params(graph, inputs[i]);
+	ccv_nnc_hint_tensor_auto(cmd, input_params, input_size, ccv_nnc_no_hint, output_params, 2);
+	outputs[0] = ccv_nnc_tensor_symbol_new(graph, output_params[0], 0);
+	outputs[1] = ccv_nnc_tensor_symbol_new(graph, output_params[1], 0);
+	ccv_nnc_graph_exec_symbol_new(graph, cmd, inputs, input_size, outputs, 2, "ngram_hash");
+}
+
+static ccv_cnnp_model_t* _ccv_cnnp_ngram_hash_copy(const ccv_cnnp_model_t* const super, void* const context);
+
+static const ccv_cnnp_model_vtab_t ccv_cnnp_ngram_hash_isa = {
+	.build = _ccv_cnnp_ngram_hash_build,
+	.copy = _ccv_cnnp_ngram_hash_copy,
+};
+
+ccv_cnnp_model_t* ccv_cnnp_ngram_hash(const int ngram, const int heads_per_ngram, const int eos, const int state_checkpoint_count, const char* const name)
+{
+	assert(ngram >= 2);
+	assert(heads_per_ngram >= 1);
+	assert(state_checkpoint_count >= 0);
+	ccv_cnnp_model_ngram_hash_t* const model = (ccv_cnnp_model_ngram_hash_t*)cccalloc(1, sizeof(ccv_cnnp_model_ngram_hash_t));
+	model->super.isa = &ccv_cnnp_ngram_hash_isa;
+	// Five or six inputs: the size is set when the model is applied.
+	model->super.input_size = 0;
+	model->super.outputs = model->outputs;
+	model->super.output_size = 2;
+	model->ngram = ngram;
+	model->heads_per_ngram = heads_per_ngram;
+	model->eos = eos;
+	model->state_checkpoint_count = state_checkpoint_count;
+	ccv_cnnp_model_copy_name(&model->super, name);
+	return (ccv_cnnp_model_t*)model;
+}
+
+static ccv_cnnp_model_t* _ccv_cnnp_ngram_hash_copy(const ccv_cnnp_model_t* const super, void* const context)
+{
+	const ccv_cnnp_model_ngram_hash_t* const self = (const ccv_cnnp_model_ngram_hash_t*)super;
+	return ccv_cnnp_ngram_hash(self->ngram, self->heads_per_ngram, self->eos, self->state_checkpoint_count, self->super.name);
+}
+
+// MARK - N-Gram Lookup
+
+typedef struct {
+	ccv_cnnp_model_t super;
+	ccv_nnc_tensor_symbol_t output;
+	int head_dim;
+	int cache_rows;
+	int datatype;
+} ccv_cnnp_model_ngram_lookup_t;
+
+static void _ccv_cnnp_ngram_lookup_build(ccv_cnnp_model_t* const super, ccv_nnc_symbolic_graph_t* const graph, const ccv_nnc_tensor_symbol_t* const inputs, const int input_size, ccv_nnc_tensor_symbol_t* const outputs, const int output_size)
+{
+	ccv_cnnp_model_ngram_lookup_t* const self = (ccv_cnnp_model_ngram_lookup_t*)super;
+	PRINT(CCV_CLI_VERBOSE, "[cnnp_ngram_lookup_build] - head_dim: %d, cache_rows: %d\n", self->head_dim, self->cache_rows);
+	assert(input_size == 2);
+	assert(output_size == 1);
+	const ccv_nnc_cmd_t cmd = CMD_NGRAM_LOOKUP_FORWARD(self->head_dim, self->cache_rows);
+	ccv_nnc_tensor_param_t output_params;
+	ccv_nnc_hint_tensor_auto(cmd, (ccv_nnc_tensor_param_t []){
+			ccv_nnc_tensor_symbol_params(graph, inputs[0]),
+			ccv_nnc_tensor_symbol_params(graph, inputs[1]),
+		}, 2, ccv_nnc_no_hint, &output_params, 1);
+	output_params.datatype = self->datatype;
+	outputs[0] = ccv_nnc_tensor_symbol_new(graph, output_params, 0);
+	ccv_nnc_graph_exec_symbol_new(graph, cmd, inputs, 2, outputs, 1, "ngram_lookup");
+}
+
+static ccv_cnnp_model_t* _ccv_cnnp_ngram_lookup_copy(const ccv_cnnp_model_t* const super, void* const context);
+
+static const ccv_cnnp_model_vtab_t ccv_cnnp_ngram_lookup_isa = {
+	.build = _ccv_cnnp_ngram_lookup_build,
+	.copy = _ccv_cnnp_ngram_lookup_copy,
+};
+
+ccv_cnnp_model_t* ccv_cnnp_ngram_lookup(const int head_dim, const int cache_rows, const int datatype, const char* const name)
+{
+	assert(head_dim >= 32 && head_dim % 32 == 0);
+	assert(cache_rows >= 0);
+	assert(datatype == CCV_32F || datatype == CCV_16F || datatype == CCV_16BF);
+	ccv_cnnp_model_ngram_lookup_t* const model = (ccv_cnnp_model_ngram_lookup_t*)cccalloc(1, sizeof(ccv_cnnp_model_ngram_lookup_t));
+	model->super.isa = &ccv_cnnp_ngram_lookup_isa;
+	model->super.input_size = 2;
+	model->super.outputs = &model->output;
+	model->super.output_size = 1;
+	model->head_dim = head_dim;
+	model->cache_rows = cache_rows;
+	model->datatype = datatype;
+	ccv_cnnp_model_copy_name(&model->super, name);
+	return (ccv_cnnp_model_t*)model;
+}
+
+static ccv_cnnp_model_t* _ccv_cnnp_ngram_lookup_copy(const ccv_cnnp_model_t* const super, void* const context)
+{
+	const ccv_cnnp_model_ngram_lookup_t* const self = (const ccv_cnnp_model_ngram_lookup_t*)super;
+	return ccv_cnnp_ngram_lookup(self->head_dim, self->cache_rows, self->datatype, self->super.name);
+}

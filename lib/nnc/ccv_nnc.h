@@ -5616,6 +5616,34 @@ CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_segmented_swiglu(const int segments,
  * the routing tensors and expose three ephemeral staging handles.
  */
 CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_moe_weights_streaming(const int resident_slots, const int routing_width, const char* const name);
+/**
+ * The rows of hashed n-gram tables, as Qwen4's per-layer embedding and DeepSeek 4.1's Engram read them.
+ * Inputs are the ngram - 1 tokens before the chunk [ngram - 1], the tokens [T], the 64-bit multipliers
+ * [ngram] or [L, ngram], each head's table size and first row [heads] or [L, heads], then optionally a
+ * token map [vocabulary]. Outputs are the rows [T, heads] or [L, T, heads], where
+ * heads = (ngram - 1) * heads_per_ngram, then the next context [ngram - 1 + state_checkpoint_count].
+ * The model owns no parameters.
+ * @param ngram The longest n-gram, at least 2.
+ * @param heads_per_ngram Heads per n-gram length, bigrams first, at least 1.
+ * @param eos The end of sequence token: older tokens before one read as it. Negative for none.
+ * @param state_checkpoint_count Number of tokens past ngram - 1 the next context keeps, so the context
+ *        before each of the last tokens is kept too.
+ * @param name The unique name of the model.
+ * @return A model that is applied with five or six inputs and generates two outputs.
+ */
+CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_ngram_hash(const int ngram, const int heads_per_ngram, const int eos, const int state_checkpoint_count, const char* const name);
+/**
+ * Rows of an n-gram table, each head_dim E4M3 bytes then head_dim / 32 E8M0 scales, decoded. Inputs are
+ * the table [rows, head_dim + head_dim / 32] in bytes, resident or a file mapped on demand, and the row
+ * IDs [T, heads] or [N]; the output is [T, heads * head_dim] or [N, head_dim]. The table is an input
+ * rather than a parameter, so it can be read from its file.
+ * @param head_dim Values per row, a multiple of 32.
+ * @param cache_rows Rows a table read from its file keeps in memory, 0 for the default.
+ * @param datatype The output type: CCV_32F, CCV_16F or CCV_16BF.
+ * @param name The unique name of the model.
+ * @return A model that is applied with two inputs and generates one output.
+ */
+CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_ngram_lookup(const int head_dim, const int cache_rows, const int datatype, const char* const name);
 
 /** @} */
 
