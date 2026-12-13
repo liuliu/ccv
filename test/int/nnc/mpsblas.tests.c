@@ -2212,7 +2212,7 @@ static const int _mps_group_codecs[] = {
 	CCV_NNC_QX_8I_ROWWISE_Q5_K, CCV_NNC_QX_8I_ROWWISE_Q6_K, CCV_NNC_QX_8I_ROWWISE_IQ2_S,
 	CCV_NNC_QX_8I_ROWWISE_IQ2_XS, CCV_NNC_QX_8I_ROWWISE_IQ3_S, CCV_NNC_QX_8I_ROWWISE_IQ3_XXS,
 	CCV_NNC_QX_8I_ROWWISE_IQ2_XXS, CCV_NNC_QX_8I_ROWWISE_IQ1_S, CCV_NNC_QX_8I_ROWWISE_IQ1_M,
-	CCV_NNC_QX_8I_ROWWISE_NVFP4,
+	CCV_NNC_QX_8I_ROWWISE_NVFP4, CCV_NNC_QX_8I_ROWWISE_MXFP4,
 };
 
 TEST_CASE("mps H256 rowwise-x dequantization matches CPU across codecs precisions and cached shapes")
@@ -3150,6 +3150,7 @@ TEST_CASE("mps segmented int8 gemv with packed row-wise 8i-x weights")
 		CCV_NNC_QX_8I_ROWWISE_IQ1_S,
 		CCV_NNC_QX_8I_ROWWISE_IQ1_M,
 		CCV_NNC_QX_8I_ROWWISE_NVFP4,
+		CCV_NNC_QX_8I_ROWWISE_MXFP4,
 	};
 	int i;
 	for (i = 0; i < sizeof(formats) / sizeof(formats[0]); i++)
@@ -3543,6 +3544,7 @@ TEST_CASE("mps segmented gemm with row-wise 8i-x weight NA")
 		CCV_NNC_QX_8I_ROWWISE_IQ1_S,
 		CCV_NNC_QX_8I_ROWWISE_IQ1_M,
 		CCV_NNC_QX_8I_ROWWISE_NVFP4,
+		CCV_NNC_QX_8I_ROWWISE_MXFP4,
 	};
 	int i;
 	for (i = 0; i < sizeof(formats) / sizeof(formats[0]); i++)
@@ -3582,6 +3584,7 @@ TEST_CASE("mps segmented gemm with row-wise 8i-x weight fallback dequantize")
 		CCV_NNC_QX_8I_ROWWISE_IQ1_S,
 		CCV_NNC_QX_8I_ROWWISE_IQ1_M,
 		CCV_NNC_QX_8I_ROWWISE_NVFP4,
+		CCV_NNC_QX_8I_ROWWISE_MXFP4,
 	};
 	int i;
 	for (i = 0; i < sizeof(formats) / sizeof(formats[0]); i++)
@@ -3644,6 +3647,7 @@ TEST_CASE("mps segmented gemm uses Int8MatMul for packed weights and float scale
 		CCV_NNC_QX_8I_ROWWISE_IQ3_XXS, CCV_NNC_QX_8I_ROWWISE_IQ2_XXS,
 		CCV_NNC_QX_8I_ROWWISE_IQ1_S, CCV_NNC_QX_8I_ROWWISE_IQ1_M,
 		CCV_NNC_QX_8I_ROWWISE_NVFP4,
+		CCV_NNC_QX_8I_ROWWISE_MXFP4,
 		CCV_NNC_QX_8I_ROWWISE_Q5_K, CCV_NNC_QX_8I_ROWWISE_Q6_K,
 	};
 	int i, shape;
@@ -4067,6 +4071,7 @@ TEST_CASE("mps forward gemm with packed row-wise 8i-x weight fallback fp dequant
 		CCV_NNC_QX_8I_ROWWISE_IQ1_S,
 		CCV_NNC_QX_8I_ROWWISE_IQ1_M,
 		CCV_NNC_QX_8I_ROWWISE_NVFP4,
+		CCV_NNC_QX_8I_ROWWISE_MXFP4,
 	};
 	int status[sizeof(formats) / sizeof(formats[0])];
 	double max_abs[sizeof(formats) / sizeof(formats[0])];
@@ -4393,6 +4398,7 @@ TEST_CASE("mps forward gemv with packed row-wise 8i weight scaled gemv")
 		CCV_NNC_QX_8I_ROWWISE_IQ1_S,
 		CCV_NNC_QX_8I_ROWWISE_IQ1_M,
 		CCV_NNC_QX_8I_ROWWISE_NVFP4,
+		CCV_NNC_QX_8I_ROWWISE_MXFP4,
 	};
 	int i;
 	for (i = 0; i < sizeof(formats) / sizeof(formats[0]); i++)
@@ -4552,6 +4558,7 @@ TEST_CASE("mps forward interleaved batched gemv with row-wise 8i weight Int8Gemv
 		CCV_NNC_QX_8I_ROWWISE_IQ1_S,
 		CCV_NNC_QX_8I_ROWWISE_IQ1_M,
 		CCV_NNC_QX_8I_ROWWISE_NVFP4,
+		CCV_NNC_QX_8I_ROWWISE_MXFP4,
 		CCV_NNC_QX_8I_ROWWISE_TMCQ_N16,
 		CCV_NNC_QX_8I_ROWWISE_TMCQ_N24,
 		CCV_NNC_QX_8I_ROWWISE_TMCQ_N32,
@@ -5693,6 +5700,7 @@ TEST_CASE("mps dequantize packed row-wise 8i-x half precision all formats")
 		CCV_NNC_QX_8I_ROWWISE_IQ1_S,
 		CCV_NNC_QX_8I_ROWWISE_IQ1_M,
 		CCV_NNC_QX_8I_ROWWISE_NVFP4,
+		CCV_NNC_QX_8I_ROWWISE_MXFP4,
 	};
 	int i;
 	for (i = 0; i < (int)(sizeof(formats) / sizeof(formats[0])); i++)
@@ -5713,6 +5721,7 @@ TEST_CASE("mps dequantize packed row-wise 8i-x float and bfloat precision")
 		CCV_NNC_QX_8I_ROWWISE_IQ1_S,
 		CCV_NNC_QX_8I_ROWWISE_IQ1_M,
 		CCV_NNC_QX_8I_ROWWISE_NVFP4,
+		CCV_NNC_QX_8I_ROWWISE_MXFP4,
 	};
 	int i;
 	for (i = 0; i < (int)(sizeof(formats) / sizeof(formats[0])); i++)
@@ -15812,6 +15821,7 @@ TEST_CASE("mps segmented gemm with packed tile tails and guard rows")
 		CCV_NNC_QX_8I_ROWWISE_IQ3_XXS, CCV_NNC_QX_8I_ROWWISE_IQ2_XXS,
 		CCV_NNC_QX_8I_ROWWISE_IQ1_S, CCV_NNC_QX_8I_ROWWISE_IQ1_M,
 		CCV_NNC_QX_8I_ROWWISE_NVFP4,
+		CCV_NNC_QX_8I_ROWWISE_MXFP4,
 		CCV_NNC_QX_8I_ROWWISE_Q5_K, CCV_NNC_QX_8I_ROWWISE_Q6_K,
 	};
 	int f, dtype, shape;
@@ -15850,6 +15860,7 @@ TEST_CASE("mps segmented packed fusion matches randomized CPU reference across c
 		CCV_NNC_QX_8I_ROWWISE_IQ3_XXS, CCV_NNC_QX_8I_ROWWISE_IQ2_XXS,
 		CCV_NNC_QX_8I_ROWWISE_IQ1_S, CCV_NNC_QX_8I_ROWWISE_IQ1_M,
 		CCV_NNC_QX_8I_ROWWISE_NVFP4,
+		CCV_NNC_QX_8I_ROWWISE_MXFP4,
 		CCV_NNC_QX_8I_ROWWISE_Q5_K, CCV_NNC_QX_8I_ROWWISE_Q6_K,
 	};
 	int cases = 0;

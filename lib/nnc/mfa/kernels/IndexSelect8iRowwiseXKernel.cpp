@@ -336,6 +336,7 @@ inline void decode_group(device const uchar* source, const ulong group_index, th
 }
 )";
 				break;
+			case CCV_NNC_QX_8I_ROWWISE_MXFP4:
 			case CCV_NNC_QX_8I_ROWWISE_NVFP4:
 				shader += Dequantize8iRowwiseXKernel::createDecodeGroupSource(format);
 				break;
@@ -515,7 +516,7 @@ inline void store_q8_scalar(device const real* scales, device uchar* destination
 inline void decode_store_group(device const uchar* source, const ulong group_index, device const real* scales, device uchar* destination, const ulong destination_offset, const uint col_base, const uint source_row)
 {
 )";
-	if (format == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS || format == CCV_NNC_QX_8I_ROWWISE_IQ1_S)
+	if (format == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS || format == CCV_NNC_QX_8I_ROWWISE_IQ1_S || format == CCV_NNC_QX_8I_ROWWISE_MXFP4)
 		shader += "  int q8[32] = {0};\n";
 	else
 		shader += "  int q8[16] = {0};\n";

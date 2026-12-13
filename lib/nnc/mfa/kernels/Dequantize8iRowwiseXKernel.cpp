@@ -267,7 +267,10 @@ inline void fp4_unit_values(device const uchar* row, uint g, thread float4* w)
 {
   int q8[32];
 )";
-	shader += "  decode_group(row, g * 2u, q8);\n  decode_group(row, g * 2u + 1u, q8 + 16);\n";
+	if (format == CCV_NNC_QX_8I_ROWWISE_MXFP4)
+		shader += "  decode_group(row, g, q8);\n";
+	else
+		shader += "  decode_group(row, g * 2u, q8);\n  decode_group(row, g * 2u + 1u, q8 + 16);\n";
 	return shader + R"(
   for (uint i = 0; i < 8; ++i)
     w[i] = float4(int4(q8[i * 4], q8[i * 4 + 1], q8[i * 4 + 2], q8[i * 4 + 3]));
@@ -277,19 +280,35 @@ inline void fp4_unit_values(device const uchar* row, uint g, thread float4* w)
 
 std::string Dequantize8iRowwiseXKernel::createDecodeGroupSource(const uint32_t format) noexcept
 {
-	if (format == CCV_NNC_QX_8I_ROWWISE_NVFP4)
+	if (format == CCV_NNC_QX_8I_ROWWISE_MXFP4 || format == CCV_NNC_QX_8I_ROWWISE_NVFP4)
 	{
-		return R"(
+		const bool mx = format == CCV_NNC_QX_8I_ROWWISE_MXFP4;
+		std::string fp4 = R"(
 constant ushort fp4_mag[8] = {0, 1, 2, 3, 4, 6, 8, 12};
 
 inline void decode_group(device const uchar* source, const ulong group_index, thread int* q8)
 {
+)";
+		if (mx)
+			fp4 += R"(
+  const uint shift = uint(group_index & 3ul) * 2u;
+  device const uchar* p = source + group_index * 16ul + (group_index >> 2);
+  const uint exponent = (p[16] >> shift) & 3u;
+  for (uint i = 0; i < 16; ++i) {
+    const uint pair = (uint(p[i]) | (uint(p[i + 1]) << 8)) >> shift;
+    const int a = int(fp4_mag[pair & 7u]) << exponent;
+    const int b = int(fp4_mag[(pair >> 4) & 7u]) << exponent;
+)";
+		else
+			fp4 += R"(
   device const uchar* p = source + group_index * 9ul;
   const int m = p[8];
   for (uint i = 0; i < 8; ++i) {
     const uint pair = p[i];
     const int a = min(127, (int(fp4_mag[pair & 7u]) * m + 8) >> 4);
     const int b = min(127, (int(fp4_mag[(pair >> 4) & 7u]) * m + 8) >> 4);
+)";
+		return fp4 + R"(
     q8[2 * i] = (pair & 8u) ? -a : a;
     q8[2 * i + 1] = (pair & 128u) ? -b : b;
   }
@@ -1282,7 +1301,7 @@ inline void decode_store_group(device const uchar* source, const ulong group_ind
 inline void decode_store_group(device const uchar* source, const ulong group_index, device uchar* destination, const uint destination_offset, const uint col_base)
 {
 )";
-		if (format == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS)
+		if (format == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS || format == CCV_NNC_QX_8I_ROWWISE_MXFP4)
 			shader += "  int q8[32] = {0};\n";
 		else
 			shader += "  int q8[16] = {0};\n";

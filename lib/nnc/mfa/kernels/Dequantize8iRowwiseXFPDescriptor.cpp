@@ -41,6 +41,7 @@ uint32_t Dequantize8iRowwiseXFPDescriptor::groupSize() const noexcept {
 		case CCV_NNC_QX_8I_ROWWISE_IQ3_S:
 		case CCV_NNC_QX_8I_ROWWISE_IQ1_M:
 			return 16;
+		case CCV_NNC_QX_8I_ROWWISE_MXFP4:
 		case CCV_NNC_QX_8I_ROWWISE_IQ2_XXS:
 		case CCV_NNC_QX_8I_ROWWISE_IQ1_S:
 			return 32;
@@ -81,6 +82,8 @@ uint32_t Dequantize8iRowwiseXFPDescriptor::groupBits() const noexcept {
 			return 28;
 		case CCV_NNC_QX_8I_ROWWISE_IQ1_S:
 			return 50;
+		case CCV_NNC_QX_8I_ROWWISE_MXFP4:
+			return 130;
 		case CCV_NNC_QX_8I_ROWWISE_IQ2_XXS:
 			return 64;
 		case CCV_NNC_QX_8I_ROWWISE_Q6_K:

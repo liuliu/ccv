@@ -534,6 +534,13 @@ TEST_CASE("MPS segmented SwiGLU supports NVFP4 decode")
 	_segmented_swiglu_mps_rowwise_case(CCV_NNC_QX_8I_ROWWISE_NVFP4, 1, 0, CMD_SEGMENTED_SWIGLU_FORWARD(0), "broadcast NVFP4 decode without clamp", __case_result__);
 }
 
+TEST_CASE("MPS segmented SwiGLU supports MXFP4 decode")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_SWIGLU_FORWARD, CCV_NNC_BACKEND_MPS));
+	_segmented_swiglu_mps_rowwise_case(CCV_NNC_QX_8I_ROWWISE_MXFP4, 0, 0, CMD_SEGMENTED_SWIGLU_FORWARD(10), "MXFP4 decode", __case_result__);
+	_segmented_swiglu_mps_rowwise_case(CCV_NNC_QX_8I_ROWWISE_MXFP4, 1, 0, CMD_SEGMENTED_SWIGLU_FORWARD(0), "broadcast MXFP4 decode without clamp", __case_result__);
+}
+
 TEST_CASE("MPS segmented SwiGLU fuses Q4_K decode")
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_SWIGLU_FORWARD, CCV_NNC_BACKEND_MPS));
@@ -912,7 +919,7 @@ static const int _swiglu_prefill_formats[] = {
 	CCV_NNC_QX_8I_ROWWISE_IQ3_XXS, CCV_NNC_QX_8I_ROWWISE_IQ2_XXS,
 	CCV_NNC_QX_8I_ROWWISE_IQ1_S, CCV_NNC_QX_8I_ROWWISE_IQ1_M,
 	CCV_NNC_QX_8I_ROWWISE_Q5_K, CCV_NNC_QX_8I_ROWWISE_Q6_K,
-	CCV_NNC_QX_8I_ROWWISE_NVFP4,
+	CCV_NNC_QX_8I_ROWWISE_NVFP4, CCV_NNC_QX_8I_ROWWISE_MXFP4,
 };
 
 TEST_CASE("MPS segmented SwiGLU uses Int8MatMul for packed weights and float scales")

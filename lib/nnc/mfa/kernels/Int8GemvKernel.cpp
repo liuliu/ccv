@@ -866,10 +866,10 @@ static void append_32_weight_kernel(std::string& shader, const uint32_t format, 
 using namespace metal;
 )";
   const bool iq1s = format == CCV_NNC_QX_8I_ROWWISE_IQ1_S;
-  const bool fp4 = format == CCV_NNC_QX_8I_ROWWISE_NVFP4;
+  const bool fp4 = format == CCV_NNC_QX_8I_ROWWISE_MXFP4 || format == CCV_NNC_QX_8I_ROWWISE_NVFP4;
   if (fp4) {
     shader += Dequantize8iRowwiseXKernel::createFP4UnitSource(format);
-    shader += "constant uint unit_bits = 144;\n";
+    shader += format == CCV_NNC_QX_8I_ROWWISE_MXFP4 ? "constant uint unit_bits = 130;\n" : "constant uint unit_bits = 144;\n";
   } else {
     // IQ1_M expands each weight row once when several activation rows reuse it.
     shader += create_iq1_dot_source(format, !iq1s && mrows > 1);
@@ -1471,7 +1471,7 @@ kernel void int8_gemv(
         append_q6_m1_kernel(shader, fusedBias);
       return shader;
     }
-    if (format == CCV_NNC_QX_8I_ROWWISE_NVFP4 ||
+    if (format == CCV_NNC_QX_8I_ROWWISE_MXFP4 || format == CCV_NNC_QX_8I_ROWWISE_NVFP4 ||
         format == CCV_NNC_QX_8I_ROWWISE_IQ1_S || format == CCV_NNC_QX_8I_ROWWISE_IQ1_M) {
       append_32_weight_kernel(shader, format, mrows, fusedBias);
       return shader;

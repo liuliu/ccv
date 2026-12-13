@@ -1239,8 +1239,10 @@ enum {
 	 * codes, followed by a row-relative scale. Let p = 2 * abs(E2M1). Restore
 	 * the sign after decoding the magnitude and apply the usual row scale.
 	 * NVFP4: 16 codes + 8-bit multiplier m, min(127, (p * m + 8) >> 4).
+	 * MXFP4: 32 codes + 2-bit shift, p << shift. Groups are bit contiguous.
 	 * These are ROWWISE_X formats, distinct from native checkpoint bytes. */
 	CCV_NNC_QX_8I_ROWWISE_NVFP4,
+	CCV_NNC_QX_8I_ROWWISE_MXFP4,
 };
 
 /* Modifiers for the format argument / tensor reserved field of ROWWISE_X. */

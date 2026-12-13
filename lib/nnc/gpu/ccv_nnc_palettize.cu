@@ -353,9 +353,10 @@ typedef struct {
 template<int FORMAT>
 struct _ccv_nnc_8i_rowwise_x_group_t {
 	static constexpr int size =
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS ? 32 :
+		(FORMAT == CCV_NNC_QX_8I_ROWWISE_MXFP4 || FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS) ? 32 :
 		(FORMAT == CCV_NNC_QX_8I_ROWWISE_Q6_K || FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XS || FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ3_XXS) ? 8 : 16;
 	static constexpr int bits =
+		FORMAT == CCV_NNC_QX_8I_ROWWISE_MXFP4 ? 130 :
 		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q5_K ? 88 :
 		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q6_K ? 52 :
 		(FORMAT == CCV_NNC_QX_8I_ROWWISE_NVFP4 || FORMAT == CCV_NNC_QX_8I_ROWWISE_Q4_K) ? 72 :
@@ -370,18 +371,19 @@ struct _ccv_nnc_8i_rowwise_x_group_t {
 template<int FORMAT>
 static __host__ __device__ constexpr bool _ccv_nnc_8i_rowwise_x_is_group_codec()
 {
-	return (FORMAT >= CCV_NNC_QX_8I_ROWWISE_Q4_K && FORMAT <= CCV_NNC_QX_8I_ROWWISE_Q6_K) || FORMAT == CCV_NNC_QX_8I_ROWWISE_NVFP4;
+	return (FORMAT >= CCV_NNC_QX_8I_ROWWISE_Q4_K && FORMAT <= CCV_NNC_QX_8I_ROWWISE_Q6_K) ||
+		FORMAT == CCV_NNC_QX_8I_ROWWISE_NVFP4 || FORMAT == CCV_NNC_QX_8I_ROWWISE_MXFP4;
 }
 
 template<int FORMAT, typename BITS>
 static __device__ __forceinline__ int _ccv_nnc_8i_rowwise_x_decode(const BITS& bits, const int lane)
 {
 	static_assert(_ccv_nnc_8i_rowwise_x_is_group_codec<FORMAT>(), "not a per-row group codec");
-	if (FORMAT == CCV_NNC_QX_8I_ROWWISE_NVFP4)
+	if (FORMAT == CCV_NNC_QX_8I_ROWWISE_NVFP4 || FORMAT == CCV_NNC_QX_8I_ROWWISE_MXFP4)
 	{
 		const uint32_t q = bits.read(lane * 4, 4);
 		const int mag = (0xc8643210u >> ((q & 7) * 4)) & 15; // Twice the E2M1 magnitudes.
-		const int v = ccv_min(127, (mag * (int)bits.read(64, 8) + 8) >> 4);
+		const int v = FORMAT == CCV_NNC_QX_8I_ROWWISE_MXFP4 ? mag << bits.read(128, 2) : ccv_min(127, (mag * (int)bits.read(64, 8) + 8) >> 4);
 		return q & 8 ? -v : v;
 	}
 	if (FORMAT == CCV_NNC_QX_8I_ROWWISE_Q5_K)
@@ -1484,6 +1486,7 @@ static void _ccv_nnc_dequantize_8i_rowwise_x_fp_launch(const int format, const s
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_Q6_K);
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_Q4_K);
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_NVFP4);
+		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_MXFP4);
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_Q3_K);
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_Q2_K);
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_IQ2_S);
@@ -1837,6 +1840,7 @@ static void _ccv_nnc_dequantize_8i_rowwise_x_fp_hadamard_256_launch(const int fo
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_Q6_K);
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_Q4_K);
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_NVFP4);
+		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_MXFP4);
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_Q3_K);
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_Q2_K);
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_IQ2_S);
@@ -1935,6 +1939,7 @@ void ccv_nnc_compat_dequantize_8i_rowwise_x(const void* input, const int datatyp
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_Q6_K);
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_Q4_K);
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_NVFP4);
+		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_MXFP4);
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_Q3_K);
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_Q2_K);
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_IQ2_S);

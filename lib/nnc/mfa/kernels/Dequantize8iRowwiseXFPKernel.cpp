@@ -486,6 +486,7 @@ inline void decode_group(device const uchar* source, const ulong group_index, th
 }
 )";
 				break;
+			case CCV_NNC_QX_8I_ROWWISE_MXFP4:
 			case CCV_NNC_QX_8I_ROWWISE_NVFP4:
 				shader += Dequantize8iRowwiseXKernel::createDecodeGroupSource(codec);
 				break;
@@ -708,7 +709,7 @@ kernel void dequantize_8i_rowwise_x_fp(
   const uint col_base = group * group_size;
   const ulong destination_offset = (ulong)row * row_length + col_base;
 )";
-		if (codec == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS || codec == CCV_NNC_QX_8I_ROWWISE_IQ1_S)
+		if (codec == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS || codec == CCV_NNC_QX_8I_ROWWISE_IQ1_S || codec == CCV_NNC_QX_8I_ROWWISE_MXFP4)
 			shader += "  int q8[32] = {0};\n";
 		else
 			shader += "  int q8[16] = {0};\n";

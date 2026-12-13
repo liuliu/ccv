@@ -12,7 +12,7 @@ TEST_SETUP()
 	ccv_nnc_init();
 }
 
-static void _test_iq1_write_bits(uint8_t* const data, const size_t bit, const unsigned value, const int width)
+static void _test_rowwise_write_bits(uint8_t* const data, const size_t bit, const unsigned value, const int width)
 {
 	int i;
 	for (i = 0; i < width; i++)
@@ -76,6 +76,45 @@ TEST_CASE("CPU NVFP4 rowwise-x preserves E2M1 groups with varying E4M3 scales")
 	ccfree(packed);
 }
 
+TEST_CASE("CPU MXFP4 rowwise-x exactly encodes four exponent levels across unaligned rows")
+{
+	// Five groups per row place successive starts at bit offsets 0, 2, 4, 6.
+	enum { rows = 17, cols = 137, count = rows * cols, groups = 5 };
+	const int format = CCV_NNC_QX_8I_ROWWISE_MXFP4;
+	const int mag[] = {0, 1, 2, 3, 4, 6, 8, 12};
+	const size_t scale_offset = ((rows * groups * 130 + 7) / 8 + 127) & -128;
+	const size_t size = ccv_nnc_8i_rowwise_x_data_size(format, CCV_32F, count, cols);
+	REQUIRE_EQ(ccv_nnc_8i_rowwise_x_group_bits(format), 130, "32 codes and a two-bit shift");
+	REQUIRE_EQ(size, scale_offset + rows * sizeof(float), "no padding between rows");
+	uint8_t* const expected = cccalloc(size, 1);
+	uint8_t* const packed = ccmalloc(size);
+	float values[count], decoded[count];
+	int r, g, j;
+	for (r = 0; r < rows; r++)
+	{
+		const float scale = ldexpf(1, r % 7 - 10);
+		((float*)(expected + scale_offset))[r] = scale;
+		for (g = 0; g < groups; g++)
+		{
+			const int shift = (r + g) % 4;
+			const size_t bit = (r * groups + g) * 130;
+			_test_rowwise_write_bits(expected, bit + 128, shift, 2);
+			for (j = 0; j < 32 && 32 * g + j < cols; j++)
+			{
+				const int code = (j % 8) | ((j & 8) && (j % 8) ? 8 : 0);
+				_test_rowwise_write_bits(expected, bit + j * 4, code, 4);
+				values[r * cols + 32 * g + j] = scale * ((code & 8) ? -1 : 1) * (mag[code & 7] << shift);
+			}
+		}
+	}
+	REQUIRE_EQ(ccv_nnc_quantize_8i_rowwise_x(values, CCV_32F, CCV_TENSOR_CPU_MEMORY, count, cols, format, 0, 0, 0, 0, packed, size), size, "MXFP4 quantization succeeds");
+	REQUIRE_ARRAY_EQ(uint8_t, expected, packed, size, "the bitstream matches independent packing");
+	ccv_nnc_dequantize_8i_rowwise_x(packed, CCV_32F, CCV_TENSOR_CPU_MEMORY, size, cols, format, decoded, count);
+	REQUIRE_ARRAY_EQ(float, values, decoded, count, "four consecutive source exponents round-trip exactly");
+	ccfree(packed);
+	ccfree(expected);
+}
+
 TEST_CASE("CPU IQ1 rowwise-x decodes independent packed groups across row boundaries")
 {
 	enum { rows = 9, cols = 37, count = rows * cols };
@@ -113,9 +152,9 @@ TEST_CASE("CPU IQ1 rowwise-x decodes independent packed groups across row bounda
 					const int index = indices[(group + sg) % 4];
 					const int negative_shift = (shifts >> sg) & 1;
 					if (f == 0)
-						_test_iq1_write_bits(packed, bit + sg * 11, index, 11);
+						_test_rowwise_write_bits(packed, bit + sg * 11, index, 11);
 					else
-						_test_iq1_write_bits(packed, bit + sg * 12, index | (negative_shift << 11), 12);
+						_test_rowwise_write_bits(packed, bit + sg * 12, index | (negative_shift << 11), 12);
 					for (j = 0; j < 8 && g * group_size + sg * 8 + j < cols; j++)
 					{
 						const int trit = index == 2047 ? 1 : (index == 1 && j == 0) ? 1 : (index == 2 && j < 2) ? 0 : -1;
@@ -125,10 +164,10 @@ TEST_CASE("CPU IQ1 rowwise-x decodes independent packed groups across row bounda
 				}
 				if (f == 0)
 				{
-					_test_iq1_write_bits(packed, bit + 44, shifts & 7, 3);
-					_test_iq1_write_bits(packed, bit + 47, group % 8, 3);
+					_test_rowwise_write_bits(packed, bit + 44, shifts & 7, 3);
+					_test_rowwise_write_bits(packed, bit + 47, group % 8, 3);
 				} else
-					_test_iq1_write_bits(packed, bit + 24, m - 1, 4);
+					_test_rowwise_write_bits(packed, bit + 24, m - 1, 4);
 			}
 		}
 		float actual[count];
@@ -302,7 +341,7 @@ static const int _rowwise_group_codecs[] = {
 	CCV_NNC_QX_8I_ROWWISE_IQ3_XXS, CCV_NNC_QX_8I_ROWWISE_IQ2_XXS,
 	CCV_NNC_QX_8I_ROWWISE_Q5_K, CCV_NNC_QX_8I_ROWWISE_Q6_K,
 	CCV_NNC_QX_8I_ROWWISE_IQ1_S, CCV_NNC_QX_8I_ROWWISE_IQ1_M,
-	CCV_NNC_QX_8I_ROWWISE_NVFP4,
+	CCV_NNC_QX_8I_ROWWISE_NVFP4, CCV_NNC_QX_8I_ROWWISE_MXFP4,
 };
 
 TEST_CASE("H256 rowwise-x quantization and dequantization match independent dense rotations for every codec and precision")
@@ -594,6 +633,7 @@ TEST_CASE("quantize float to row-wise-x int8 formats and dequantize on CPU")
 		CCV_NNC_QX_8I_ROWWISE_Q5_K,
 		CCV_NNC_QX_8I_ROWWISE_Q4_K,
 		CCV_NNC_QX_8I_ROWWISE_NVFP4,
+		CCV_NNC_QX_8I_ROWWISE_MXFP4,
 		CCV_NNC_QX_8I_ROWWISE_Q3_K,
 		CCV_NNC_QX_8I_ROWWISE_Q2_K,
 		CCV_NNC_QX_8I_ROWWISE_IQ2_XXS,
@@ -606,6 +646,7 @@ TEST_CASE("quantize float to row-wise-x int8 formats and dequantize on CPU")
 		ccv_nnc_tensor_8i_rowwise_x(source_params, CCV_NNC_QX_8I_ROWWISE_Q5_K),
 		ccv_nnc_tensor_8i_rowwise_x(source_params, CCV_NNC_QX_8I_ROWWISE_Q4_K),
 		ccv_nnc_tensor_8i_rowwise_x(source_params, CCV_NNC_QX_8I_ROWWISE_NVFP4),
+		ccv_nnc_tensor_8i_rowwise_x(source_params, CCV_NNC_QX_8I_ROWWISE_MXFP4),
 		ccv_nnc_tensor_8i_rowwise_x(source_params, CCV_NNC_QX_8I_ROWWISE_Q3_K),
 		ccv_nnc_tensor_8i_rowwise_x(source_params, CCV_NNC_QX_8I_ROWWISE_Q2_K),
 		ccv_nnc_tensor_8i_rowwise_x(source_params, CCV_NNC_QX_8I_ROWWISE_IQ2_XXS),
@@ -758,7 +799,7 @@ TEST_CASE("row-wise-x diagonal Hessian matches the imatrix path")
 TEST_CASE("FP4 Hessian feedback preserves tiny FP16 rows")
 {
 	enum { rows = 9, cols = 99, count = rows * cols };
-	const int formats[] = { CCV_NNC_QX_8I_ROWWISE_NVFP4 };
+	const int formats[] = { CCV_NNC_QX_8I_ROWWISE_NVFP4, CCV_NNC_QX_8I_ROWWISE_MXFP4 };
 	float hessian[cols * cols] = {0}, values[count], decoded[count];
 	uint16_t input[count], output[count];
 	dsfmt_t dsfmt;
@@ -807,7 +848,7 @@ TEST_CASE("row-wise-x Hessian slices quantize rows like independent calls")
 	int i;
 	for (i = 0; i < count; i++)
 		values[i] = (float)(_test_randn(&dsfmt) * 0.02);
-	const int codecs[] = {CCV_NNC_QX_8I_ROWWISE_Q2_K, CCV_NNC_QX_8I_ROWWISE_IQ2_XXS, CCV_NNC_QX_8I_ROWWISE_IQ3_XXS, CCV_NNC_QX_8I_ROWWISE_NVFP4};
+	const int codecs[] = {CCV_NNC_QX_8I_ROWWISE_Q2_K, CCV_NNC_QX_8I_ROWWISE_IQ2_XXS, CCV_NNC_QX_8I_ROWWISE_IQ3_XXS, CCV_NNC_QX_8I_ROWWISE_NVFP4, CCV_NNC_QX_8I_ROWWISE_MXFP4};
 	int c;
 	for (c = 0; c < sizeof(codecs) / sizeof(codecs[0]); c++)
 	{
@@ -930,6 +971,7 @@ TEST_CASE("quantize and dequantize packed row-wise int8-x on CUDA for all format
 		CCV_NNC_QX_8I_ROWWISE_Q6_K,
 		CCV_NNC_QX_8I_ROWWISE_Q4_K,
 		CCV_NNC_QX_8I_ROWWISE_NVFP4,
+		CCV_NNC_QX_8I_ROWWISE_MXFP4,
 		CCV_NNC_QX_8I_ROWWISE_Q3_K,
 		CCV_NNC_QX_8I_ROWWISE_Q2_K,
 		CCV_NNC_QX_8I_ROWWISE_IQ2_XXS,

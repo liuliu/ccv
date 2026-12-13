@@ -1500,22 +1500,28 @@ static inline int _ccv_nnc_8i_rowwise_fp4_value(const int code, const int m)
 	return code & 8 ? -v : v;
 }
 
-// Try the two multipliers bracketing the one that maps magnitude 6 to the group peak.
-static void _ccv_nnc_8i_rowwise_packed_quant_fp4(const double* const y, const double* const w, ccv_nnc_8i_rowwise_packed_group_t* const group)
+// Fit a group in row-scale units. MX has four power-of-two choices. For NV, fit
+// the two multipliers bracketing the one that maps magnitude 6 to the peak.
+static void _ccv_nnc_8i_rowwise_packed_quant_fp4(const int format, const double* const y, const double* const w, ccv_nnc_8i_rowwise_packed_group_t* const group)
 {
-	const int n = 16;
-	double peak = 0;
+	const int mx = format == CCV_NNC_QX_8I_ROWWISE_MXFP4;
+	const int n = mx ? 32 : 16;
+	int first = 0, last = 3;
 	int j;
-	for (j = 0; j < n; j++)
-		peak = ccv_max(peak, fabs(y[j]));
-	const int first = (int)ccv_min(255., peak * (16. / 12.));
-	const int last = ccv_min(255, first + 1);
+	if (!mx)
+	{
+		double peak = 0;
+		for (j = 0; j < n; j++)
+			peak = ccv_max(peak, fabs(y[j]));
+		first = (int)ccv_min(255., peak * (16. / 12.));
+		last = ccv_min(255, first + 1);
+	}
 	double best = DBL_MAX;
 	int param;
 	for (param = first; param <= last; param++)
 	{
-		const int m = param;
-		int levels[8], q[16], q8[16];
+		const int m = mx ? 16 << param : param;
+		int levels[8], q[32], q8[32];
 		for (j = 0; j < 8; j++)
 			levels[j] = _ccv_nnc_8i_rowwise_fp4_value(j, m);
 		double sse = 0;
@@ -1571,8 +1577,9 @@ static void _ccv_nnc_8i_rowwise_packed_quant_group(const int format, const doubl
 		case CCV_NNC_QX_8I_ROWWISE_Q6_K:
 			_ccv_nnc_8i_rowwise_packed_quant_q6(y, w, group);
 			break;
+		case CCV_NNC_QX_8I_ROWWISE_MXFP4:
 		case CCV_NNC_QX_8I_ROWWISE_NVFP4:
-			_ccv_nnc_8i_rowwise_packed_quant_fp4(y, w, group);
+			_ccv_nnc_8i_rowwise_packed_quant_fp4(format, y, w, group);
 			break;
 		case CCV_NNC_QX_8I_ROWWISE_Q4_K:
 			_ccv_nnc_8i_rowwise_packed_quant_q4(y, w, group);
@@ -1645,10 +1652,11 @@ static void _ccv_nnc_8i_rowwise_packed_pack_group(uint8_t* const output, const s
 			_ccv_nnc_8i_rowwise_packed_write_bits(output, bit, (uint32_t)(group->m - 1), 2);
 			_ccv_nnc_8i_rowwise_packed_write_bits(output, bit + 2, (uint32_t)(group->b & 3), 2);
 			break;
+		case CCV_NNC_QX_8I_ROWWISE_MXFP4:
 		case CCV_NNC_QX_8I_ROWWISE_NVFP4:
 			for (j = 0; j < ccv_nnc_8i_rowwise_x_group_size(format); j++, bit += 4)
 				_ccv_nnc_8i_rowwise_packed_write_bits(output, bit, (uint32_t)group->q[j], 4);
-			_ccv_nnc_8i_rowwise_packed_write_bits(output, bit, (uint32_t)group->m, 8);
+			_ccv_nnc_8i_rowwise_packed_write_bits(output, bit, (uint32_t)group->m, format == CCV_NNC_QX_8I_ROWWISE_MXFP4 ? 2 : 8);
 			break;
 		case CCV_NNC_QX_8I_ROWWISE_Q4_K:
 			for (j = 0; j < 16; j++, bit += 4)
@@ -1774,10 +1782,13 @@ static void _ccv_nnc_8i_rowwise_packed_decode_group(const uint8_t* const input, 
 				q8[j] = q[j] * m + b;
 			break;
 		}
+		case CCV_NNC_QX_8I_ROWWISE_MXFP4:
 		case CCV_NNC_QX_8I_ROWWISE_NVFP4:
 		{
 			const int n = ccv_nnc_8i_rowwise_x_group_size(format);
-			const int m = (int)_ccv_nnc_8i_rowwise_packed_read_bits(input, bit + 64, 8);
+			const int m = format == CCV_NNC_QX_8I_ROWWISE_MXFP4 ?
+				16 << _ccv_nnc_8i_rowwise_packed_read_bits(input, bit + 128, 2) :
+				(int)_ccv_nnc_8i_rowwise_packed_read_bits(input, bit + 64, 8);
 			for (j = 0; j < n; j++, bit += 4)
 				q8[j] = _ccv_nnc_8i_rowwise_fp4_value(_ccv_nnc_8i_rowwise_packed_read_bits(input, bit, 4), m);
 			break;
@@ -2568,6 +2579,9 @@ static double _ccv_nnc_8i_rowwise_x_start_scale(const ccv_nnc_8i_rowwise_x_rows_
 	double scale;
 	if (ctx->codec == CCV_NNC_QX_8I_ROWWISE_NVFP4)
 		scale = _ccv_nnc_8i_rowwise_nvfp4_start_scale(row, weights, ctx->row_length, max_abs);
+	else if (ctx->codec == CCV_NNC_QX_8I_ROWWISE_MXFP4)
+		// Cover the peak at magnitude 12 << 3. Only the initial scale is restricted to powers of two.
+		scale = exp2(ceil(log2(max_abs / 96.)));
 	else if (ctx->starts == 3)
 		scale = max_abs / 127. * (start == 0 ? 0.75 : start == 1 ? 1. : 1.25);
 	else
