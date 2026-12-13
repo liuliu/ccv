@@ -527,6 +527,13 @@ TEST_CASE("MPS segmented SwiGLU fuses IQ2_XS, IQ3_XXS, and Q2_K decode")
 	_segmented_swiglu_mps_rowwise_case(CCV_NNC_QX_8I_ROWWISE_Q2_K, 0, 0, CMD_SEGMENTED_SWIGLU_FORWARD(10), "Q2_K decode", __case_result__);
 }
 
+TEST_CASE("MPS segmented SwiGLU supports NVFP4 decode")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_SWIGLU_FORWARD, CCV_NNC_BACKEND_MPS));
+	_segmented_swiglu_mps_rowwise_case(CCV_NNC_QX_8I_ROWWISE_NVFP4, 0, 0, CMD_SEGMENTED_SWIGLU_FORWARD(10), "NVFP4 decode", __case_result__);
+	_segmented_swiglu_mps_rowwise_case(CCV_NNC_QX_8I_ROWWISE_NVFP4, 1, 0, CMD_SEGMENTED_SWIGLU_FORWARD(0), "broadcast NVFP4 decode without clamp", __case_result__);
+}
+
 TEST_CASE("MPS segmented SwiGLU fuses Q4_K decode")
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_SWIGLU_FORWARD, CCV_NNC_BACKEND_MPS));
@@ -898,20 +905,22 @@ TEST_CASE("MPS segmented SwiGLU emulates int8 with normalized half values and fl
 	_segmented_swiglu_mps_float_rowwise_case(0, 64, 128, 0, 0, __case_result__);
 }
 
+static const int _swiglu_prefill_formats[] = {
+	CCV_NNC_QX_8I_ROWWISE_Q4_K, CCV_NNC_QX_8I_ROWWISE_Q3_K,
+	CCV_NNC_QX_8I_ROWWISE_Q2_K, CCV_NNC_QX_8I_ROWWISE_IQ2_S,
+	CCV_NNC_QX_8I_ROWWISE_IQ2_XS, CCV_NNC_QX_8I_ROWWISE_IQ3_S,
+	CCV_NNC_QX_8I_ROWWISE_IQ3_XXS, CCV_NNC_QX_8I_ROWWISE_IQ2_XXS,
+	CCV_NNC_QX_8I_ROWWISE_IQ1_S, CCV_NNC_QX_8I_ROWWISE_IQ1_M,
+	CCV_NNC_QX_8I_ROWWISE_Q5_K, CCV_NNC_QX_8I_ROWWISE_Q6_K,
+	CCV_NNC_QX_8I_ROWWISE_NVFP4,
+};
+
 TEST_CASE("MPS segmented SwiGLU uses Int8MatMul for packed weights and float scales")
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_SWIGLU_FORWARD, CCV_NNC_BACKEND_MPS));
-	const int formats[] = {
-		CCV_NNC_QX_8I_ROWWISE_Q4_K, CCV_NNC_QX_8I_ROWWISE_Q3_K,
-		CCV_NNC_QX_8I_ROWWISE_Q2_K, CCV_NNC_QX_8I_ROWWISE_IQ2_S,
-		CCV_NNC_QX_8I_ROWWISE_IQ2_XS, CCV_NNC_QX_8I_ROWWISE_IQ3_S,
-		CCV_NNC_QX_8I_ROWWISE_IQ3_XXS, CCV_NNC_QX_8I_ROWWISE_IQ2_XXS,
-		CCV_NNC_QX_8I_ROWWISE_IQ1_S, CCV_NNC_QX_8I_ROWWISE_IQ1_M,
-		CCV_NNC_QX_8I_ROWWISE_Q5_K, CCV_NNC_QX_8I_ROWWISE_Q6_K,
-	};
 	int i;
-	for (i = 0; i < sizeof(formats) / sizeof(formats[0]); i++)
-		_segmented_swiglu_mps_float_rowwise_case(formats[i], 256, 256, 0, 0, __case_result__);
+	for (i = 0; i < sizeof(_swiglu_prefill_formats) / sizeof(_swiglu_prefill_formats[0]); i++)
+		_segmented_swiglu_mps_float_rowwise_case(_swiglu_prefill_formats[i], 256, 256, 0, 0, __case_result__);
 	_segmented_swiglu_mps_float_rowwise_case(CCV_NNC_QX_8I_ROWWISE_IQ2_XXS, 512, 256, 0, 0, __case_result__);
 	_segmented_swiglu_mps_float_rowwise_case(CCV_NNC_QX_8I_ROWWISE_IQ2_XXS, 256, 512, 0, 0, __case_result__);
 	_segmented_swiglu_mps_float_rowwise_case(CCV_NNC_QX_8I_ROWWISE_IQ2_XXS, 256, 4096, 0, 0, __case_result__);
@@ -1196,19 +1205,11 @@ TEST_CASE("MPS segmented SwiGLU preserves route weights with 257 experts")
 TEST_CASE("MPS segmented SwiGLU packed prefill with neural accelerators")
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_SWIGLU_FORWARD, CCV_NNC_BACKEND_MPS));
-	const int formats[] = {
-		CCV_NNC_QX_8I_ROWWISE_Q4_K, CCV_NNC_QX_8I_ROWWISE_Q3_K,
-		CCV_NNC_QX_8I_ROWWISE_Q2_K, CCV_NNC_QX_8I_ROWWISE_IQ2_S,
-		CCV_NNC_QX_8I_ROWWISE_IQ2_XS, CCV_NNC_QX_8I_ROWWISE_IQ3_S,
-		CCV_NNC_QX_8I_ROWWISE_IQ3_XXS, CCV_NNC_QX_8I_ROWWISE_IQ2_XXS,
-		CCV_NNC_QX_8I_ROWWISE_IQ1_S, CCV_NNC_QX_8I_ROWWISE_IQ1_M,
-		CCV_NNC_QX_8I_ROWWISE_Q5_K, CCV_NNC_QX_8I_ROWWISE_Q6_K,
-	};
 	int i;
-	for (i = 0; i < sizeof(formats) / sizeof(formats[0]); i++)
+	for (i = 0; i < sizeof(_swiglu_prefill_formats) / sizeof(_swiglu_prefill_formats[0]); i++)
 	{
-		_segmented_swiglu_mps_float_rowwise_case(formats[i], 256, 256, 0, 1, __case_result__);
-		_segmented_swiglu_mps_float_rowwise_case(formats[i], 256, 512, 1, 1, __case_result__);
+		_segmented_swiglu_mps_float_rowwise_case(_swiglu_prefill_formats[i], 256, 256, 0, 1, __case_result__);
+		_segmented_swiglu_mps_float_rowwise_case(_swiglu_prefill_formats[i], 256, 512, 1, 1, __case_result__);
 	}
 }
 

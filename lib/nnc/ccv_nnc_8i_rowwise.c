@@ -1491,6 +1491,58 @@ static void _ccv_nnc_8i_rowwise_ftq_decode_tile(const uint8_t* const input, cons
 	}
 }
 
+// Twice the E2M1 magnitudes. Restore the sign after rounding (and never shift a negative number).
+static const int _ccv_nnc_fp4_mag[8] = {0, 1, 2, 3, 4, 6, 8, 12};
+
+static inline int _ccv_nnc_8i_rowwise_fp4_value(const int code, const int m)
+{
+	const int v = ccv_min(127, (_ccv_nnc_fp4_mag[code & 7] * m + 8) >> 4);
+	return code & 8 ? -v : v;
+}
+
+// Try the two multipliers bracketing the one that maps magnitude 6 to the group peak.
+static void _ccv_nnc_8i_rowwise_packed_quant_fp4(const double* const y, const double* const w, ccv_nnc_8i_rowwise_packed_group_t* const group)
+{
+	const int n = 16;
+	double peak = 0;
+	int j;
+	for (j = 0; j < n; j++)
+		peak = ccv_max(peak, fabs(y[j]));
+	const int first = (int)ccv_min(255., peak * (16. / 12.));
+	const int last = ccv_min(255, first + 1);
+	double best = DBL_MAX;
+	int param;
+	for (param = first; param <= last; param++)
+	{
+		const int m = param;
+		int levels[8], q[16], q8[16];
+		for (j = 0; j < 8; j++)
+			levels[j] = _ccv_nnc_8i_rowwise_fp4_value(j, m);
+		double sse = 0;
+		for (j = 0; j < n; j++)
+		{
+			// Binary search the seven midpoints of the actual integer levels.
+			const double a = 2 * fabs(y[j]);
+			int c = a > levels[3] + levels[4] ? 4 : 0;
+			c += a > levels[c + 1] + levels[c + 2] ? 2 : 0;
+			c += a > levels[c] + levels[c + 1];
+			q[j] = c | (y[j] < 0 ? 8 : 0);
+			q8[j] = y[j] < 0 ? -levels[c] : levels[c];
+			const double d = q8[j] - y[j];
+			sse += w[j] * d * d;
+		}
+		if (sse < best)
+		{
+			best = sse;
+			group->m = param;
+			memcpy(group->q, q, n * sizeof(int));
+			memcpy(group->q8, q8, n * sizeof(int));
+			if (sse == 0)
+				break;
+		}
+	}
+}
+
 static void _ccv_nnc_8i_rowwise_packed_quant_group(const int format, const double* const y, const double* const w, const int16_t* const iq1_map, ccv_nnc_8i_rowwise_packed_group_t* const group)
 {
 	switch (format)
@@ -1518,6 +1570,9 @@ static void _ccv_nnc_8i_rowwise_packed_quant_group(const int format, const doubl
 			break;
 		case CCV_NNC_QX_8I_ROWWISE_Q6_K:
 			_ccv_nnc_8i_rowwise_packed_quant_q6(y, w, group);
+			break;
+		case CCV_NNC_QX_8I_ROWWISE_NVFP4:
+			_ccv_nnc_8i_rowwise_packed_quant_fp4(y, w, group);
 			break;
 		case CCV_NNC_QX_8I_ROWWISE_Q4_K:
 			_ccv_nnc_8i_rowwise_packed_quant_q4(y, w, group);
@@ -1589,6 +1644,11 @@ static void _ccv_nnc_8i_rowwise_packed_pack_group(uint8_t* const output, const s
 				_ccv_nnc_8i_rowwise_packed_write_bits(output, bit, (uint32_t)(group->q[j] & 0x3f), 6);
 			_ccv_nnc_8i_rowwise_packed_write_bits(output, bit, (uint32_t)(group->m - 1), 2);
 			_ccv_nnc_8i_rowwise_packed_write_bits(output, bit + 2, (uint32_t)(group->b & 3), 2);
+			break;
+		case CCV_NNC_QX_8I_ROWWISE_NVFP4:
+			for (j = 0; j < ccv_nnc_8i_rowwise_x_group_size(format); j++, bit += 4)
+				_ccv_nnc_8i_rowwise_packed_write_bits(output, bit, (uint32_t)group->q[j], 4);
+			_ccv_nnc_8i_rowwise_packed_write_bits(output, bit, (uint32_t)group->m, 8);
 			break;
 		case CCV_NNC_QX_8I_ROWWISE_Q4_K:
 			for (j = 0; j < 16; j++, bit += 4)
@@ -1712,6 +1772,14 @@ static void _ccv_nnc_8i_rowwise_packed_decode_group(const uint8_t* const input, 
 			const int b = _ccv_nnc_8i_rowwise_packed_sign_extend(_ccv_nnc_8i_rowwise_packed_read_bits(input, bit + 2, 2), 2);
 			for (j = 0; j < 8; j++)
 				q8[j] = q[j] * m + b;
+			break;
+		}
+		case CCV_NNC_QX_8I_ROWWISE_NVFP4:
+		{
+			const int n = ccv_nnc_8i_rowwise_x_group_size(format);
+			const int m = (int)_ccv_nnc_8i_rowwise_packed_read_bits(input, bit + 64, 8);
+			for (j = 0; j < n; j++, bit += 4)
+				q8[j] = _ccv_nnc_8i_rowwise_fp4_value(_ccv_nnc_8i_rowwise_packed_read_bits(input, bit, 4), m);
 			break;
 		}
 		case CCV_NNC_QX_8I_ROWWISE_Q4_K: {
@@ -2435,18 +2503,6 @@ typedef struct {
 	uint8_t* scales;
 } ccv_nnc_8i_rowwise_x_rows_t;
 
-static double _ccv_nnc_8i_rowwise_x_start_scale(const double max_abs, const int start, const int starts, const int datatype)
-{
-	double scale = max_abs / 127.;
-	if (starts == 3)
-	{
-		scale *= start == 0 ? 0.75 : start == 1 ? 1. : 1.25;
-		if (datatype == CCV_16F && max_abs > 0 && _ccv_nnc_8i_rowwise_packed_stored_scale(scale, datatype) == 0)
-			scale = 0x1p-24;
-	}
-	return scale;
-}
-
 static void _ccv_nnc_8i_rowwise_x_pack_row(const ccv_nnc_8i_rowwise_x_rows_t* const ctx, const size_t i, const double* const row, const double* const weights, const int has_best, const double best_scale, const ccv_nnc_8i_rowwise_packed_group_t* const best_groups)
 {
 	const size_t group_size = ctx->group_size;
@@ -2471,6 +2527,53 @@ static void _ccv_nnc_8i_rowwise_x_pack_row(const ccv_nnc_8i_rowwise_x_rows_t* co
 			_ccv_nnc_8i_rowwise_packed_pack_group(ctx->u8, i * ctx->groups_per_row + g, ctx->codec, &group);
 		}
 	}
+}
+
+// NVFP4 has repeated values on a coarse E4M3 grid. Starting at peak / 127
+// often leaves the least-squares iteration in a poor local minimum. Score
+// nearby integer grids before fitting the group multipliers. Include 128:
+// clipping a few peaks by one can make the rest of the row exact.
+static double _ccv_nnc_8i_rowwise_nvfp4_start_scale(const double* const row, const double* const weights, const size_t n, const double peak)
+{
+	double best = DBL_MAX;
+	double scale = peak / 127.;
+	int q;
+	for (q = 128; q >= 80; q -= 4)
+	{
+		const double step = peak / q;
+		const double inv = q / peak;
+		double sse = 0;
+		size_t j;
+		for (j = 0; j < n; j++)
+		{
+			const double x = fabs(row[j]);
+			const double d = x - step * ccv_min(127., nearbyint(x * inv));
+			sse += weights[j] * d * d;
+		}
+		if (sse < best)
+		{
+			best = sse;
+			scale = step;
+		}
+	}
+	return scale;
+}
+
+// Use the same initial grid for imatrix and Hessian fitting. The latter scores
+// NVFP4 candidates with the diagonal weights of the feedback blocks.
+static double _ccv_nnc_8i_rowwise_x_start_scale(const ccv_nnc_8i_rowwise_x_rows_t* const ctx, const double* const row, const double* const weights, const double max_abs, const int start)
+{
+	if (!(max_abs > 0))
+		return 0;
+	double scale;
+	if (ctx->codec == CCV_NNC_QX_8I_ROWWISE_NVFP4)
+		scale = _ccv_nnc_8i_rowwise_nvfp4_start_scale(row, weights, ctx->row_length, max_abs);
+	else if (ctx->starts == 3)
+		scale = max_abs / 127. * (start == 0 ? 0.75 : start == 1 ? 1. : 1.25);
+	else
+		return max_abs / 127.;
+	// Keep the first pass alive when the fitted step would round to FP16 zero.
+	return ctx->datatype == CCV_16F ? ccv_max(0x1p-24, scale) : scale;
 }
 
 static void _ccv_nnc_8i_rowwise_x_quantize_rows(const ccv_nnc_8i_rowwise_x_rows_t* const ctx, const size_t row_begin, const size_t row_end)
@@ -2507,7 +2610,7 @@ static void _ccv_nnc_8i_rowwise_x_quantize_rows(const ccv_nnc_8i_rowwise_x_rows_
 		int start;
 		for (start = 0; start < ctx->starts; start++)
 		{
-			double scale = _ccv_nnc_8i_rowwise_x_start_scale(max_abs, start, ctx->starts, datatype);
+			double scale = _ccv_nnc_8i_rowwise_x_start_scale(ctx, row, weights, max_abs, start);
 			int k;
 			for (k = 0; k < CCV_NNC_8I_ROWWISE_X_REFINEMENT_STEPS; k++)
 			{
@@ -2598,7 +2701,7 @@ static void _ccv_nnc_8i_rowwise_x_quantize_rows_feedback(const ccv_nnc_8i_rowwis
 		start[r] = 0;
 		step[r] = 0;
 		done[r] = 0;
-		scale[r] = _ccv_nnc_8i_rowwise_x_start_scale(max_abs[r], 0, ctx->starts, ctx->datatype);
+		scale[r] = _ccv_nnc_8i_rowwise_x_start_scale(ctx, xr, fb->weights, max_abs[r], 0);
 	}
 	// hx = (hessian + ridge I) x, reading each Hessian row once for the chunk.
 #if (defined HAVE_CBLAS || defined HAVE_ACCELERATE_FRAMEWORK)
@@ -2648,7 +2751,7 @@ static void _ccv_nnc_8i_rowwise_x_quantize_rows_feedback(const ccv_nnc_8i_rowwis
 					done[r] = 1;
 				else {
 					step[r] = 0;
-					scale[r] = _ccv_nnc_8i_rowwise_x_start_scale(max_abs[r], start[r], ctx->starts, ctx->datatype);
+					scale[r] = _ccv_nnc_8i_rowwise_x_start_scale(ctx, x + r * n, fb->weights, max_abs[r], start[r]);
 				}
 			}
 			sse[r] = 0;
@@ -2753,7 +2856,7 @@ static void _ccv_nnc_8i_rowwise_x_quantize_rows_feedback(const ccv_nnc_8i_rowwis
 				if (++start[r] >= ctx->starts)
 					done[r] = 1;
 				else
-					scale[r] = _ccv_nnc_8i_rowwise_x_start_scale(max_abs[r], start[r], ctx->starts, ctx->datatype);
+					scale[r] = _ccv_nnc_8i_rowwise_x_start_scale(ctx, x + r * n, fb->weights, max_abs[r], start[r]);
 			}
 		}
 	}

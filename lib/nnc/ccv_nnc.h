@@ -1235,6 +1235,12 @@ enum {
 	CCV_NNC_QX_8I_ROWWISE_FTQ_N84,
 	CCV_NNC_QX_8I_ROWWISE_FTQ_N86,
 	CCV_NNC_QX_8I_ROWWISE_FTQ_N88,
+	/* INT8-compatible FP4 payloads. Each group starts with low-nibble-first E2M1
+	 * codes, followed by a row-relative scale. Let p = 2 * abs(E2M1). Restore
+	 * the sign after decoding the magnitude and apply the usual row scale.
+	 * NVFP4: 16 codes + 8-bit multiplier m, min(127, (p * m + 8) >> 4).
+	 * These are ROWWISE_X formats, distinct from native checkpoint bytes. */
+	CCV_NNC_QX_8I_ROWWISE_NVFP4,
 };
 
 /* Modifiers for the format argument / tensor reserved field of ROWWISE_X. */

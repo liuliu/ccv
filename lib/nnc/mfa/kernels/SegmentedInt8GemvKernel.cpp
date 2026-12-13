@@ -1,3 +1,4 @@
+#include "Dequantize8iRowwiseXKernel.hpp"
 #include "SegmentedInt8GemvKernel.hpp"
 #include "../ccv_nnc_mfa.hpp"
 #include "CodeWriter.hpp"
@@ -951,15 +952,21 @@ inline float iq1_unit_dot(const iq1_unit unit,
   return shader;
 }
 
-static void append_iq1_m1_kernel(std::string& shader, const uint32_t format, const bool fusedBias)
+static void append_32_weight_kernel(std::string& shader, const uint32_t format, const bool fusedBias)
 {
   shader += R"(
 #include <metal_stdlib>
 using namespace metal;
 )";
-  shader += create_iq1_dot_source(format);
   const bool iq1s = format == CCV_NNC_QX_8I_ROWWISE_IQ1_S;
-  shader += iq1s ? "constant uint unit_bits = 50;\n#define IQ1_UNIT iq1s_unit\n" : "constant uint unit_bits = 56;\n#define IQ1_UNIT iq1m_unit\n";
+  const bool fp4 = format == CCV_NNC_QX_8I_ROWWISE_NVFP4;
+  if (fp4) {
+    shader += Dequantize8iRowwiseXKernel::createFP4UnitSource(format);
+    shader += "constant uint unit_bits = 144;\n";
+  } else {
+    shader += create_iq1_dot_source(format);
+    shader += iq1s ? "constant uint unit_bits = 50;\n#define IQ1_UNIT iq1s_unit\n" : "constant uint unit_bits = 56;\n#define IQ1_UNIT iq1m_unit\n";
+  }
   shader += R"(
 kernel void segmented_int8_gemv(
   device const uchar *src0 [[buffer(0)]],
@@ -1020,7 +1027,7 @@ kernel void segmented_int8_gemv(
   const bool active1 = rb + 1 < nrows;
   device const real4* y4 = (device const real4*)src1;
 
-  // Each lane decodes 32 weights per step: one IQ1_S group or two IQ1_M groups.
+  // Each lane decodes 32 weights per step.
   // K is a multiple of 256, so every packed row starts on a byte boundary.
   const uint units_per_row = ncols >> 5;
   const uint row_bytes = units_per_row * unit_bits / 8u;
@@ -1038,10 +1045,28 @@ kernel void segmented_int8_gemv(
     const float4 y5 = float4(y4[yv_base + 5]);
     const float4 y6 = float4(y4[yv_base + 6]);
     const float4 y7 = float4(y4[yv_base + 7]);
+)";
+  if (fp4) {
+    shader += R"(
+    float4 w[8];
+    fp4_unit_values(row0, g, w);
+    sum0 += dot(w[0], y0) + dot(w[1], y1) + dot(w[2], y2) + dot(w[3], y3)
+          + dot(w[4], y4v) + dot(w[5], y5) + dot(w[6], y6) + dot(w[7], y7);
+    if (active1) {
+      fp4_unit_values(row1, g, w);
+      sum1 += dot(w[0], y0) + dot(w[1], y1) + dot(w[2], y2) + dot(w[3], y3)
+            + dot(w[4], y4v) + dot(w[5], y5) + dot(w[6], y6) + dot(w[7], y7);
+    }
+)";
+  } else {
+    shader += R"(
     const uint bit = g * unit_bits;
     sum0 += iq1_unit_dot(IQ1_UNIT(iq1_payload_bytes(row0 + (bit >> 3), bit & 7u)), y0, y1, y2, y3, y4v, y5, y6, y7);
     if (active1)
       sum1 += iq1_unit_dot(IQ1_UNIT(iq1_payload_bytes(row1 + (bit >> 3), bit & 7u)), y0, y1, y2, y3, y4v, y5, y6, y7);
+)";
+  }
+  shader += R"(
   }
 
   const float row_sum0 = simd_sum(sum0);
@@ -1491,8 +1516,9 @@ kernel void segmented_int8_gemv(
         append_q6_m1_kernel(shader, fusedBias);
       return shader;
     }
-    if (format == CCV_NNC_QX_8I_ROWWISE_IQ1_S || format == CCV_NNC_QX_8I_ROWWISE_IQ1_M) {
-      append_iq1_m1_kernel(shader, format, fusedBias);
+    if (format == CCV_NNC_QX_8I_ROWWISE_NVFP4 ||
+        format == CCV_NNC_QX_8I_ROWWISE_IQ1_S || format == CCV_NNC_QX_8I_ROWWISE_IQ1_M) {
+      append_32_weight_kernel(shader, format, fusedBias);
       return shader;
     }
     if (mrows == 3) {

@@ -19,6 +19,63 @@ static void _test_iq1_write_bits(uint8_t* const data, const size_t bit, const un
 		data[(bit + i) / 8] |= ((value >> i) & 1) << ((bit + i) % 8);
 }
 
+TEST_CASE("CPU NVFP4 rowwise-x rounds magnitudes before sign and saturates")
+{
+	// All sixteen codes in order, including negative zero. Two groups in each row.
+	const int format = CCV_NNC_QX_8I_ROWWISE_NVFP4;
+	const int multipliers[] = {0, 8, 85, 255};
+	const int mag[] = {0, 1, 2, 3, 4, 6, 8, 12};
+	const size_t size = ccv_nnc_8i_rowwise_x_data_size(format, CCV_32F, 62, 31);
+	REQUIRE_EQ(ccv_nnc_8i_rowwise_x_group_bits(format), 72, "16 weights use 9 bytes");
+	REQUIRE_EQ(size, 128 + 2 * sizeof(float), "row scales follow the aligned payload");
+	uint8_t* const packed = cccalloc(size, 1);
+	float expected[62], actual[62];
+	int g, j;
+	for (g = 0; g < 4; g++)
+	{
+		const float scale = (g / 2 + 1) / 32.f;
+		((float*)(packed + 128))[g / 2] = scale;
+		packed[g * 9 + 8] = multipliers[g];
+		for (j = 0; j < 16; j++)
+		{
+			packed[g * 9 + j / 2] |= j << ((j % 2) * 4);
+			if (g % 2 == 0 || j < 15)
+				expected[(g / 2) * 31 + (g % 2) * 16 + j] = scale * (j < 8 ? 1 : -1) * ccv_min(127, (int)roundf(mag[j % 8] * multipliers[g] / 16.f));
+		}
+	}
+	ccv_nnc_dequantize_8i_rowwise_x(packed, CCV_32F, CCV_TENSOR_CPU_MEMORY, size, 31, format, actual, 62);
+	REQUIRE_ARRAY_EQ(float, expected, actual, 62, "decode independently packed NVFP4 including a partial group");
+	ccfree(packed);
+}
+
+TEST_CASE("CPU NVFP4 rowwise-x preserves E2M1 groups with varying E4M3 scales")
+{
+	enum { rows = 9, cols = 1152, count = rows * cols };
+	const int format = CCV_NNC_QX_8I_ROWWISE_NVFP4;
+	const float mag[] = {0, 0.5f, 1, 1.5f, 2, 3, 4, 6};
+	float values[count], decoded[count];
+	int i;
+	for (i = 0; i < count; i++)
+	{
+		const int g = i / 16;
+		const float scale = ldexpf(8 + g % 8, (g / 8) % 3 - 9);
+		values[i] = i < cols ? 0 : ((i & 8) ? -1 : 1) * mag[(i + g) & 7] * scale;
+	}
+	const size_t size = ccv_nnc_8i_rowwise_x_data_size(format, CCV_32F, count, cols);
+	uint8_t* const packed = ccmalloc(size);
+	REQUIRE_EQ(ccv_nnc_quantize_8i_rowwise_x(values, CCV_32F, CCV_TENSOR_CPU_MEMORY, count, cols, format, 0, 0, 0, 0, packed, size), size, "NVFP4 quantization succeeds");
+	ccv_nnc_dequantize_8i_rowwise_x(packed, CCV_32F, CCV_TENSOR_CPU_MEMORY, size, cols, format, decoded, count);
+	REQUIRE_ARRAY_EQ(float, values, decoded, cols, "a zero row stays zero");
+	double err = 0, norm = 0;
+	for (i = cols; i < count; i++)
+	{
+		err += (values[i] - decoded[i]) * (values[i] - decoded[i]);
+		norm += values[i] * values[i];
+	}
+	REQUIRE(sqrt(err / norm) < 0.012, "relative L2 error is %g", sqrt(err / norm));
+	ccfree(packed);
+}
+
 TEST_CASE("CPU IQ1 rowwise-x decodes independent packed groups across row boundaries")
 {
 	enum { rows = 9, cols = 37, count = rows * cols };
@@ -238,6 +295,16 @@ static double _test_8i_rowwise_x_format(const int format, const ccv_nnc_tensor_p
 	return mse;
 }
 
+// Per-group formats are separated in the enum by the tiled codecs.
+static const int _rowwise_group_codecs[] = {
+	CCV_NNC_QX_8I_ROWWISE_Q4_K, CCV_NNC_QX_8I_ROWWISE_Q3_K, CCV_NNC_QX_8I_ROWWISE_Q2_K,
+	CCV_NNC_QX_8I_ROWWISE_IQ2_S, CCV_NNC_QX_8I_ROWWISE_IQ2_XS, CCV_NNC_QX_8I_ROWWISE_IQ3_S,
+	CCV_NNC_QX_8I_ROWWISE_IQ3_XXS, CCV_NNC_QX_8I_ROWWISE_IQ2_XXS,
+	CCV_NNC_QX_8I_ROWWISE_Q5_K, CCV_NNC_QX_8I_ROWWISE_Q6_K,
+	CCV_NNC_QX_8I_ROWWISE_IQ1_S, CCV_NNC_QX_8I_ROWWISE_IQ1_M,
+	CCV_NNC_QX_8I_ROWWISE_NVFP4,
+};
+
 TEST_CASE("H256 rowwise-x quantization and dequantization match independent dense rotations for every codec and precision")
 {
 	enum { rows = 3, cols = 512, count = rows * cols };
@@ -266,7 +333,7 @@ TEST_CASE("H256 rowwise-x quantization and dequantization match independent dens
 			rotated[i + j] = sum / 16;
 		}
 	const int datatypes[] = {CCV_16F, CCV_16BF, CCV_32F, CCV_64F};
-	int d, codec;
+	int d, c;
 	for (d = 0; d < 4; d++)
 	{
 		ccv_nnc_tensor_param_t params = CPU_TENSOR_NHWC(32F, rows, cols);
@@ -290,8 +357,9 @@ TEST_CASE("H256 rowwise-x quantization and dequantization match independent dens
 				reference->data.f64[i] = rotated[i];
 			}
 		}
-		for (codec = CCV_NNC_QX_8I_ROWWISE_Q4_K; codec <= CCV_NNC_QX_8I_ROWWISE_Q6_K; codec++)
+		for (c = 0; c < sizeof(_rowwise_group_codecs) / sizeof(_rowwise_group_codecs[0]); c++)
 		{
+			const int codec = _rowwise_group_codecs[c];
 			const int format = codec | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256;
 			ccv_nnc_tensor_t* const actual = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(params, format), 0);
 			ccv_nnc_tensor_t* const expected = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(params, codec), 0);
@@ -525,6 +593,7 @@ TEST_CASE("quantize float to row-wise-x int8 formats and dequantize on CPU")
 	const int formats[] = {
 		CCV_NNC_QX_8I_ROWWISE_Q5_K,
 		CCV_NNC_QX_8I_ROWWISE_Q4_K,
+		CCV_NNC_QX_8I_ROWWISE_NVFP4,
 		CCV_NNC_QX_8I_ROWWISE_Q3_K,
 		CCV_NNC_QX_8I_ROWWISE_Q2_K,
 		CCV_NNC_QX_8I_ROWWISE_IQ2_XXS,
@@ -536,6 +605,7 @@ TEST_CASE("quantize float to row-wise-x int8 formats and dequantize on CPU")
 	const ccv_nnc_tensor_param_t params[] = {
 		ccv_nnc_tensor_8i_rowwise_x(source_params, CCV_NNC_QX_8I_ROWWISE_Q5_K),
 		ccv_nnc_tensor_8i_rowwise_x(source_params, CCV_NNC_QX_8I_ROWWISE_Q4_K),
+		ccv_nnc_tensor_8i_rowwise_x(source_params, CCV_NNC_QX_8I_ROWWISE_NVFP4),
 		ccv_nnc_tensor_8i_rowwise_x(source_params, CCV_NNC_QX_8I_ROWWISE_Q3_K),
 		ccv_nnc_tensor_8i_rowwise_x(source_params, CCV_NNC_QX_8I_ROWWISE_Q2_K),
 		ccv_nnc_tensor_8i_rowwise_x(source_params, CCV_NNC_QX_8I_ROWWISE_IQ2_XXS),
@@ -627,9 +697,10 @@ TEST_CASE("row-wise-x Hessian error feedback lowers the Hessian-weighted error f
 		const double v = dsfmt_genrand_open_close(&dsfmt) * 2 - 1;
 		values[i] = (float)(u * v * v * 0.05);
 	}
-	int codec;
-	for (codec = CCV_NNC_QX_8I_ROWWISE_Q4_K; codec <= CCV_NNC_QX_8I_ROWWISE_IQ1_M; codec++)
+	int c;
+	for (c = 0; c < sizeof(_rowwise_group_codecs) / sizeof(_rowwise_group_codecs[0]); c++)
 	{
+		const int codec = _rowwise_group_codecs[c];
 		const size_t size = ccv_nnc_8i_rowwise_x_data_size(codec, CCV_32F, count, cols);
 		uint8_t* const packed = (uint8_t*)ccmalloc(size);
 		REQUIRE_EQ(ccv_nnc_quantize_8i_rowwise_x(values, CCV_32F, CCV_TENSOR_CPU_MEMORY, count, cols, codec, imatrix, cols, 0, 0, packed, size), size, "imatrix quantization succeeds");
@@ -666,9 +737,10 @@ TEST_CASE("row-wise-x diagonal Hessian matches the imatrix path")
 		imatrix[i] = (float)(hessian[i * cols + i] + mean * 1e-6);
 	for (i = 0; i < count; i++)
 		values[i] = (float)(_test_randn(&dsfmt) * 0.02);
-	int codec;
-	for (codec = CCV_NNC_QX_8I_ROWWISE_Q4_K; codec <= CCV_NNC_QX_8I_ROWWISE_IQ1_M; codec++)
+	int c;
+	for (c = 0; c < sizeof(_rowwise_group_codecs) / sizeof(_rowwise_group_codecs[0]); c++)
 	{
+		const int codec = _rowwise_group_codecs[c];
 		const size_t size = ccv_nnc_8i_rowwise_x_data_size(codec, CCV_32F, count, cols);
 		uint8_t* const packed = (uint8_t*)ccmalloc(size);
 		REQUIRE_EQ(ccv_nnc_quantize_8i_rowwise_x(values, CCV_32F, CCV_TENSOR_CPU_MEMORY, count, cols, codec, imatrix, cols, 0, 0, packed, size), size, "imatrix quantization succeeds");
@@ -683,6 +755,46 @@ TEST_CASE("row-wise-x diagonal Hessian matches the imatrix path")
 	ccfree(hessian);
 }
 
+TEST_CASE("FP4 Hessian feedback preserves tiny FP16 rows")
+{
+	enum { rows = 9, cols = 99, count = rows * cols };
+	const int formats[] = { CCV_NNC_QX_8I_ROWWISE_NVFP4 };
+	float hessian[cols * cols] = {0}, values[count], decoded[count];
+	uint16_t input[count], output[count];
+	dsfmt_t dsfmt;
+	dsfmt_init_gen_rand(&dsfmt, 71);
+	int i, f, r;
+	for (i = 0; i < cols; i++)
+		hessian[i * cols + i] = 1;
+	// The first row is zero. Every other peak is below half the smallest
+	// FP16 subnormal after division by 96 or 127.
+	for (i = 0; i < count; i++)
+		values[i] = i < cols ? 0 : ccv_clamp(_test_randn(&dsfmt) * 1e-6, -2.5e-6, 2.5e-6);
+	ccv_float_to_half_precision(values, input, count);
+	ccv_half_precision_to_float(input, values, count);
+	for (f = 0; f < sizeof(formats) / sizeof(formats[0]); f++)
+	{
+		const size_t size = ccv_nnc_8i_rowwise_x_data_size(formats[f], CCV_16F, count, cols);
+		uint8_t* const packed = ccmalloc(size);
+		REQUIRE_EQ(ccv_nnc_quantize_8i_rowwise_x(input, CCV_16F, CCV_TENSOR_CPU_MEMORY, count, cols, formats[f], 0, 0, hessian, cols * cols, packed, size), size, "FP16 Hessian quantization succeeds");
+		ccv_nnc_dequantize_8i_rowwise_x(packed, CCV_16F, CCV_TENSOR_CPU_MEMORY, size, cols, formats[f], output, count);
+		ccv_half_precision_to_float(output, decoded, count);
+		ccfree(packed);
+		REQUIRE_ARRAY_EQ(float, values, decoded, cols, "the zero row stays zero");
+		for (r = 1; r < rows; r++)
+		{
+			double norm = 0, error = 0;
+			for (i = r * cols; i < (r + 1) * cols; i++)
+			{
+				const double d = values[i] - decoded[i];
+				norm += values[i] * values[i];
+				error += d * d;
+			}
+			REQUIRE(error < 0.04 * norm, "codec=%d row=%d relative MSE=%g", formats[f], r, error / norm);
+		}
+	}
+}
+
 TEST_CASE("row-wise-x Hessian slices quantize rows like independent calls")
 {
 	// 5 rows per slice so packing chunks straddle slices; 19 columns so the last group is padded.
@@ -695,9 +807,9 @@ TEST_CASE("row-wise-x Hessian slices quantize rows like independent calls")
 	int i;
 	for (i = 0; i < count; i++)
 		values[i] = (float)(_test_randn(&dsfmt) * 0.02);
-	const int codecs[] = {CCV_NNC_QX_8I_ROWWISE_Q2_K, CCV_NNC_QX_8I_ROWWISE_IQ2_XXS, CCV_NNC_QX_8I_ROWWISE_IQ3_XXS};
+	const int codecs[] = {CCV_NNC_QX_8I_ROWWISE_Q2_K, CCV_NNC_QX_8I_ROWWISE_IQ2_XXS, CCV_NNC_QX_8I_ROWWISE_IQ3_XXS, CCV_NNC_QX_8I_ROWWISE_NVFP4};
 	int c;
-	for (c = 0; c < 3; c++)
+	for (c = 0; c < sizeof(codecs) / sizeof(codecs[0]); c++)
 	{
 		const size_t size = ccv_nnc_8i_rowwise_x_data_size(codecs[c], CCV_32F, count, cols);
 		uint8_t* const packed = (uint8_t*)ccmalloc(size);
@@ -817,6 +929,7 @@ TEST_CASE("quantize and dequantize packed row-wise int8-x on CUDA for all format
 		CCV_NNC_QX_8I_ROWWISE_Q5_K,
 		CCV_NNC_QX_8I_ROWWISE_Q6_K,
 		CCV_NNC_QX_8I_ROWWISE_Q4_K,
+		CCV_NNC_QX_8I_ROWWISE_NVFP4,
 		CCV_NNC_QX_8I_ROWWISE_Q3_K,
 		CCV_NNC_QX_8I_ROWWISE_Q2_K,
 		CCV_NNC_QX_8I_ROWWISE_IQ2_XXS,

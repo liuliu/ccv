@@ -1,3 +1,4 @@
+#include "Dequantize8iRowwiseXKernel.hpp"
 #include "Int8GemvKernel.hpp"
 #include "../ccv_nnc_mfa.hpp"
 
@@ -857,18 +858,23 @@ inline float iq1_unit_dot(const iq1_unit unit,
   return shader;
 }
 
-// IQ1 kernels for one to three activation rows. Each lane decodes 32 weights per
-// step (one IQ1_S group or two IQ1_M groups) for two weight rows.
-static void append_iq1_kernel(std::string& shader, const uint32_t format, const uint32_t mrows, const bool fusedBias)
+// IQ1 and FP4 kernels decode 32 weights per step for two weight rows.
+static void append_32_weight_kernel(std::string& shader, const uint32_t format, const uint32_t mrows, const bool fusedBias)
 {
   shader += R"(
 #include <metal_stdlib>
 using namespace metal;
 )";
   const bool iq1s = format == CCV_NNC_QX_8I_ROWWISE_IQ1_S;
-  // IQ1_M expands each weight row once when several activation rows reuse it.
-  shader += create_iq1_dot_source(format, !iq1s && mrows > 1);
-  shader += iq1s ? "constant uint unit_bits = 50;\n#define IQ1_UNIT iq1s_unit\n" : "constant uint unit_bits = 56;\n#define IQ1_UNIT iq1m_unit\n";
+  const bool fp4 = format == CCV_NNC_QX_8I_ROWWISE_NVFP4;
+  if (fp4) {
+    shader += Dequantize8iRowwiseXKernel::createFP4UnitSource(format);
+    shader += "constant uint unit_bits = 144;\n";
+  } else {
+    // IQ1_M expands each weight row once when several activation rows reuse it.
+    shader += create_iq1_dot_source(format, !iq1s && mrows > 1);
+    shader += iq1s ? "constant uint unit_bits = 50;\n#define IQ1_UNIT iq1s_unit\n" : "constant uint unit_bits = 56;\n#define IQ1_UNIT iq1m_unit\n";
+  }
   shader += R"(
 kernel void int8_gemv(
   device const uchar *src0 [[buffer(0)]],
@@ -917,7 +923,7 @@ kernel void int8_gemv(
   // iq1_unit_dot's correction branch once per activation row. With several
   // activation rows, expanding each weight row once is faster for it; IQ1_S
   // rarely saturates and keeps the direct dot.
-  if (mrows == 1 || iq1s) {
+  if (!fp4 && (mrows == 1 || iq1s)) {
     shader += R"(
     const iq1_unit unit0 = IQ1_UNIT(iq1_payload_bytes(row0 + (bit >> 3), bit & 7u));
     const iq1_unit unit1 = IQ1_UNIT(iq1_payload_bytes(row1 + (bit >> 3), bit & 7u));
@@ -938,7 +944,10 @@ kernel void int8_gemv(
       const std::string row = std::to_string(r);
       shader += r == 0 ? "    {\n" : "    if (active1) {\n";
       shader += "      float4 w[8];\n";
-      shader += "      iq1_unit_values(IQ1_UNIT(iq1_payload_bytes(row" + row + " + (bit >> 3), bit & 7u)), w);\n";
+      if (fp4)
+        shader += "      fp4_unit_values(row" + row + ", g, w);\n";
+      else
+        shader += "      iq1_unit_values(IQ1_UNIT(iq1_payload_bytes(row" + row + " + (bit >> 3), bit & 7u)), w);\n";
       for (uint32_t m = 0; m < mrows; ++m) {
         const std::string i = std::to_string(m);
         shader += "      sum" + i + row + " +=";
@@ -1462,8 +1471,9 @@ kernel void int8_gemv(
         append_q6_m1_kernel(shader, fusedBias);
       return shader;
     }
-    if (format == CCV_NNC_QX_8I_ROWWISE_IQ1_S || format == CCV_NNC_QX_8I_ROWWISE_IQ1_M) {
-      append_iq1_kernel(shader, format, mrows, fusedBias);
+    if (format == CCV_NNC_QX_8I_ROWWISE_NVFP4 ||
+        format == CCV_NNC_QX_8I_ROWWISE_IQ1_S || format == CCV_NNC_QX_8I_ROWWISE_IQ1_M) {
+      append_32_weight_kernel(shader, format, mrows, fusedBias);
       return shader;
     }
     if (mrows == 3) {

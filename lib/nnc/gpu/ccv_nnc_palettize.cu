@@ -351,15 +351,39 @@ typedef struct {
 // The per-row group codecs these templates decode. Anything else (IQ1_S / IQ1_M, which the CUDA backend does not
 // decode, and TMCQ, whose tiles span 16 rows and have their own kernels) would fall through to the IQ3_XXS branch.
 template<int FORMAT>
+struct _ccv_nnc_8i_rowwise_x_group_t {
+	static constexpr int size =
+		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS ? 32 :
+		(FORMAT == CCV_NNC_QX_8I_ROWWISE_Q6_K || FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XS || FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ3_XXS) ? 8 : 16;
+	static constexpr int bits =
+		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q5_K ? 88 :
+		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q6_K ? 52 :
+		(FORMAT == CCV_NNC_QX_8I_ROWWISE_NVFP4 || FORMAT == CCV_NNC_QX_8I_ROWWISE_Q4_K) ? 72 :
+		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q3_K ? 56 :
+		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q2_K ? 42 :
+		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_S ? 42 :
+		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XS ? 21 :
+		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS ? 64 :
+		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ3_S ? 56 : 28;
+};
+
+template<int FORMAT>
 static __host__ __device__ constexpr bool _ccv_nnc_8i_rowwise_x_is_group_codec()
 {
-	return FORMAT >= CCV_NNC_QX_8I_ROWWISE_Q4_K && FORMAT <= CCV_NNC_QX_8I_ROWWISE_Q6_K;
+	return (FORMAT >= CCV_NNC_QX_8I_ROWWISE_Q4_K && FORMAT <= CCV_NNC_QX_8I_ROWWISE_Q6_K) || FORMAT == CCV_NNC_QX_8I_ROWWISE_NVFP4;
 }
 
 template<int FORMAT, typename BITS>
 static __device__ __forceinline__ int _ccv_nnc_8i_rowwise_x_decode(const BITS& bits, const int lane)
 {
 	static_assert(_ccv_nnc_8i_rowwise_x_is_group_codec<FORMAT>(), "not a per-row group codec");
+	if (FORMAT == CCV_NNC_QX_8I_ROWWISE_NVFP4)
+	{
+		const uint32_t q = bits.read(lane * 4, 4);
+		const int mag = (0xc8643210u >> ((q & 7) * 4)) & 15; // Twice the E2M1 magnitudes.
+		const int v = ccv_min(127, (mag * (int)bits.read(64, 8) + 8) >> 4);
+		return q & 8 ? -v : v;
+	}
 	if (FORMAT == CCV_NNC_QX_8I_ROWWISE_Q5_K)
 	{
 		const int q = (int)bits.read(lane * 5, 5) - 16;
@@ -712,19 +736,8 @@ static __device__ __forceinline__ void _ccv_nnc_8i_rowwise_x_store8(double* cons
 template<int FORMAT, typename NUM>
 static __global__ void _ccv_nnc_dequantize_8i_rowwise_x_fp(const size_t count, const size_t row_length, const size_t groups_per_row, const uint8_t* const input, const NUM* const scales, NUM* const output)
 {
-	const int group_size =
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS ? 32 :
-		(FORMAT == CCV_NNC_QX_8I_ROWWISE_Q6_K || FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XS || FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ3_XXS) ? 8 : 16;
-	const int group_bits =
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q5_K ? 88 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q6_K ? 52 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q4_K ? 72 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q3_K ? 56 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q2_K ? 42 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_S ? 42 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XS ? 21 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS ? 64 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ3_S ? 56 : 28;
+	const int group_size = _ccv_nnc_8i_rowwise_x_group_t<FORMAT>::size;
+	const int group_bits = _ccv_nnc_8i_rowwise_x_group_t<FORMAT>::bits;
 	CUDA_1D_KERNEL_LOOP(i, count) {
 		const size_t row = i / row_length;
 		const size_t col = i - row * row_length;
@@ -741,19 +754,8 @@ static __global__ void _ccv_nnc_dequantize_8i_rowwise_x_fp(const size_t count, c
 template<int FORMAT, typename NUM>
 static __device__ __forceinline__ void _ccv_nnc_8i_rowwise_x_dequantize_oct(const size_t row, const size_t col, const size_t row_length, const size_t groups_per_row, const uint8_t* const input, const NUM* const scales, NUM* const output)
 {
-	const int group_size =
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS ? 32 :
-		(FORMAT == CCV_NNC_QX_8I_ROWWISE_Q6_K || FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XS || FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ3_XXS) ? 8 : 16;
-	const int group_bits =
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q5_K ? 88 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q6_K ? 52 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q4_K ? 72 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q3_K ? 56 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q2_K ? 42 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_S ? 42 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XS ? 21 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS ? 64 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ3_S ? 56 : 28;
+	const int group_size = _ccv_nnc_8i_rowwise_x_group_t<FORMAT>::size;
+	const int group_bits = _ccv_nnc_8i_rowwise_x_group_t<FORMAT>::bits;
 	const size_t group = row * groups_per_row + col / group_size;
 	const _ccv_nnc_8i_rowwise_x_global_bits_t bits = {
 		input,
@@ -782,19 +784,8 @@ static __global__ void _ccv_nnc_dequantize_8i_rowwise_x_fp_2d_oct(const size_t r
 template<int FORMAT, typename NUM>
 static __global__ void _ccv_nnc_dequantize_8i_rowwise_x_fp_2d_quad(const size_t row_length, const size_t groups_per_row, const uint8_t* const input, const NUM* const scales, NUM* const output)
 {
-	const int group_size =
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS ? 32 :
-		(FORMAT == CCV_NNC_QX_8I_ROWWISE_Q6_K || FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XS || FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ3_XXS) ? 8 : 16;
-	const int group_bits =
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q5_K ? 88 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q6_K ? 52 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q4_K ? 72 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q3_K ? 56 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q2_K ? 42 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_S ? 42 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XS ? 21 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS ? 64 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ3_S ? 56 : 28;
+	const int group_size = _ccv_nnc_8i_rowwise_x_group_t<FORMAT>::size;
+	const int group_bits = _ccv_nnc_8i_rowwise_x_group_t<FORMAT>::bits;
 	const size_t row = blockIdx.y;
 	const size_t col = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
 	if (col < row_length)
@@ -817,19 +808,8 @@ static __global__ void _ccv_nnc_dequantize_8i_rowwise_x_fp_2d_quad(const size_t 
 template<int FORMAT, typename NUM>
 static __global__ void _ccv_nnc_dequantize_8i_rowwise_x_fp_2d_pair(const size_t row_length, const size_t groups_per_row, const uint8_t* const input, const NUM* const scales, NUM* const output)
 {
-	const int group_size =
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS ? 32 :
-		(FORMAT == CCV_NNC_QX_8I_ROWWISE_Q6_K || FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XS || FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ3_XXS) ? 8 : 16;
-	const int group_bits =
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q5_K ? 88 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q6_K ? 52 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q4_K ? 72 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q3_K ? 56 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q2_K ? 42 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_S ? 42 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XS ? 21 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS ? 64 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ3_S ? 56 : 28;
+	const int group_size = _ccv_nnc_8i_rowwise_x_group_t<FORMAT>::size;
+	const int group_bits = _ccv_nnc_8i_rowwise_x_group_t<FORMAT>::bits;
 	const size_t row = blockIdx.y;
 	const size_t col = (blockIdx.x * blockDim.x + threadIdx.x) * 2;
 	if (col < row_length)
@@ -850,19 +830,8 @@ static __global__ void _ccv_nnc_dequantize_8i_rowwise_x_fp_2d_pair(const size_t 
 template<int FORMAT, typename NUM>
 static __global__ void _ccv_nnc_dequantize_8i_rowwise_x_fp_2d(const size_t row_length, const size_t groups_per_row, const uint8_t* const input, const NUM* const scales, NUM* const output)
 {
-	const int group_size =
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS ? 32 :
-		(FORMAT == CCV_NNC_QX_8I_ROWWISE_Q6_K || FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XS || FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ3_XXS) ? 8 : 16;
-	const int group_bits =
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q5_K ? 88 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q6_K ? 52 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q4_K ? 72 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q3_K ? 56 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q2_K ? 42 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_S ? 42 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XS ? 21 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS ? 64 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ3_S ? 56 : 28;
+	const int group_size = _ccv_nnc_8i_rowwise_x_group_t<FORMAT>::size;
+	const int group_bits = _ccv_nnc_8i_rowwise_x_group_t<FORMAT>::bits;
 	const size_t row = blockIdx.y;
 	const size_t col = blockIdx.x * blockDim.x + threadIdx.x;
 	if (col < row_length)
@@ -1013,19 +982,8 @@ static __device__ __forceinline__ void _ccv_nnc_8i_rowwise_x_load_grid(uint8_t* 
 template<int FORMAT, typename GRIDS>
 static __device__ __forceinline__ void _ccv_nnc_8i_rowwise_x_decode_h256_16(const uint8_t* const input, const size_t row, const size_t col, const size_t groups_per_row, const GRIDS& grids, int* const v)
 {
-	const int group_size =
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS ? 32 :
-		(FORMAT == CCV_NNC_QX_8I_ROWWISE_Q6_K || FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XS || FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ3_XXS) ? 8 : 16;
-	const int group_bits =
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q5_K ? 88 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q6_K ? 52 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q4_K ? 72 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q3_K ? 56 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q2_K ? 42 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_S ? 42 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XS ? 21 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS ? 64 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ3_S ? 56 : 28;
+	const int group_size = _ccv_nnc_8i_rowwise_x_group_t<FORMAT>::size;
+	const int group_bits = _ccv_nnc_8i_rowwise_x_group_t<FORMAT>::bits;
 	// Load the packed bits once (two groups for 8-value groups, the whole group
 	// for 32-value groups) as aligned words, then shift them to start at bit 0.
 	// Words past the needed bits are never read, so this stays within the payload.
@@ -1525,6 +1483,7 @@ static void _ccv_nnc_dequantize_8i_rowwise_x_fp_launch(const int format, const s
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_Q5_K);
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_Q6_K);
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_Q4_K);
+		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_NVFP4);
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_Q3_K);
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_Q2_K);
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_IQ2_S);
@@ -1544,19 +1503,8 @@ static void _ccv_nnc_dequantize_8i_rowwise_x_fp_launch(const int format, const s
 template<int FORMAT>
 static __global__ void _ccv_nnc_dequantize_8i_rowwise_x_8i(const size_t oct_count, const size_t octs_per_row, const size_t groups_per_row, const uint8_t* const input, uint2* const output)
 {
-	const int group_size =
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS ? 32 :
-		(FORMAT == CCV_NNC_QX_8I_ROWWISE_Q6_K || FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XS || FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ3_XXS) ? 8 : 16;
-	const int group_bits =
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q5_K ? 88 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q6_K ? 52 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q4_K ? 72 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q3_K ? 56 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_Q2_K ? 42 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_S ? 42 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XS ? 21 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS ? 64 :
-		FORMAT == CCV_NNC_QX_8I_ROWWISE_IQ3_S ? 56 : 28;
+	const int group_size = _ccv_nnc_8i_rowwise_x_group_t<FORMAT>::size;
+	const int group_bits = _ccv_nnc_8i_rowwise_x_group_t<FORMAT>::bits;
 	CUDA_1D_KERNEL_LOOP(i, oct_count) {
 		const size_t row = i / octs_per_row;
 		const size_t col = (i - row * octs_per_row) * 8;
@@ -1888,6 +1836,7 @@ static void _ccv_nnc_dequantize_8i_rowwise_x_fp_hadamard_256_launch(const int fo
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_Q5_K);
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_Q6_K);
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_Q4_K);
+		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_NVFP4);
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_Q3_K);
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_Q2_K);
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_IQ2_S);
@@ -1985,6 +1934,7 @@ void ccv_nnc_compat_dequantize_8i_rowwise_x(const void* input, const int datatyp
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_Q5_K);
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_Q6_K);
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_Q4_K);
+		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_NVFP4);
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_Q3_K);
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_Q2_K);
 		DISPATCH_FORMAT(CCV_NNC_QX_8I_ROWWISE_IQ2_S);

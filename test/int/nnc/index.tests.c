@@ -796,6 +796,7 @@ TEST_CASE("mps index select packed row-wise 8i-x half precision all formats")
 		CCV_NNC_QX_8I_ROWWISE_IQ2_XXS,
 		CCV_NNC_QX_8I_ROWWISE_IQ1_S,
 		CCV_NNC_QX_8I_ROWWISE_IQ1_M,
+		CCV_NNC_QX_8I_ROWWISE_NVFP4,
 	};
 	int i;
 	for (i = 0; i < (int)(sizeof(formats) / sizeof(formats[0])); i++)
@@ -815,6 +816,7 @@ TEST_CASE("mps index select packed row-wise 8i-x float and bfloat precision")
 		CCV_NNC_QX_8I_ROWWISE_IQ2_XXS,
 		CCV_NNC_QX_8I_ROWWISE_IQ1_S,
 		CCV_NNC_QX_8I_ROWWISE_IQ1_M,
+		CCV_NNC_QX_8I_ROWWISE_NVFP4,
 	};
 	int i;
 	for (i = 0; i < (int)(sizeof(formats) / sizeof(formats[0])); i++)

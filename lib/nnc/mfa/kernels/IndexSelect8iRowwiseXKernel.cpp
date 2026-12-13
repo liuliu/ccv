@@ -1,3 +1,4 @@
+#include "Dequantize8iRowwiseXKernel.hpp"
 #include "IndexSelect8iRowwiseXKernel.hpp"
 #include "../ccv_nnc_mfa.hpp"
 
@@ -334,6 +335,9 @@ inline void decode_group(device const uchar* source, const ulong group_index, th
     q8[j] = q6_signed_value((uint)((payload >> (j * 6u)) & 63ul)) * m + b;
 }
 )";
+				break;
+			case CCV_NNC_QX_8I_ROWWISE_NVFP4:
+				shader += Dequantize8iRowwiseXKernel::createDecodeGroupSource(format);
 				break;
 			case CCV_NNC_QX_8I_ROWWISE_Q4_K:
 				shader += R"(
