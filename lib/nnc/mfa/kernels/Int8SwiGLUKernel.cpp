@@ -113,7 +113,7 @@ kernel void int8_swiglu(
   constexpr uint activation_rows = )";
     source += std::to_string(descriptor.activationRows);
     source += R"(;
-  // K is a multiple of 256, so rows start on byte boundaries. A row past the end reads the last
+  // K is a multiple of 16, so rows start on byte boundaries. A row past the end reads the last
   // row and writes nothing.
   const uint units_per_row = ncols / 16;
   const uint row = threadgroup_position * rows_per_threadgroup + simdgroup_index * 2 + (lane >> 4);

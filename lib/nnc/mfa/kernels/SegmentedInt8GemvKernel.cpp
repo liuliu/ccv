@@ -952,7 +952,7 @@ inline float iq1_unit_dot(const iq1_unit unit,
   return shader;
 }
 
-static void append_32_weight_kernel(std::string& shader, const uint32_t format, const bool fusedBias)
+static void append_iq1_fp4_kernel(std::string& shader, const uint32_t format, const bool fusedBias)
 {
   shader += R"(
 #include <metal_stdlib>
@@ -962,7 +962,6 @@ using namespace metal;
   const bool fp4 = format == CCV_NNC_QX_8I_ROWWISE_MXFP4 || format == CCV_NNC_QX_8I_ROWWISE_NVFP4;
   if (fp4) {
     shader += Dequantize8iRowwiseXKernel::createFP4UnitSource(format);
-    shader += format == CCV_NNC_QX_8I_ROWWISE_MXFP4 ? "constant uint unit_bits = 130;\n" : "constant uint unit_bits = 144;\n";
   } else {
     shader += create_iq1_dot_source(format);
     shader += iq1s ? "constant uint unit_bits = 50;\n#define IQ1_UNIT iq1s_unit\n" : "constant uint unit_bits = 56;\n#define IQ1_UNIT iq1m_unit\n";
@@ -1027,15 +1026,31 @@ kernel void segmented_int8_gemv(
   const bool active1 = rb + 1 < nrows;
   device const real4* y4 = (device const real4*)src1;
 
-  // Each lane decodes 32 weights per step.
-  // K is a multiple of 256, so every packed row starts on a byte boundary.
-  const uint units_per_row = ncols >> 5;
-  const uint row_bytes = units_per_row * unit_bits / 8u;
-  device const uchar* row0 = src0 + (ulong)rb * row_bytes;
-  device const uchar* row1 = active1 ? row0 + row_bytes : row0;
   float sum0 = 0;
   float sum1 = 0;
+)";
+  if (fp4) {
+    shader += R"(
+  // FP4 uses global group indices, so an expert may start within a byte.
+  const ulong start = ((ulong)expert * nrows + rb) * groups_per_row;
+  for (uint g = tiisg; g < groups_per_row; g += 32) {
+    const uint yv_base = g * (group_size / 4);
+    float4 w[8];
+    fp4_unit_values(src0, start + g, w);
+    sum0 += fp4_dot(w, y4, yv_base);
+    if (active1) {
+      fp4_unit_values(src0, start + groups_per_row + g, w);
+      sum1 += fp4_dot(w, y4, yv_base);
+    }
+)";
+  } else {
+    shader += R"(
+  const uint units_per_row = ncols >> 5;
+  const ulong row_bits = (ulong)units_per_row * unit_bits;
+  const ulong start = (ulong)rb * row_bits;
   for (uint g = tiisg; g < units_per_row; g += 32) {
+    const ulong bit0 = start + g * unit_bits;
+    const ulong bit1 = bit0 + row_bits;
     const uint yv_base = g * 8u;
     const float4 y0 = float4(y4[yv_base + 0]);
     const float4 y1 = float4(y4[yv_base + 1]);
@@ -1045,25 +1060,9 @@ kernel void segmented_int8_gemv(
     const float4 y5 = float4(y4[yv_base + 5]);
     const float4 y6 = float4(y4[yv_base + 6]);
     const float4 y7 = float4(y4[yv_base + 7]);
-)";
-  if (fp4) {
-    shader += R"(
-    float4 w[8];
-    fp4_unit_values(row0, g, w);
-    sum0 += dot(w[0], y0) + dot(w[1], y1) + dot(w[2], y2) + dot(w[3], y3)
-          + dot(w[4], y4v) + dot(w[5], y5) + dot(w[6], y6) + dot(w[7], y7);
-    if (active1) {
-      fp4_unit_values(row1, g, w);
-      sum1 += dot(w[0], y0) + dot(w[1], y1) + dot(w[2], y2) + dot(w[3], y3)
-            + dot(w[4], y4v) + dot(w[5], y5) + dot(w[6], y6) + dot(w[7], y7);
-    }
-)";
-  } else {
-    shader += R"(
-    const uint bit = g * unit_bits;
-    sum0 += iq1_unit_dot(IQ1_UNIT(iq1_payload_bytes(row0 + (bit >> 3), bit & 7u)), y0, y1, y2, y3, y4v, y5, y6, y7);
+    sum0 += iq1_unit_dot(IQ1_UNIT(iq1_payload_bytes(src0 + (bit0 >> 3), uint(bit0 & 7ul))), y0, y1, y2, y3, y4v, y5, y6, y7);
     if (active1)
-      sum1 += iq1_unit_dot(IQ1_UNIT(iq1_payload_bytes(row1 + (bit >> 3), bit & 7u)), y0, y1, y2, y3, y4v, y5, y6, y7);
+      sum1 += iq1_unit_dot(IQ1_UNIT(iq1_payload_bytes(src0 + (bit1 >> 3), uint(bit1 & 7ul))), y0, y1, y2, y3, y4v, y5, y6, y7);
 )";
   }
   shader += R"(
@@ -1518,7 +1517,7 @@ kernel void segmented_int8_gemv(
     }
     if (format == CCV_NNC_QX_8I_ROWWISE_MXFP4 || format == CCV_NNC_QX_8I_ROWWISE_NVFP4 ||
         format == CCV_NNC_QX_8I_ROWWISE_IQ1_S || format == CCV_NNC_QX_8I_ROWWISE_IQ1_M) {
-      append_32_weight_kernel(shader, format, fusedBias);
+      append_iq1_fp4_kernel(shader, format, fusedBias);
       return shader;
     }
     if (mrows == 3) {

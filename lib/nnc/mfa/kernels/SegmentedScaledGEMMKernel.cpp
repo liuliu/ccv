@@ -185,16 +185,29 @@ uint32_t SegmentedScaledGEMMKernel::maxTileRecords(uint32_t originalM, uint32_t 
   return bincount * (tilesPerBin > 0 ? tilesPerBin : 1u);
 }
 
+// IQ2_XXS, Q2_K, Q4_K, IQ3_XXS, TMCQ and static-rate FTQ expand weight fragments in registers.
+// A SIMD group's 32 weight rows are two whole TMCQ/FTQ tile rows, and a lane's 16 consecutive K values
+// one row of a tile.
+bool SegmentedScaledGEMMKernel::usesRegisterTiles(const uint32_t format) noexcept
+{
+  return format == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS || format == CCV_NNC_QX_8I_ROWWISE_Q2_K || format == CCV_NNC_QX_8I_ROWWISE_Q4_K ||
+    format == CCV_NNC_QX_8I_ROWWISE_IQ3_XXS || ccv_nnc_mfa_tiled_rate(format);
+}
+
+bool SegmentedScaledGEMMKernel::supportsPackedShape(uint32_t format, uint32_t N, uint32_t K) noexcept
+{
+  // Each decoder consumes complete tiles. The 128-wide tile also ensures
+  // byte-aligned row starts for 50-bit IQ1_S and 130-bit MXFP4 groups.
+  const uint32_t tile = usesRegisterTiles(format) ? 64 : 128;
+  return format != 0 && !(format & ~CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK) && N % tile == 0 && K % tile == 0;
+}
+
 bool SegmentedScaledGEMMKernel::fusesPackedFormat(uint32_t format, uint64_t M, uint32_t binCount, uint32_t N, uint32_t K) noexcept
 {
-  if (format == 0 || (format & ~CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK) != 0)
+  if (!supportsPackedShape(format, N, K))
     return false;
   if (ccv_nnc_mfa_ftq_rate(format))
-    return (N % 64) == 0 && (K % 64) == 0 && M <= (uint64_t)binCount * 1024;
-  // Whole decoder blocks: TMCQ's register tiles are 32 x 64 x 64 (BLOCK_N = 64 columns, K in steps of 64); the other
-  // packed decoders assume every packed row is whole 256-weight groups and every 128 or 256 column tile is full.
-  if (ccv_nnc_mfa_tmcq_rate(format) ? ((N % 64) != 0 || (K % 64) != 0) : ((N % 256) != 0 || (K % 256) != 0))
-    return false;
+    return M <= (uint64_t)binCount * 1024;
   // TMCQ's register decoder decodes each weight again for every 32-row tile. On M5 Ultra (DeepSeek
   // routed shapes) it beat expanding the selected experts from 2 to 256 rows per bin over 384
   // experts and tied at 4096 rows per bin over 6 experts; at 16384 rows per bin expanding was
@@ -240,7 +253,6 @@ std::string SegmentedScaledGEMMKernel::createSource() const noexcept
   } else if (format) {
     Dequantize8iRowwiseXDescriptor packed = {};
     packed.format = format;
-    // K is a multiple of 256, so every packed row starts on a byte boundary.
     source.SetValue("GROUP_SIZE", std::to_string(packed.groupSize()));
     packedRowBytes = "(K / " + std::to_string(packed.groupSize()) + "u * " + std::to_string(packed.groupBits()) + "u / 8u)";
     source.SetValue("IQ1_UNIT", format == CCV_NNC_QX_8I_ROWWISE_IQ1_S ? "iq1s_unit" : "iq1m_unit");
@@ -250,8 +262,8 @@ std::string SegmentedScaledGEMMKernel::createSource() const noexcept
     source.SetValue("PACKED_ROW_BYTES", packedRowBytes);
     // TMCQ takes the raw 512-pair table at buffer(7); FTQ takes the expanded 2048-entry fold LUT in scratch at buffer(7).
     source.SetValue("TMCQ_CODEBOOK_ARGUMENT", tileRate ? "    device const ushort* codebook [[buffer(7)]],\n" : "");
-    source.SetValue("REGISTER_WEIGHT_ROW_OFFSET", tileRate ?
-      "  // B stays at the SIMD group's first row: TMCQ / FTQ tiles are addressed in decode_weight_tiles." :
+    source.SetValue("REGISTER_WEIGHT_ROW_OFFSET", tileRate || format == CCV_NNC_QX_8I_ROWWISE_Q2_K ?
+      "  // Address the row inside decode_weight_tiles." :
       "  B += uint(origin.y) * " + packedRowBytes + ";");
   }
   source.SetValue("MAX_TILE_RECORDS_CONSTANT", loadM ? "" : "constant uint max_tile_records [[function_constant(6)]];\n");
@@ -682,7 +694,9 @@ struct decode_tables {
 // A Q2_K group packs sixteen 2-bit codes, a 6-bit scale and a 4-bit zero point into 42 bits.
 __attribute__((always_inline)) inline void decode_weight_tiles(thread register_tile (&tiles)[2],
     const device uchar* B, decode_tables tables, uint k, short2 origin) {
-  const uint bit = (k / 16u + (uint(origin.x) >> 2)) * 42u;
+  // At K = 64 a row is 21 bytes. Include the lane's row in the bit
+  // offset so the uint loads stay aligned. The loop adds multiples of 8 rows.
+  const uint bit = uint(origin.y) * ({{PACKED_ROW_BYTES}} * 8u) + (k / 16u + (uint(origin.x) >> 2)) * 42u;
   const uint word = bit >> 5, shift = bit & 31u;
   #pragma clang loop unroll(full)
   for (short n = 0; n < 2; ++n) {
@@ -782,7 +796,7 @@ inline void multiply_register(const device int8_t* A, const device uchar* B, dec
       multiply_register_tiles(accum, a[1], b[1]);
     }
   }
-  // K is a multiple of 64 (TMCQ / FTQ) or 256 (other packed formats).
+  // All register-tile formats have K divisible by 64.
   #pragma clang loop unroll(disable)
   for (uint k = K / 512u * 512u; k < K; k += 64u) {
 )";
@@ -903,7 +917,7 @@ inline void multiply_register(const device int8_t* A, const device uchar* B, dec
   const uint local_row = record.local_row;
   if (n_start >= N || local_row >= record.count)
     return;
-  // Register-tile formats need N % 64 == 0 (TMCQ / FTQ) or N % 256 == 0, so every column tile is full.
+  // Register tiles cover 64 columns. Every column tile is full.
   const uint m_count = min(M_block, record.count - local_row);
   const uint col = sgid * 32u;
   const short rows = m_count;

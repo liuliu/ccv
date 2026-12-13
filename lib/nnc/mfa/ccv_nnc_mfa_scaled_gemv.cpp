@@ -51,15 +51,11 @@ void ccv_nnc_mfa_encode_scaled_gemv(ccv_nnc_mfa_context_t* context, ccv_nnc_mfa_
     CCV_NNC_MFA_PRECONDITION(params.batch_stride_output > 0);
     CCV_NNC_MFA_PRECONDITION(params.batch_stride_scale > 0);
   }
-  // TMCQ / FTQ tiles span 16 rows and 16 columns, so they need N % 16 and K % 16; their kernels read the payload as
-  // 32-bit words.
+  CCV_NNC_MFA_PRECONDITION(ccv_nnc_mfa_rowwise_gemv_shape_supported(params.format, params.nrows, params.ncols));
+  // Tiled payloads are loaded as 32-bit words.
   if (ccv_nnc_mfa_tiled_rate(params.format)) {
-    CCV_NNC_MFA_PRECONDITION((params.ncols % 16) == 0 && (params.nrows % 16) == 0);
     CCV_NNC_MFA_PRECONDITION((tensor_offsets[0] % 4) == 0 && (batchDimension == 1 || (params.batch_stride_weights % 4) == 0));
-  } else {
-    CCV_NNC_MFA_PRECONDITION(params.format == 0 || ((params.ncols % 256) == 0 && (params.nrows % 256) == 0));
   }
-  CCV_NNC_MFA_PRECONDITION(params.format != 0 || (params.ncols % 4) == 0);
 
   Int8GemvDescriptor descriptor;
   descriptor.fusedBias = params.fused_bias ? 1 : 0;

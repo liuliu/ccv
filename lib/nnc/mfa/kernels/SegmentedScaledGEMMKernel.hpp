@@ -28,9 +28,9 @@ struct SegmentedScaledGEMMKernel {
   uint16_t threadgroupSize(MTL::ComputePipelineState* const pipelineState) const noexcept;
   uint32_t maxTileRecords(uint32_t originalM, uint32_t bincount) const noexcept;
 
-  // Whether packed weights in this format should be decoded per tile rather than expanded into scratch, for N x K
-  // weights per expert: TMCQ and static-rate FTQ register tiles need N % 64 and K % 64, every other packed format
-  // N % 256 and K % 256. Other shapes expand the selected experts to int8 rows instead.
+  static bool usesRegisterTiles(uint32_t format) noexcept;
+  static bool supportsPackedShape(uint32_t format, uint32_t N, uint32_t K) noexcept;
+  // Other shapes expand the selected experts to int8 rows.
   static bool fusesPackedFormat(uint32_t format, uint64_t M, uint32_t binCount, uint32_t N, uint32_t K) noexcept;
   static uint16_t registerTileRows(uint32_t format, uint64_t M, uint32_t binCount) noexcept;
 

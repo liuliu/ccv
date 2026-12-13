@@ -182,7 +182,8 @@ std::pair<
 
   const uint32_t groupSize = this->groupSize();
   const uint32_t groupsPerRow = this->groupsPerRow();
-  const uint64_t weightStride = weightExpertStride();
+  // FP4 computes the global group index in the shader. An expert can start inside a byte.
+  const uint64_t weightStride = (format == CCV_NNC_QX_8I_ROWWISE_MXFP4 || format == CCV_NNC_QX_8I_ROWWISE_NVFP4) ? 0 : weightExpertStride();
   auto constants = NS::TransferPtr(MTL::FunctionConstantValues::alloc()->init());
   constants->setConstantValue(&K, MTL::DataTypeUInt, NS::UInteger(0));
   constants->setConstantValue(&N, MTL::DataTypeUInt, NS::UInteger(1));

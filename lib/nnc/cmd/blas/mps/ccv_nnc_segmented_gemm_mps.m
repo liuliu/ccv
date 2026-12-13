@@ -363,9 +363,7 @@ static int _ccv_nnc_segmented_gemm_routed_forw(const ccv_nnc_cmd_t cmd, const cc
 			(CCV_GET_DATA_TYPE(a->info.datatype) != CCV_QX) &&
 			(CCV_GET_DATA_TYPE(b->info.datatype) != CCV_QX) &&
 			(!bias || CCV_GET_DATA_TYPE(bias->info.datatype) != CCV_QX) &&
-			((w_rows % 4) == 0) &&
-			(!w_8i_rowwise_x_format ||
-				(w_tiled ? ((w_rows % 16) == 0 && (b_cols % 16) == 0) : ((w_rows % 256) == 0 && (b_cols % 256) == 0))) &&
+			ccv_nnc_mfa_rowwise_gemv_shape_supported(w_8i_rowwise_x_format, b_cols, w_rows) &&
 			w_tiled_supported &&
 			!is_transpose_a &&
 			is_transpose_w &&
@@ -482,7 +480,7 @@ static int _ccv_nnc_segmented_gemm_routed_forw(const ccv_nnc_cmd_t cmd, const cc
 			ccv_nnc_mfa_segmented_scaled_gemm_params_t params = {
 				.data_type = mtl_data_type,
 				// Packed weights can be decoded per tile instead of expanding the expert bank into scratch.
-				// The predicate takes the shape: N % 64 and K % 64 for TMCQ, N % 256 and K % 256 for the others.
+				// The packed kernel requires complete register or threadgroup tiles.
 				.format = use_neural_accelerators && !bias &&
 					ccv_nnc_mfa_segmented_scaled_gemm_fuses_packed_format(w_8i_rowwise_x_format, b_rows, bincount, (uint32_t)b_cols, (uint32_t)w_rows) ? w_8i_rowwise_x_format : 0,
 				.M = (uint32_t)(b_rows + ccv_max(bincount - 2, 0)) / ccv_max(bincount - 1, 1),

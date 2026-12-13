@@ -24,6 +24,21 @@ static inline uint32_t ccv_nnc_mfa_tiled_rate(const uint32_t format)
 	return rate ? rate : ccv_nnc_mfa_ftq_rate(format);
 }
 
+// GEMV reads activations four at a time. FP4 bounds its last group and addresses
+// groups across rows and experts. Other packed kernels read whole units, with
+// four rows keeping all expert strides byte aligned (including 42-bit groups).
+static inline int ccv_nnc_mfa_rowwise_gemv_shape_supported(const uint32_t format, const uint32_t N, const uint32_t K)
+{
+	if (format == 0 || format == CCV_NNC_QX_8I_ROWWISE_NVFP4 || format == CCV_NNC_QX_8I_ROWWISE_MXFP4)
+		return K % 4 == 0;
+	if (ccv_nnc_mfa_tiled_rate(format))
+		return N % 16 == 0 && K % 16 == 0;
+	if (format & ~CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK)
+		return 0;
+	const uint32_t unit = format == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS || format == CCV_NNC_QX_8I_ROWWISE_IQ1_S || format == CCV_NNC_QX_8I_ROWWISE_IQ1_M ? 32 : 16;
+	return N % 4 == 0 && K % unit == 0;
+}
+
 // Bytes of the pair table before the tiles: 1024 for TMCQ / FTQ, 0 for the other codecs.
 static inline uint64_t ccv_nnc_mfa_tmcq_codebook_size(const uint32_t format)
 {

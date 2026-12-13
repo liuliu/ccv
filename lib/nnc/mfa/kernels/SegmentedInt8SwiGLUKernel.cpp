@@ -1080,13 +1080,13 @@ inline float stable_sigmoid(const float value)
   float gate_sum0 = 0;
   float up_sum0 = 0;
   // Each lane decodes 32 weights per step: one IQ1_S group or two IQ1_M groups.
-  // K is a multiple of 256, so every packed row starts on a byte boundary.
   const uint units_per_row = ncols >> 5;
-  const ulong row_offset = (ulong)row_base * (units_per_row * unit_bits / 8u);
+  const ulong row_bit = (ulong)row_base * units_per_row * unit_bits;
+  const ulong row_offset = row_bit >> 3;
   device const uchar* gate_row = gate_weights + row_offset;
   device const uchar* up_row = up_weights + row_offset;
   uint activation_base = lane * 8u;
-  uint bit_offset = lane * unit_bits;
+  uint bit_offset = uint(row_bit & 7ul) + lane * unit_bits;
   for (uint unit = lane; unit < units_per_row; unit += 32u) {
     const float2 projected0 = dot_pair(
       gate_row, up_row, bit_offset, activation4, activation_base);

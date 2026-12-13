@@ -858,8 +858,8 @@ inline float iq1_unit_dot(const iq1_unit unit,
   return shader;
 }
 
-// IQ1 and FP4 kernels decode 32 weights per step for two weight rows.
-static void append_32_weight_kernel(std::string& shader, const uint32_t format, const uint32_t mrows, const bool fusedBias)
+// Each lane decodes one IQ1 unit or one FP4 group for two weight rows.
+static void append_iq1_fp4_kernel(std::string& shader, const uint32_t format, const uint32_t mrows, const bool fusedBias)
 {
   shader += R"(
 #include <metal_stdlib>
@@ -869,7 +869,6 @@ using namespace metal;
   const bool fp4 = format == CCV_NNC_QX_8I_ROWWISE_MXFP4 || format == CCV_NNC_QX_8I_ROWWISE_NVFP4;
   if (fp4) {
     shader += Dequantize8iRowwiseXKernel::createFP4UnitSource(format);
-    shader += format == CCV_NNC_QX_8I_ROWWISE_MXFP4 ? "constant uint unit_bits = 130;\n" : "constant uint unit_bits = 144;\n";
   } else {
     // IQ1_M expands each weight row once when several activation rows reuse it.
     shader += create_iq1_dot_source(format, !iq1s && mrows > 1);
@@ -900,11 +899,17 @@ kernel void int8_gemv(
   shader += R"(;
   const uint rb = tgpig * ROWS;
   const bool active1 = rb + 1 < nrows;
-  // K is a multiple of 256, so every packed row starts on a byte boundary.
+)";
+  if (fp4)
+    shader += "  const uint units_per_row = groups_per_row;\n";
+  else
+    shader += R"(
   const uint units_per_row = ncols >> 5;
-  const uint row_bytes = units_per_row * unit_bits / 8u;
-  device const uchar* row0 = src0 + (ulong)rb * row_bytes;
-  device const uchar* row1 = active1 ? row0 + row_bytes : row0;
+  const ulong row_bits = (ulong)units_per_row * unit_bits;
+  const ulong start0 = (ulong)rb * row_bits;
+  const ulong start1 = active1 ? start0 + row_bits : start0;
+)";
+  shader += R"(
   threadgroup float partials[)";
   shader += std::to_string(mrows * 2);
   shader += "][32];\n";
@@ -916,7 +921,13 @@ kernel void int8_gemv(
   shader += R"(
   const uint unit_stride = S * 32;
   for (uint g = sgitg * 32 + tiisg; g < units_per_row; g += unit_stride) {
-    const uint bit = g * unit_bits;
+)";
+  if (fp4)
+    shader += "    const uint yv_base = g * (group_size / 4);\n";
+  else
+    shader += R"(
+    const ulong bit0 = start0 + g * unit_bits;
+    const ulong bit1 = start1 + g * unit_bits;
     const uint yv_base = g * 8u;
 )";
   // IQ1_M multipliers saturate often enough that a SIMD group usually takes
@@ -925,8 +936,8 @@ kernel void int8_gemv(
   // rarely saturates and keeps the direct dot.
   if (!fp4 && (mrows == 1 || iq1s)) {
     shader += R"(
-    const iq1_unit unit0 = IQ1_UNIT(iq1_payload_bytes(row0 + (bit >> 3), bit & 7u));
-    const iq1_unit unit1 = IQ1_UNIT(iq1_payload_bytes(row1 + (bit >> 3), bit & 7u));
+    const iq1_unit unit0 = IQ1_UNIT(iq1_payload_bytes(src0 + (bit0 >> 3), uint(bit0 & 7ul)));
+    const iq1_unit unit1 = IQ1_UNIT(iq1_payload_bytes(src0 + (bit1 >> 3), uint(bit1 & 7ul)));
 )";
     for (uint32_t m = 0; m < mrows; ++m) {
       const std::string i = std::to_string(m);
@@ -945,11 +956,15 @@ kernel void int8_gemv(
       shader += r == 0 ? "    {\n" : "    if (active1) {\n";
       shader += "      float4 w[8];\n";
       if (fp4)
-        shader += "      fp4_unit_values(row" + row + ", g, w);\n";
+        shader += "      fp4_unit_values(src0, (ulong)(rb + " + row + ") * groups_per_row + g, w);\n";
       else
-        shader += "      iq1_unit_values(IQ1_UNIT(iq1_payload_bytes(row" + row + " + (bit >> 3), bit & 7u)), w);\n";
+        shader += "      iq1_unit_values(IQ1_UNIT(iq1_payload_bytes(src0 + (bit" + row + " >> 3), uint(bit" + row + " & 7ul))), w);\n";
       for (uint32_t m = 0; m < mrows; ++m) {
         const std::string i = std::to_string(m);
+        if (fp4) {
+          shader += "      sum" + i + row + " += fp4_dot(w, y" + i + ", yv_base);\n";
+          continue;
+        }
         shader += "      sum" + i + row + " +=";
         for (uint32_t j = 0; j < 8; ++j)
           shader += std::string(j ? " +" : "") + " dot(w[" + std::to_string(j) + "], float4(y" + i + "[yv_base + " + std::to_string(j) + "]))";
@@ -1358,7 +1373,7 @@ inline void decode16(device const uchar* p, thread float4& w0, thread float4& w1
       } else {
         shader += R"(
 // Two 52-bit groups in 13 bytes: eight signed 6-bit values, a 2-bit multiplier and a 2-bit
-// offset each. Groups per row are even as K is a multiple of 256.
+// offset each. K is a multiple of 16, so each row contains complete pairs.
 constant uint unit_bytes = 13;
 constant uint units_per_row = groups_per_row / 2;
 
@@ -1473,7 +1488,7 @@ kernel void int8_gemv(
     }
     if (format == CCV_NNC_QX_8I_ROWWISE_MXFP4 || format == CCV_NNC_QX_8I_ROWWISE_NVFP4 ||
         format == CCV_NNC_QX_8I_ROWWISE_IQ1_S || format == CCV_NNC_QX_8I_ROWWISE_IQ1_M) {
-      append_32_weight_kernel(shader, format, mrows, fusedBias);
+      append_iq1_fp4_kernel(shader, format, mrows, fusedBias);
       return shader;
     }
     if (mrows == 3) {

@@ -20,7 +20,7 @@ struct Dequantize8iRowwiseXKernel {
 	// Metal source defining decode_group(source, group_index, q8) for one packed format, shared with fused kernels.
 	static std::string createDecodeGroupSource(uint32_t format) noexcept;
 
-	// Decode 32 weights at a time for GEMV and segmented GEMV.
+	// Decode one group at a time for GEMV and segmented GEMV.
 	static std::string createFP4UnitSource(uint32_t format) noexcept;
 
 private:

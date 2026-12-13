@@ -305,12 +305,9 @@ void ccv_nnc_mfa_encode_segmented_scaled_swiglu(
   CCV_NNC_MFA_PRECONDITION(
     params.M > 0 && params.N > 0 && params.K > 0 &&
     params.expert_count > 0 && params.bincount > 0);
-  // TMCQ / FTQ is a 16 x 16 tile grid: the selected-expert decode takes N % 16 and K % 16, and the fused tile path is
-  // taken only for the shapes SegmentedScaledGEMMKernel::fusesPackedFormat accepts. The other codecs take whole
-  // 256-weight blocks.
-  CCV_NNC_MFA_PRECONDITION(
-    params.format == 0 || (ccv_nnc_mfa_tiled_rate(params.format) ?
-      ((params.N % 16) == 0 && (params.K % 16) == 0) : ((params.N % 256) == 0 && (params.K % 256) == 0)));
+  // The expanded path decodes whole rows, including partial groups.
+  // Only the tiled formats require complete 16 x 16 tiles.
+  CCV_NNC_MFA_PRECONDITION(!ccv_nnc_mfa_tiled_rate(params.format) || (params.N % 16 == 0 && params.K % 16 == 0));
 
   if (!params.use_neural_accelerators) {
     CCV_NNC_MFA_PRECONDITION(

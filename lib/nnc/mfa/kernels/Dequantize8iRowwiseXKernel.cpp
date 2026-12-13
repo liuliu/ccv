@@ -261,19 +261,22 @@ MTL::Size Dequantize8iRowwiseXKernel::gridSize(uint32_t dispatchItems) const noe
 
 std::string Dequantize8iRowwiseXKernel::createFP4UnitSource(const uint32_t format) noexcept
 {
-	std::string shader = createDecodeGroupSource(format);
-	shader += R"(
-inline void fp4_unit_values(device const uchar* row, uint g, thread float4* w)
+	return createDecodeGroupSource(format) + R"(
+inline void fp4_unit_values(device const uchar* source, ulong group, thread float4* w)
 {
   int q8[32];
-)";
-	if (format == CCV_NNC_QX_8I_ROWWISE_MXFP4)
-		shader += "  decode_group(row, g, q8);\n";
-	else
-		shader += "  decode_group(row, g * 2u, q8);\n  decode_group(row, g * 2u + 1u, q8 + 16);\n";
-	return shader + R"(
-  for (uint i = 0; i < 8; ++i)
+  decode_group(source, group, q8);
+  for (uint i = 0; i < group_size / 4; ++i)
     w[i] = float4(int4(q8[i * 4], q8[i * 4 + 1], q8[i * 4 + 2], q8[i * 4 + 3]));
+}
+
+inline float fp4_dot(thread const float4* w, device const real4* y, uint base)
+{
+  float sum = 0;
+  for (uint i = 0; i < group_size / 4; ++i)
+    if (ncols % group_size == 0 || base + i < ncols / 4)
+      sum += dot(w[i], float4(y[base + i]));
+  return sum;
 }
 )";
 }

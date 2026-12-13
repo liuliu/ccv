@@ -45,15 +45,11 @@ void ccv_nnc_mfa_encode_segmented_int8_swiglu(
   CCV_NNC_MFA_PRECONDITION(tensorCount == (params.shared_rows > 0 ? 11 : 7));
   CCV_NNC_MFA_PRECONDITION(params.shared_rows == 0 || (params.K % 4) == 0);
   CCV_NNC_MFA_PRECONDITION(params.shared_format == 0 || params.shared_format == CCV_NNC_QX_8I_ROWWISE_Q5_K || params.shared_format == CCV_NNC_QX_8I_ROWWISE_Q6_K);
-  // Q5_K / Q6_K shared rows are whole 256-weight blocks of the same K.
-  CCV_NNC_MFA_PRECONDITION(params.shared_format == 0 || ((params.shared_rows % 256) == 0 && (params.K % 256) == 0));
+  CCV_NNC_MFA_PRECONDITION(params.shared_format == 0 || ccv_nnc_mfa_rowwise_gemv_shape_supported(params.shared_format, params.shared_rows, params.K));
   CCV_NNC_MFA_PRECONDITION(
     params.M > 0 && params.N > 0 && params.K > 0 &&
     params.expert_count > 0 && params.bincount > 0);
-  // TMCQ / FTQ: whole 16 x 16 tiles (one threadgroup per tile row, a tile loop over any K / 16); the other codecs take
-  // whole 256-weight blocks.
-  CCV_NNC_MFA_PRECONDITION(ccv_nnc_mfa_tiled_rate(params.format) ?
-    (params.K % 16 == 0 && params.N % 16 == 0) : (params.K % 256 == 0 && params.N % 256 == 0));
+  CCV_NNC_MFA_PRECONDITION(ccv_nnc_mfa_rowwise_gemv_shape_supported(params.format, params.N, params.K));
   CCV_NNC_MFA_PRECONDITION(
     params.format == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS ||
     params.format == CCV_NNC_QX_8I_ROWWISE_IQ2_XS ||

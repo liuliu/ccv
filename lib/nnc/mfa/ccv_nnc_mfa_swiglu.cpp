@@ -154,7 +154,7 @@ void ccv_nnc_mfa_encode_int8_swiglu(
   CCV_NNC_MFA_PRECONDITION(num_tensors == 4);
   CCV_NNC_MFA_PRECONDITION(params.N > 0 && params.K > 0);
   CCV_NNC_MFA_PRECONDITION(params.format == 0 || params.format == CCV_NNC_QX_8I_ROWWISE_Q5_K || params.format == CCV_NNC_QX_8I_ROWWISE_Q6_K);
-  CCV_NNC_MFA_PRECONDITION(params.format == 0 ? (params.K % 4) == 0 : (params.K % 256) == 0 && (params.N % 256) == 0);
+  CCV_NNC_MFA_PRECONDITION(ccv_nnc_mfa_rowwise_gemv_shape_supported(params.format, params.N, params.K));
   CCV_NNC_MFA_PRECONDITION(params.M <= 6);
 
   Int8SwiGLUDescriptor descriptor;
@@ -221,11 +221,9 @@ void ccv_nnc_mfa_encode_scaled_swiglu(
     ++num_tensors;
   CCV_NNC_MFA_PRECONDITION(num_tensors == 4);
   CCV_NNC_MFA_PRECONDITION(params.M > 0 && params.N > 0 && params.K > 0);
-  // TMCQ / FTQ weights (16 x 16 tiles, N % 16 and K % 16, no modifier bits) are decoded to int8 rows below like every
-  // packed format, which take whole 256-weight blocks.
-  CCV_NNC_MFA_PRECONDITION(
-    params.format == 0 || (ccv_nnc_mfa_tiled_rate(params.format) ?
-      ((params.N % 16) == 0 && (params.K % 16) == 0) : ((params.N % 256) == 0 && (params.K % 256) == 0)));
+  // The expanded path decodes whole rows, including partial groups.
+  // Only the tiled formats require complete 16 x 16 tiles.
+  CCV_NNC_MFA_PRECONDITION(!ccv_nnc_mfa_tiled_rate(params.format) || (params.N % 16 == 0 && params.K % 16 == 0));
 
   if (!params.use_neural_accelerators) {
     CCV_NNC_MFA_PRECONDITION(

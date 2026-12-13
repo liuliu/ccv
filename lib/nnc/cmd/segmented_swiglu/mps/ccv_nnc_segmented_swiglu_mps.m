@@ -76,12 +76,7 @@ static int _ccv_nnc_segmented_swiglu_shared_forw(const float clamp, const float 
 		gate_rowwise && up_rowwise && ((gate_w->info.datatype & 0xff) << 12) == a->info.datatype;
 	if (!dense_weights && !rowwise_weights)
 		return CCV_NNC_EXEC_INVALID;
-	// TMCQ / FTQ is a 16 x 16 tile grid (K % 16, N % 16) without modifier bits, read as 32-bit words; the other packed codecs take whole 256-weight blocks.
-	const int rowwise_shape_supported = gate_format == 0 ?
-		(K % 4) == 0 : ccv_nnc_8i_rowwise_x_is_tiled((int)gate_format) ?
-		(K % 16) == 0 && (N % 16) == 0 && !(gate_format & ~CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK) && (gate_w->dataof % 4) == 0 && (up_w->dataof % 4) == 0 :
-		(K % 256) == 0 && (N % 256) == 0;
-	if (rowwise_weights && !rowwise_shape_supported)
+	if (rowwise_weights && !ccv_nnc_mfa_swiglu_weights_supported(gate_format, N, K, gate_w->dataof, up_w->dataof))
 		return CCV_NNC_EXEC_INVALID;
 
 	// A few rows, as a speculative verify runs, read the weights once in the GEMV-style kernel.
@@ -89,6 +84,7 @@ static int _ccv_nnc_segmented_swiglu_shared_forw(const float clamp, const float 
 	// Q5_K and Q6_K weights take it too: their matrix paths decode both whole weights first.
 	// It loads activations four elements at a time, so a view must start on that boundary.
 	if (rowwise_weights && (gate_format == 0 || gate_format == CCV_NNC_QX_8I_ROWWISE_Q5_K || gate_format == CCV_NNC_QX_8I_ROWWISE_Q6_K) && M <= 6 &&
+		ccv_nnc_mfa_rowwise_gemv_shape_supported(gate_format, N, K) &&
 		(a->dataof % (4 * CCV_GET_DATA_TYPE_SIZE(a->info.datatype))) == 0)
 	{
 		const ccv_nnc_mfa_int8_swiglu_params_t params = {
@@ -129,7 +125,7 @@ static int _ccv_nnc_segmented_swiglu_shared_forw(const float clamp, const float 
 		ccv_nnc_tensor_count(a->info) <= UINT32_MAX &&
 		ccv_nnc_tensor_count(gate_w->info) <= UINT32_MAX &&
 		ccv_nnc_tensor_count(output->info) <= UINT32_MAX;
-	if (rowwise_weights && (use_neural_accelerators || use_scaled_swiglu_without_neural_accelerators))
+	if (rowwise_weights && !(gate_format & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256) && (use_neural_accelerators || use_scaled_swiglu_without_neural_accelerators))
 	{
 		const ccv_nnc_mfa_scaled_swiglu_params_t params = {
 			.data_type = mtl_datatype,
@@ -330,10 +326,8 @@ static int _ccv_nnc_segmented_swiglu_routed_forw(const ccv_nnc_cmd_t cmd, ccv_nn
 	const int up_rowwise = up_subtype == CCV_NNC_QX_8I_ROWWISE || up_subtype == CCV_NNC_QX_8I_ROWWISE_X;
 	const uint32_t gate_format = gate_subtype == CCV_NNC_QX_8I_ROWWISE_X ? (uint32_t)gate_w->info.reserved : 0;
 	const uint32_t up_format = up_subtype == CCV_NNC_QX_8I_ROWWISE_X ? (uint32_t)up_w->info.reserved : 0;
-	// TMCQ / FTQ: a 16 x 16 tile grid without modifier bits, read as 32-bit words.
-	const int rowwise_shape_supported = gate_format == 0 ? (K % 4) == 0 : ccv_nnc_8i_rowwise_x_is_tiled((int)gate_format) ?
-		(K % 16) == 0 && (N % 16) == 0 && !(gate_format & ~CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK) && (gate_w->dataof % 4) == 0 && (up_w->dataof % 4) == 0 :
-		(K % 256) == 0 && (N % 256) == 0;
+	if (gate_rowwise && !ccv_nnc_mfa_swiglu_weights_supported(gate_format, N, K, gate_w->dataof, up_w->dataof))
+		return CCV_NNC_EXEC_INVALID;
 	const int ftq_weights = gate_subtype == CCV_NNC_QX_8I_ROWWISE_X && ccv_nnc_8i_rowwise_x_is_ftq((int)gate_format);
 	const uint64_t mtl_datatype = _ccv_nnc_segmented_swiglu_mtl_datatype(a->info.datatype);
 	ccv_nnc_mfa_context_t* const context = ccv_nnc_default_mfa_context();
@@ -354,7 +348,7 @@ static int _ccv_nnc_segmented_swiglu_routed_forw(const ccv_nnc_cmd_t cmd, ccv_nn
 		input_shape_supported && (!fused_packed_matrix_supported || input_rows == 1 || M <= (ftq_weights ? 64 : 36)) &&
 		(uint64_t)M <= (uint64_t)bincount * 3 &&
 		M > 0 && N > 0 && K > 0 && expert_count > 0 &&
-		gate_rowwise && up_rowwise && gate_format == up_format && rowwise_shape_supported &&
+		gate_rowwise && up_rowwise && gate_format == up_format && ccv_nnc_mfa_rowwise_gemv_shape_supported(gate_format, N, K) &&
 		gate_w->info.datatype == up_w->info.datatype &&
 		((gate_w->info.datatype & 0xff) << 12) == a->info.datatype &&
 		gate_w->info.dim[w_nd - 1] == (int)K &&
@@ -394,7 +388,7 @@ static int _ccv_nnc_segmented_swiglu_routed_forw(const ccv_nnc_cmd_t cmd, ccv_nn
 		shared_gate_w->info.datatype == (CCV_QX | CCV_NNC_QX_8I_ROWWISE | (CCV_32F >> 12)) ||
 		(shared_gate_w->info.datatype == (CCV_QX | CCV_NNC_QX_8I_ROWWISE_X | (CCV_32F >> 12)) &&
 		 (shared_format == CCV_NNC_QX_8I_ROWWISE_Q5_K || shared_format == CCV_NNC_QX_8I_ROWWISE_Q6_K) &&
-		 (shared_rows % 256) == 0 && (K % 256) == 0));
+		 ccv_nnc_mfa_rowwise_gemv_shape_supported(shared_format, shared_rows, K)));
 	const int routed_waits = (gate_resolved > 0 && gate_weight_view.readiness_value) || (up_resolved > 0 && up_weight_view.readiness_value);
 	const int fuse_shared = shared && packed_small_batch && !routed_waits &&
 		a->info.datatype == CCV_32F && shared_a->info.datatype == CCV_32F && shared_output->info.datatype == CCV_32F &&
@@ -546,15 +540,13 @@ static int _ccv_nnc_segmented_swiglu_routed_forw(const ccv_nnc_cmd_t cmd, ccv_nn
 		((gate_w->info.datatype & 0xff) << 12) == a->info.datatype;
 	if (!dense_weights && !rowwise_weights)
 		return CCV_NNC_EXEC_INVALID;
-	if (rowwise_weights && ccv_nnc_8i_rowwise_x_is_tiled((int)gate_format) && !rowwise_shape_supported)
-		return CCV_NNC_EXEC_INVALID;
 	const int use_segmented_scaled_swiglu_without_neural_accelerators =
-		!use_neural_accelerators && rowwise_shape_supported && a->info.datatype == CCV_32F &&
+		!use_neural_accelerators && a->info.datatype == CCV_32F &&
 		(N % 8) == 0 && (K % 8) == 0 &&
 		ccv_nnc_tensor_count(a->info) <= UINT32_MAX &&
 		ccv_nnc_tensor_count(gate_w->info) <= UINT32_MAX &&
 		ccv_nnc_tensor_count(output->info) <= UINT32_MAX;
-	if (rowwise_weights && (use_neural_accelerators || use_segmented_scaled_swiglu_without_neural_accelerators))
+	if (rowwise_weights && !(gate_format & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256) && (use_neural_accelerators || use_segmented_scaled_swiglu_without_neural_accelerators))
 	{
 		const ccv_nnc_mfa_segmented_scaled_swiglu_params_t params = {
 			.data_type = mtl_datatype,

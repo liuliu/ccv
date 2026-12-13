@@ -151,11 +151,9 @@ void ccv_nnc_mfa_encode_segmented_scaled_gemm(
   while (tensors[num_tensors] != nullptr)
     ++num_tensors;
   CCV_NNC_MFA_PRECONDITION((num_tensors == 5) || (num_tensors == 6));
-  // A fused packed format takes whole tile decoder blocks: TMCQ / FTQ N % 64 and K % 64 (register tiles), the others
-  // N % 256 and K % 256 (SegmentedScaledGEMMKernel::fusesPackedFormat).
   CCV_NNC_MFA_PRECONDITION(params.format == 0 ||
-    ((params.format & ~CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK) == 0 && params.use_neural_accelerators &&
-      !params.fused_bias && (ccv_nnc_mfa_tiled_rate(params.format) ? (params.N % 64 == 0 && params.K % 64 == 0) : (params.N % 256 == 0 && params.K % 256 == 0))));
+    (params.use_neural_accelerators && !params.fused_bias &&
+      SegmentedScaledGEMMKernel::supportsPackedShape(params.format, params.N, params.K)));
   if (!params.use_neural_accelerators) {
     CCV_NNC_MFA_PRECONDITION(params.data_type == MTL::DataTypeFloat && !params.fused_bias && num_tensors == 5);
     CCV_NNC_MFA_PRECONDITION((params.N % 8) == 0 && (params.K % 8) == 0);

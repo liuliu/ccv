@@ -486,8 +486,7 @@ static int _ccv_nnc_gemm_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint
 			is_scaled_gemv_rows &&
 			!is_transpose_a &&
 			is_transpose_w &&
-			(w_rows % 4) == 0 &&
-			(!w_8i_rowwise_x_format || (w_8i_rowwise_x_tiled ? ((w_rows % 16) == 0 && (w_cols % 16) == 0) : ((w_rows % 256) == 0 && (w_cols % 256) == 0))) &&
+			ccv_nnc_mfa_rowwise_gemv_shape_supported(w_8i_rowwise_x_format, w_cols, w_rows) &&
 			(!is_batched || is_interleaved_batched_scaled_gemv) &&
 			is_contiguous &&
 			is_same_dtype &&

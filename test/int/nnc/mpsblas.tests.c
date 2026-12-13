@@ -1768,10 +1768,11 @@ static float _mps_segmented_scaled_gemm_bias_value(const int expert, const int c
 // per-group multiplier, which is capped here so the decoded codes stay within INT8 as well.
 static void _mps_segmented_packed_weights(dsfmt_t* const dsfmt, const int format, const int datatype, const size_t count, const int k, uint8_t* const packed)
 {
-	const size_t group_size = ccv_nnc_8i_rowwise_x_group_size(format);
+	const size_t rows = count / k;
+	const size_t payload_bits = ccv_nnc_8i_rowwise_x_payload_bits(format, rows, k);
 	const size_t group_bits = ccv_nnc_8i_rowwise_x_group_bits(format);
 	// TMCQ starts with its pair table, here random bytes like the payload.
-	const size_t scale_offset = ccv_nnc_8i_rowwise_x_codebook_size(format) + (((count / group_size * group_bits + 7) / 8 + 127) & ~(size_t)127);
+	const size_t scale_offset = ccv_nnc_8i_rowwise_x_codebook_size(format) + (((payload_bits + 7) / 8 + 127) & ~(size_t)127);
 	int multiplier_bit = 0, multiplier_width = 0, multiplier_limit = 0;
 	switch (format)
 	{
@@ -1794,7 +1795,7 @@ static void _mps_segmented_packed_weights(dsfmt_t* const dsfmt, const int format
 	size_t i;
 	for (i = 0; i < scale_offset; i++)
 		packed[i] = dsfmt_genrand_uint32(dsfmt) & 255;
-	for (i = 0; multiplier_width > 0 && i < count / group_size; i++)
+	for (i = 0; multiplier_width > 0 && i < payload_bits / group_bits; i++)
 	{
 		// The field stores m - 1.
 		const uint32_t field = dsfmt_genrand_uint32(dsfmt) % multiplier_limit;
@@ -1803,7 +1804,6 @@ static void _mps_segmented_packed_weights(dsfmt_t* const dsfmt, const int format
 		for (j = 0; j < multiplier_width; j++)
 			packed[(bit + j) / 8] = (packed[(bit + j) / 8] & ~(1 << ((bit + j) % 8))) | (((field >> j) & 1) << ((bit + j) % 8));
 	}
-	const size_t rows = count / k;
 	float* const scales = (float*)ccmalloc(sizeof(float) * rows);
 	// Codes reach 127, so weights stay within +-0.062. Outputs below one are compared by absolute
 	// error, and the FP16 and BF16 references round every weight and activation, so keep them small.
@@ -2073,7 +2073,7 @@ static int _mps_segmented_scaled_gemm_validate_format_shape_experts_dims(const i
 	ccv_nnc_tensor_t* const hbias_ref = use_bias ? ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, expert_count, n_dim), 0) : 0;
 	ccv_nnc_tensor_t* const bt = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, total_m, n_dim), 0);
 	const int uses_gemv = total_m == bincount && total_m > 0 &&
-		(!format || (ccv_nnc_8i_rowwise_x_is_tmcq(format) ? ((n_dim % 16) == 0 && (k_dim % 16) == 0) : ((n_dim % 256) == 0 && (k_dim % 256) == 0)));
+		ccv_nnc_mfa_rowwise_gemv_shape_supported(format, n_dim, k_dim);
 	if (uses_gemv || (force_fallback && !(datatype == CCV_32F && !use_bias)))
 		_mps_forward_scaled_gemm_to_float(datatype, ha->data.u8, total_m * k_dim, a_ref);
 	else {
@@ -3131,6 +3131,66 @@ TEST_CASE("mps segmented int8 gemv with row-wise 8i weight, bias, and direct rou
 	REQUIRE_EQ(_mps_segmented_scaled_gemm_validate_format_shape_experts_dims(
 		CCV_16F, 1, 1, 0, 8, 11, 8, 0, 129, 256, &max_abs, &max_rel), 0, "row-wise 8i segmented Int8 GEMV validation should run");
 	REQUIRE(max_rel < 3e-3, "row-wise 8i segmented Int8 GEMV should match the dense-A reference, max_abs=%g max_rel=%g", max_abs, max_rel);
+}
+
+TEST_CASE("mps packed rowwise alignment for FP4 GEMV and segmented GEMV")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_GEMM_FORWARD, CCV_NNC_BACKEND_MPS));
+	const int formats[] = { CCV_NNC_QX_8I_ROWWISE_NVFP4, CCV_NNC_QX_8I_ROWWISE_MXFP4 };
+	// Include partial groups, odd row counts, non-byte-aligned expert starts and an unpadded FFN.
+	const int dims[][2] = { { 13, 4 }, { 37, 36 }, { 35, 80 }, { 65, 96 }, { 128, 1152 }, { 1152, 128 } };
+	int f, d;
+	for (f = 0; f < sizeof(formats) / sizeof(formats[0]); f++)
+		for (d = 0; d < sizeof(dims) / sizeof(dims[0]); d++)
+		{
+			const int n = dims[d][0], k = dims[d][1];
+			REQUIRE(ccv_nnc_mfa_rowwise_gemv_shape_supported(formats[f], n, k), "FP4 GEMV supports N=%d K=%d", n, k);
+			REQUIRE(!ccv_nnc_mfa_rowwise_gemv_shape_supported(formats[f], n, k + 1), "vector loads need four activations");
+			double max_abs = 0, max_rel = 0;
+			REQUIRE_EQ(_mps_forward_scaled_gemm_compare_dense_format(CCV_32F, 1, d % 3 + 1, n, k, formats[f], &max_abs, &max_rel), 0, "run packed GEMV");
+			REQUIRE(max_abs < 1e-4 || max_rel < 1e-4, "GEMV format=%d N=%d K=%d abs=%g rel=%g", formats[f], n, k, max_abs, max_rel);
+			max_abs = max_rel = 0;
+			REQUIRE_EQ(_mps_segmented_scaled_gemm_validate_format_shape_experts_dims(
+				CCV_32F, 0, 1, formats[f], 2, 3, 2, 1, n, k, &max_abs, &max_rel), 0, "run segmented GEMV with guard rows");
+			REQUIRE(max_abs < 1e-4 || max_rel < 1e-4, "segmented GEMV format=%d N=%d K=%d abs=%g rel=%g", formats[f], n, k, max_abs, max_rel);
+		}
+}
+
+TEST_CASE("mps packed rowwise alignment uses whole decode units and complete prefill tiles")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_GEMM_FORWARD, CCV_NNC_BACKEND_MPS));
+	int f;
+	for (f = 0; f < sizeof(_mps_group_codecs) / sizeof(_mps_group_codecs[0]); f++)
+	{
+		const int format = _mps_group_codecs[f];
+		const int unit = format == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS || format == CCV_NNC_QX_8I_ROWWISE_IQ1_S || format == CCV_NNC_QX_8I_ROWWISE_IQ1_M ? 32 : 16;
+		const int tile = format == CCV_NNC_QX_8I_ROWWISE_Q2_K || format == CCV_NNC_QX_8I_ROWWISE_Q4_K ||
+			format == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS || format == CCV_NNC_QX_8I_ROWWISE_IQ3_XXS ? 64 : 128;
+		// Q5_K / Q6_K also have a vector kernel for four to eight rows.
+		const int max_rows = format == CCV_NNC_QX_8I_ROWWISE_Q5_K || format == CCV_NNC_QX_8I_ROWWISE_Q6_K ? 8 : 3;
+		for (int m = 1; m <= max_rows; m++)
+		{
+			const int datatype = m % 2 ? CCV_16F : CCV_32F;
+			const double tolerance = datatype == CCV_32F && m <= 3 ? 1e-4 : 5e-3;
+			double max_abs = 0, max_rel = 0;
+			REQUIRE_EQ(_mps_forward_scaled_gemm_compare_dense_format(datatype, m != 2, m, 36, unit * 3, format, &max_abs, &max_rel), 0, "run ordinary GEMV with three decode units");
+			REQUIRE(max_abs < tolerance || max_rel < tolerance, "GEMV format=%d M=%d abs=%g rel=%g", format, m, max_abs, max_rel);
+		}
+		double max_abs = 0, max_rel = 0;
+		REQUIRE_EQ(_mps_segmented_scaled_gemm_validate_format_shape_experts_dims(
+			CCV_32F, 0, 1, format, 2, 3, 2, 1, 36, unit * 3, &max_abs, &max_rel), 0, "run three decode units");
+		REQUIRE(max_abs < 1e-4 || max_rel < 1e-4, "segmented GEMV format=%d abs=%g rel=%g", format, max_abs, max_rel);
+		REQUIRE(ccv_nnc_mfa_segmented_scaled_gemm_fuses_packed_format(format, 9, 2, tile, tile), "one complete tile fits format %d", format);
+		REQUIRE(!ccv_nnc_mfa_segmented_scaled_gemm_fuses_packed_format(format, 9, 2, tile / 2, tile), "reject an incomplete output tile");
+		REQUIRE(!ccv_nnc_mfa_segmented_scaled_gemm_fuses_packed_format(format, 9, 2, tile, tile / 2), "reject an incomplete input tile");
+		for (int tiles = 1; tiles <= 3; tiles += 2)
+		{
+			max_abs = max_rel = 0;
+			REQUIRE_EQ(_mps_segmented_scaled_gemm_validate_format_shape_experts_dims(
+				CCV_32F, 0, 0, format, 9, 3, 2, 1, tiles * tile, tiles * tile, &max_abs, &max_rel), 0, "run complete prefill tiles");
+			REQUIRE(max_rel < 3e-3, "prefill format=%d tiles=%d abs=%g rel=%g", format, tiles, max_abs, max_rel);
+		}
+	}
 }
 
 TEST_CASE("mps segmented int8 gemv with packed row-wise 8i-x weights")

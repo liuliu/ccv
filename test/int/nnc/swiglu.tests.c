@@ -355,20 +355,21 @@ TEST_CASE("MPS SwiGLU reads rowwise int8 weights once for a few rows")
 		_swiglu_mps_rowwise_case(rows[i], CMD_SWIGLU_FORWARD(10), "few-row rowwise int8 SwiGLU should match its dequantized CPU reference", __case_result__);
 }
 
-static void _swiglu_mps_packed_case(const int format, const int datatype, const int rows, const ccv_nnc_cmd_t swiglu, const int activation_offset, int* const __case_result__)
+static void _swiglu_mps_packed_case(const int format, const int datatype, const int rows, const int n, const int k, const ccv_nnc_cmd_t swiglu, const int activation_offset, int* const __case_result__)
 {
-	// Q8_0 (format 0), Q5_K or Q6_K weights over a few rows, as the shared expert of a speculative
-	// verify runs. The reference takes the dequantized weights and the activations in FP32. A
-	// nonzero activation_offset reads the activations through a view that many elements into its
-	// buffer.
-	const int n = 512;
-	const int k = 768;
+	// Compare against dequantized weights and activations in FP32. A nonzero
+	// activation_offset reads the activations through a view into a larger buffer.
 	const size_t activation_count = (size_t)rows * k;
 	const size_t weight_count = (size_t)n * k;
 	ccv_nnc_tensor_t* const ha_f32 = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, rows, k), 0);
 	ccv_nnc_tensor_t* const hgate_f32 = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, n, k), 0);
 	ccv_nnc_tensor_t* const hup_f32 = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, n, k), 0);
 	_swiglu_fill(ha_f32->data.f32, activation_count, 17, 101, 1.0f / 64);
+	// For the unpadded cases use an activation scale of exactly 1/64 so the vector,
+	// int8 matrix and FP fallback paths share the same CPU reference.
+	if (n % 256 || k % 256)
+		for (int r = 0; r < rows; r++)
+			ha_f32->data.f32[(r + 1) * k - 1] = 127.0f / 64;
 	_swiglu_fill(hgate_f32->data.f32, weight_count, 29, 113, 1.0f / 1024);
 	_swiglu_fill(hup_f32->data.f32, weight_count, 37, 127, 1.0f / 1024);
 	ccv_nnc_tensor_param_t a_params = ha_f32->info;
@@ -453,11 +454,10 @@ static void _swiglu_mps_packed_case(const int format, const int datatype, const 
 	}
 	const double relative_l2 = sqrt(difference_norm / ccv_max(expected_norm, 1e-20));
 	REQUIRE(expected_norm > 1e-6, "format=%d rows=%d reference should not be zero", format, rows);
-	// An offset view takes a matrix path, which can quantize the activations to int8: about 2.8e-2
-	// here on M5 Max. A misread lands near 1.3.
+	// Offset views take a matrix path which can round the input to int8.
 	const double tolerance = activation_offset > 0 ? 5e-2 : datatype == CCV_32F ? 1e-5 : 2e-3;
 	REQUIRE(relative_l2 < tolerance,
-		"format=%d datatype=%d rows=%d clamp=%g soft caps=%g, %g activation_offset=%d SwiGLU should match its dequantized CPU reference (relative L2 %.8g)", format, datatype, rows, swiglu.info.swiglu.clamp, swiglu.info.swiglu.gate_soft_cap, swiglu.info.swiglu.up_soft_cap, activation_offset, relative_l2);
+		"format=%d datatype=%d rows=%d N=%d K=%d clamp=%g soft caps=%g, %g activation_offset=%d SwiGLU should match its dequantized CPU reference (relative L2 %.8g)", format, datatype, rows, n, k, swiglu.info.swiglu.clamp, swiglu.info.swiglu.gate_soft_cap, swiglu.info.swiglu.up_soft_cap, activation_offset, relative_l2);
 	ccv_nnc_tensor_free(actual);
 	ccv_nnc_tensor_free(hb);
 	ccv_nnc_tensor_free(output);
@@ -479,6 +479,18 @@ static void _swiglu_mps_packed_case(const int format, const int datatype, const 
 	ccv_nnc_tensor_free(ha_f32);
 }
 
+TEST_CASE("MPS SwiGLU accepts unpadded rowwise weights and partial groups")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SWIGLU_FORWARD, CCV_NNC_BACKEND_MPS));
+	const ccv_nnc_cmd_t swiglu = CMD_SWIGLU_FORWARD(0.5);
+	_swiglu_mps_packed_case(CCV_NNC_QX_8I_ROWWISE_NVFP4, CCV_16F, 1, 128, 1152, swiglu, 0, __case_result__);
+	_swiglu_mps_packed_case(CCV_NNC_QX_8I_ROWWISE_MXFP4, CCV_32F, 7, 1152, 128, swiglu, 0, __case_result__);
+	_swiglu_mps_packed_case(CCV_NNC_QX_8I_ROWWISE_Q5_K, CCV_32F, 2, 36, 80, swiglu, 0, __case_result__);
+	_swiglu_mps_packed_case(CCV_NNC_QX_8I_ROWWISE_Q6_K, CCV_16F, 3, 37, 83, swiglu, 0, __case_result__);
+	_swiglu_mps_packed_case(CCV_NNC_QX_8I_ROWWISE_MXFP4 | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256, CCV_16F, 3, 64, 256, swiglu, 0, __case_result__);
+	_swiglu_mps_packed_case(0, CCV_32F, 1, 37, 83, swiglu, 0, __case_result__);
+}
+
 TEST_CASE("MPS SwiGLU reads Q5_K and Q6_K weights once for up to 6 rows")
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SWIGLU_FORWARD, CCV_NNC_BACKEND_MPS));
@@ -488,7 +500,7 @@ TEST_CASE("MPS SwiGLU reads Q5_K and Q6_K weights once for up to 6 rows")
 	for (f = 0; f < 2; f++)
 		for (d = 0; d < 2; d++)
 			for (rows = 1; rows <= 6; rows++)
-				_swiglu_mps_packed_case(formats[f], datatypes[d], rows, CMD_SWIGLU_FORWARD(rows == 3 ? 0 : 0.5), 0, __case_result__);
+				_swiglu_mps_packed_case(formats[f], datatypes[d], rows, 512, 768, CMD_SWIGLU_FORWARD(rows == 3 ? 0 : 0.5), 0, __case_result__);
 }
 
 TEST_CASE("MPS SwiGLU leaves activation views off the vector boundary to the matrix paths")
@@ -502,7 +514,7 @@ TEST_CASE("MPS SwiGLU leaves activation views off the vector boundary to the mat
 	for (f = 0; f < 3; f++)
 		for (d = 0; d < 2; d++)
 			for (rows = 1; rows <= 4; rows += 3)
-				_swiglu_mps_packed_case(formats[f], datatypes[d], rows, CMD_SWIGLU_FORWARD(0.5), 1, __case_result__);
+				_swiglu_mps_packed_case(formats[f], datatypes[d], rows, 512, 768, CMD_SWIGLU_FORWARD(0.5), 1, __case_result__);
 }
 
 TEST_CASE("MPS SwiGLU soft caps rowwise int8 and packed weights")
@@ -514,8 +526,8 @@ TEST_CASE("MPS SwiGLU soft caps rowwise int8 and packed weights")
 	_swiglu_mps_rowwise_case(1, CMD_SWIGLU_SOFT_CAP_FORWARD(0, 0.15), "rowwise int8 decode SwiGLU with an up soft cap should match its dequantized CPU reference", __case_result__);
 	_swiglu_mps_rowwise_case(6, swiglu, "few-row rowwise int8 SwiGLU with soft caps should match its dequantized CPU reference", __case_result__);
 	_swiglu_mps_rowwise_case(17, swiglu, "rowwise int8 prefill SwiGLU with soft caps should match its dequantized CPU reference", __case_result__);
-	_swiglu_mps_packed_case(CCV_NNC_QX_8I_ROWWISE_Q5_K, CCV_16F, 1, swiglu, 0, __case_result__);
-	_swiglu_mps_packed_case(CCV_NNC_QX_8I_ROWWISE_Q6_K, CCV_32F, 6, swiglu, 0, __case_result__);
+	_swiglu_mps_packed_case(CCV_NNC_QX_8I_ROWWISE_Q5_K, CCV_16F, 1, 512, 768, swiglu, 0, __case_result__);
+	_swiglu_mps_packed_case(CCV_NNC_QX_8I_ROWWISE_Q6_K, CCV_32F, 6, 512, 768, swiglu, 0, __case_result__);
 }
 
 TEST_CASE("MPS SwiGLU quantizes activation once for rowwise int8 prefill")

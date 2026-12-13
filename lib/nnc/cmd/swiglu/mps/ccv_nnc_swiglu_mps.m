@@ -80,12 +80,7 @@ static int _ccv_nnc_swiglu_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hi
 		gate_rowwise && up_rowwise && ((gate_w->info.datatype & 0xff) << 12) == a->info.datatype;
 	if (!dense_weights && !rowwise_weights)
 		return CCV_NNC_EXEC_INVALID;
-	// TMCQ / FTQ is a 16 x 16 tile grid (K % 16, N % 16) without modifier bits, read as 32-bit words; the other packed codecs take whole 256-weight blocks.
-	const int rowwise_shape_supported = gate_format == 0 ?
-		(K % 4) == 0 : ccv_nnc_8i_rowwise_x_is_tiled((int)gate_format) ?
-		(K % 16) == 0 && (N % 16) == 0 && !(gate_format & ~CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK) && (gate_w->dataof % 4) == 0 && (up_w->dataof % 4) == 0 :
-		(K % 256) == 0 && (N % 256) == 0;
-	if (rowwise_weights && !rowwise_shape_supported)
+	if (rowwise_weights && !ccv_nnc_mfa_swiglu_weights_supported(gate_format, N, K, gate_w->dataof, up_w->dataof))
 		return CCV_NNC_EXEC_INVALID;
 
 	@autoreleasepool {
@@ -94,6 +89,7 @@ static int _ccv_nnc_swiglu_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hi
 		// Q5_K and Q6_K weights take it too: their matrix paths decode both whole weights first.
 		// It loads activations four elements at a time, so a view must start on that boundary.
 		if (rowwise_weights && (gate_format == 0 || gate_format == CCV_NNC_QX_8I_ROWWISE_Q5_K || gate_format == CCV_NNC_QX_8I_ROWWISE_Q6_K) && M <= 6 &&
+			ccv_nnc_mfa_rowwise_gemv_shape_supported(gate_format, N, K) &&
 			(a->dataof % (4 * CCV_GET_DATA_TYPE_SIZE(a->info.datatype))) == 0)
 		{
 			const ccv_nnc_mfa_int8_swiglu_params_t params = {
@@ -134,7 +130,7 @@ static int _ccv_nnc_swiglu_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hi
 			ccv_nnc_tensor_count(a->info) <= UINT32_MAX &&
 			ccv_nnc_tensor_count(gate_w->info) <= UINT32_MAX &&
 			ccv_nnc_tensor_count(output->info) <= UINT32_MAX;
-		if (rowwise_weights && (use_neural_accelerators || use_scaled_swiglu_without_neural_accelerators))
+		if (rowwise_weights && !(gate_format & CCV_NNC_QX_8I_ROWWISE_HADAMARD_256) && (use_neural_accelerators || use_scaled_swiglu_without_neural_accelerators))
 		{
 			const ccv_nnc_mfa_scaled_swiglu_params_t params = {
 				.data_type = mtl_datatype,
