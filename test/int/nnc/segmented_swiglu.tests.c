@@ -531,18 +531,20 @@ TEST_CASE("MPS segmented SwiGLU fuses IQ2_XS, IQ3_XXS, and Q2_K decode")
 	_segmented_swiglu_mps_rowwise_case(CCV_NNC_QX_8I_ROWWISE_Q2_K, 0, 0, CMD_SEGMENTED_SWIGLU_FORWARD(10), "Q2_K decode", __case_result__);
 }
 
-TEST_CASE("MPS segmented SwiGLU supports NVFP4 decode")
+TEST_CASE("MPS segmented SwiGLU fuses NVFP4 decode")
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_SWIGLU_FORWARD, CCV_NNC_BACKEND_MPS));
 	_segmented_swiglu_mps_rowwise_case(CCV_NNC_QX_8I_ROWWISE_NVFP4, 0, 0, CMD_SEGMENTED_SWIGLU_FORWARD(10), "NVFP4 decode", __case_result__);
 	_segmented_swiglu_mps_rowwise_case(CCV_NNC_QX_8I_ROWWISE_NVFP4, 1, 0, CMD_SEGMENTED_SWIGLU_FORWARD(0), "broadcast NVFP4 decode without clamp", __case_result__);
+	_segmented_swiglu_mps_rowwise_shape_case(CCV_NNC_QX_8I_ROWWISE_NVFP4, 37, 84, 0, 0, CMD_SEGMENTED_SWIGLU_SOFT_CAP_FORWARD(4, 25), "NVFP4 decode with partial groups and soft caps", __case_result__);
 }
 
-TEST_CASE("MPS segmented SwiGLU supports MXFP4 decode")
+TEST_CASE("MPS segmented SwiGLU fuses MXFP4 decode")
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_SWIGLU_FORWARD, CCV_NNC_BACKEND_MPS));
 	_segmented_swiglu_mps_rowwise_case(CCV_NNC_QX_8I_ROWWISE_MXFP4, 0, 0, CMD_SEGMENTED_SWIGLU_FORWARD(10), "MXFP4 decode", __case_result__);
 	_segmented_swiglu_mps_rowwise_case(CCV_NNC_QX_8I_ROWWISE_MXFP4, 1, 0, CMD_SEGMENTED_SWIGLU_FORWARD(0), "broadcast MXFP4 decode without clamp", __case_result__);
+	_segmented_swiglu_mps_rowwise_shape_case(CCV_NNC_QX_8I_ROWWISE_MXFP4, 37, 84, 0, 0, CMD_SEGMENTED_SWIGLU_SOFT_CAP_FORWARD(4, 25), "MXFP4 decode with partial groups and soft caps", __case_result__);
 }
 
 TEST_CASE("MPS segmented SwiGLU fuses Q4_K decode")
@@ -963,6 +965,7 @@ static void _segmented_swiglu_small_batches_case(const ccv_nnc_cmd_t swiglu, int
 		CCV_NNC_QX_8I_ROWWISE_Q5_K, CCV_NNC_QX_8I_ROWWISE_Q6_K,
 		CCV_NNC_QX_8I_ROWWISE_IQ2_S, CCV_NNC_QX_8I_ROWWISE_IQ3_S,
 		CCV_NNC_QX_8I_ROWWISE_IQ1_S, CCV_NNC_QX_8I_ROWWISE_IQ1_M,
+		CCV_NNC_QX_8I_ROWWISE_NVFP4, CCV_NNC_QX_8I_ROWWISE_MXFP4,
 	};
 	const int row_counts[] = { 3, 8, 17, 18, 19 };
 	const int segments = 6, experts = 8, n = 256, k = 256;
@@ -2076,6 +2079,7 @@ TEST_CASE("MPS segmented SwiGLU evaluates a shared expert in the packed decode d
 	const int formats[] = {
 		CCV_NNC_QX_8I_ROWWISE_IQ2_XXS, CCV_NNC_QX_8I_ROWWISE_IQ2_XS, CCV_NNC_QX_8I_ROWWISE_IQ3_XXS,
 		CCV_NNC_QX_8I_ROWWISE_Q2_K, CCV_NNC_QX_8I_ROWWISE_Q4_K, CCV_NNC_QX_8I_ROWWISE_IQ1_S, CCV_NNC_QX_8I_ROWWISE_IQ1_M,
+		CCV_NNC_QX_8I_ROWWISE_NVFP4, CCV_NNC_QX_8I_ROWWISE_MXFP4,
 		CCV_NNC_QX_8I_ROWWISE_TMCQ_N16, CCV_NNC_QX_8I_ROWWISE_TMCQ_N22, CCV_NNC_QX_8I_ROWWISE_TMCQ_N32,
 	};
 	int i;

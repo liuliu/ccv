@@ -261,13 +261,46 @@ MTL::Size Dequantize8iRowwiseXKernel::gridSize(uint32_t dispatchItems) const noe
 
 std::string Dequantize8iRowwiseXKernel::createFP4UnitSource(const uint32_t format) noexcept
 {
-	return createDecodeGroupSource(format) + R"(
+	// A byte selects two signed E2M1 values, doubled to match the rowwise integer decoder.
+	// Keep the table independent of the group scale so both GEMVs need only 1 KiB.
+	constexpr int levels[] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+	std::string shader = "constant half2 fp4_pairs[256] = {";
+	for (int i = 0; i < 256; ++i)
+	{
+		if (i % 8 == 0)
+			shader += "\n  ";
+		shader += "half2(" + std::to_string(levels[i & 15]) + "," + std::to_string(levels[i >> 4]) + "),";
+	}
+	shader += R"(
+};
+
 inline void fp4_unit_values(device const uchar* source, ulong group, thread float4* w)
 {
-  int q8[32];
-  decode_group(source, group, q8);
-  for (uint i = 0; i < group_size / 4; ++i)
-    w[i] = float4(int4(q8[i * 4], q8[i * 4 + 1], q8[i * 4 + 2], q8[i * 4 + 3]));
+)";
+	if (format == CCV_NNC_QX_8I_ROWWISE_MXFP4)
+		shader += R"(
+  // A 130-bit group can start at bit 0, 2, 4 or 6, even in the first row of an expert.
+  device const uchar* p = source + group * 16ul + (group >> 2);
+  const uint shift = uint(group & 3ul) * 2u;
+  const half scale = half(1u << ((p[16] >> shift) & 3u));
+  for (uint i = 0; i < 8; ++i) {
+    const uint bits = (uint(p[2*i]) | (uint(p[2*i+1]) << 8) | (uint(p[2*i+2]) << 16)) >> shift;
+    const half4 x = half4(fp4_pairs[bits & 255u], fp4_pairs[(bits >> 8) & 255u]);
+    w[i] = float4(x * scale);
+  }
+)";
+	else
+		shader += R"(
+  device const uchar* p = source + group * 9ul;
+  const half scale = half(p[8]) * 0.0625h;
+  for (uint i = 0; i < 4; ++i) {
+    const half4 x = half4(fp4_pairs[p[2*i]], fp4_pairs[p[2*i+1]]);
+    // Below saturation, abs(x) * m + 8 fits exactly in half. Round magnitude before sign.
+    const half4 v = min(half4(127), floor(fabs(x) * scale + 0.5h));
+    w[i] = float4(copysign(v, x));
+  }
+)";
+	return shader + R"(
 }
 
 inline float fp4_dot(thread const float4* w, device const real4* y, uint base)

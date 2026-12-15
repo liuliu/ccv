@@ -374,6 +374,8 @@ static int _ccv_nnc_segmented_swiglu_routed_forw(const ccv_nnc_cmd_t cmd, ccv_nn
 		 gate_format == CCV_NNC_QX_8I_ROWWISE_Q4_K ||
 		 gate_format == CCV_NNC_QX_8I_ROWWISE_IQ1_S ||
 		 gate_format == CCV_NNC_QX_8I_ROWWISE_IQ1_M ||
+		 gate_format == CCV_NNC_QX_8I_ROWWISE_NVFP4 ||
+		 gate_format == CCV_NNC_QX_8I_ROWWISE_MXFP4 ||
 		 ccv_nnc_8i_rowwise_x_is_tiled((int)gate_format));
 	// A one-row shared expert with int8 rowwise (Q8_0, Q5_K or Q6_K) weights over the same FP32
 	// input width joins the packed decode dispatch when the routed weights are resident.

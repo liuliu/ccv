@@ -58,6 +58,8 @@ void ccv_nnc_mfa_encode_segmented_int8_swiglu(
     params.format == CCV_NNC_QX_8I_ROWWISE_Q4_K ||
     params.format == CCV_NNC_QX_8I_ROWWISE_IQ1_S ||
     params.format == CCV_NNC_QX_8I_ROWWISE_IQ1_M ||
+    params.format == CCV_NNC_QX_8I_ROWWISE_NVFP4 ||
+    params.format == CCV_NNC_QX_8I_ROWWISE_MXFP4 ||
     ccv_nnc_mfa_tiled_rate(params.format) != 0);
 
   // TMCQ / FTQ tiles are read as 32-bit words.

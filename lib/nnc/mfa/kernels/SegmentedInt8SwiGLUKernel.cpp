@@ -1,4 +1,5 @@
 #include "SegmentedInt8SwiGLUKernel.hpp"
+#include "Dequantize8iRowwiseXKernel.hpp"
 #include "../ccv_nnc_mfa.hpp"
 #include "../../ccv_nnc_8i_rowwise_packed_grids.inc"
 
@@ -979,7 +980,7 @@ inline float stable_sigmoid(const float value)
   return shader;
 }
 
-static std::string buildIQ1Shader(
+static std::string buildIQ1FP4Shader(
   const SegmentedInt8SwiGLUKernelDescriptor& descriptor)
 {
   std::string shader;
@@ -1009,7 +1010,12 @@ constant ulong weight_expert_stride [[function_constant(7)]];
 #include <metal_stdlib>
 using namespace metal;
 )";
-  appendIQ1Decoder(shader, descriptor.format);
+  const bool fp4 = descriptor.format == CCV_NNC_QX_8I_ROWWISE_NVFP4 ||
+    descriptor.format == CCV_NNC_QX_8I_ROWWISE_MXFP4;
+  if (fp4)
+    shader += Dequantize8iRowwiseXKernel::createFP4UnitSource(descriptor.format);
+  else
+    appendIQ1Decoder(shader, descriptor.format);
   shader += R"(
 
 inline float stable_sigmoid(const float value)
@@ -1079,6 +1085,23 @@ inline float stable_sigmoid(const float value)
 
   float gate_sum0 = 0;
   float up_sum0 = 0;
+)";
+  if (fp4) {
+    shader += R"(
+  if (row_base >= nrows)
+    return;
+  const ulong start = ((ulong)expert * nrows + row_base) * groups_per_row;
+  for (uint g = lane; g < groups_per_row; g += 32u) {
+    const uint base = g * (group_size / 4);
+    float4 w[8];
+    fp4_unit_values(gate_weights, start + g, w);
+    gate_sum0 += fp4_dot(w, activation4, base);
+    fp4_unit_values(up_weights, start + g, w);
+    up_sum0 += fp4_dot(w, activation4, base);
+  }
+)";
+  } else {
+    shader += R"(
   // Each lane decodes 32 weights per step: one IQ1_S group or two IQ1_M groups.
   const uint units_per_row = ncols >> 5;
   const ulong row_bit = (ulong)row_base * units_per_row * unit_bits;
@@ -1095,7 +1118,9 @@ inline float stable_sigmoid(const float value)
     activation_base += 256u;
     bit_offset += 32u * unit_bits;
   }
-
+)";
+  }
+  shader += R"(
   const float gate_row_sum0 = simd_sum(gate_sum0);
   const float up_row_sum0 = simd_sum(up_sum0);
   if (lane == 0) {
@@ -1909,8 +1934,10 @@ SegmentedInt8SwiGLUKernel::SegmentedInt8SwiGLUKernel(
     return;
   }
   if (descriptor.format == CCV_NNC_QX_8I_ROWWISE_IQ1_S ||
-      descriptor.format == CCV_NNC_QX_8I_ROWWISE_IQ1_M) {
-    source = buildIQ1Shader(descriptor);
+      descriptor.format == CCV_NNC_QX_8I_ROWWISE_IQ1_M ||
+      descriptor.format == CCV_NNC_QX_8I_ROWWISE_NVFP4 ||
+      descriptor.format == CCV_NNC_QX_8I_ROWWISE_MXFP4) {
+    source = buildIQ1FP4Shader(descriptor);
     auto string = NS::String::string(source.c_str(), NS::UTF8StringEncoding);
     NS::Error* error = nil;
     library = NS::TransferPtr(device->newLibrary(string, nil, &error));

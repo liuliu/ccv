@@ -3133,6 +3133,60 @@ TEST_CASE("mps segmented int8 gemv with row-wise 8i weight, bias, and direct rou
 	REQUIRE(max_rel < 3e-3, "row-wise 8i segmented Int8 GEMV should match the dense-A reference, max_abs=%g max_rel=%g", max_abs, max_rel);
 }
 
+TEST_CASE("mps FP4 GEMV matches every packed pair and scale exactly")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_GEMM_FORWARD, CCV_NNC_BACKEND_MPS));
+	const int formats[] = { CCV_NNC_QX_8I_ROWWISE_NVFP4, CCV_NNC_QX_8I_ROWWISE_MXFP4 };
+	int f, i;
+	for (f = 0; f < 2; f++)
+	{
+		const int format = formats[f];
+		const int k = ccv_nnc_8i_rowwise_x_group_size(format);
+		const int bits = ccv_nnc_8i_rowwise_x_group_bits(format);
+		// Cover every MXFP4 pair and exponent at all four possible starting bits.
+		const int alignments = format == CCV_NNC_QX_8I_ROWWISE_MXFP4 ? 4 : 1;
+		const int n = alignments * 256 * (1 << (bits - 4 * k));
+		ccv_nnc_tensor_t* const hw = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(CPU_TENSOR_NHWC(32F, n, k), format), 0);
+		ccv_nnc_tensor_t* const hd = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, n, k), 0);
+		ccv_nnc_tensor_t* const ha = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, 1, k), 0);
+		ccv_nnc_tensor_t* const hb = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, 1, n), 0);
+		ccv_nnc_tensor_t* const w = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(GPU_TENSOR_NHWC(000, 32F, n, k), format), 0);
+		ccv_nnc_tensor_t* const a = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32F, 1, k), 0);
+		ccv_nnc_tensor_t* const b = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32F, 1, n), 0);
+		const size_t size = ccv_nnc_tensor_data_size_without_padding(hw->info);
+		memset(hw->data.u8, 0, size);
+		float* const scales = (float*)(hw->data.u8 + size - n * sizeof(float));
+		for (i = 0; i < n; ++i)
+		{
+			const int pair = (i / alignments) & 255;
+			const int scale = (i / alignments) >> 8;
+			const int shift = (i * bits) & 7;
+			uint8_t* const p = hw->data.u8 + (i * bits) / 8;
+			p[0] |= pair << shift;
+			p[1] = pair >> (8 - shift);
+			p[k / 2] |= scale << shift;
+			scales[i] = 1;
+		}
+		ccv_nnc_dequantize_8i_rowwise_x(hw->data.u8, CCV_32F, CCV_TENSOR_CPU_MEMORY, size, k, format, hd->data.u8, n * k);
+		// The two signed INT8 values fit without overlap in one exact FP32 result.
+		ccv_nnc_tensor_zero(ha);
+		ha->data.f32[0] = 1;
+		ha->data.f32[1] = 256;
+		ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(ha, hw), TENSOR_LIST(a, w), 0);
+		REQUIRE_EQ(ccv_nnc_cmd_exec(CMD_GEMM_FORWARD(NO_TRANSPOSE, TRANSPOSE(0, 1)), ccv_nnc_no_hint, 0, TENSOR_LIST(a, w), TENSOR_LIST(b), 0), CCV_NNC_EXEC_SUCCESS, "FP4 GEMV succeeds");
+		ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(b), TENSOR_LIST(hb), 0);
+		for (i = 0; i < n; ++i)
+			REQUIRE_EQ(hb->data.f32[i], hd->data.f32[i * k] + 256 * hd->data.f32[i * k + 1], "FP4 format=%d row=%d", format, i);
+		ccv_nnc_tensor_free(b);
+		ccv_nnc_tensor_free(a);
+		ccv_nnc_tensor_free(w);
+		ccv_nnc_tensor_free(hb);
+		ccv_nnc_tensor_free(ha);
+		ccv_nnc_tensor_free(hd);
+		ccv_nnc_tensor_free(hw);
+	}
+}
+
 TEST_CASE("mps packed rowwise alignment for FP4 GEMV and segmented GEMV")
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_GEMM_FORWARD, CCV_NNC_BACKEND_MPS));

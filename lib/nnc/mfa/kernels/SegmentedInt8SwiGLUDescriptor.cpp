@@ -38,12 +38,14 @@ uint32_t SegmentedInt8SwiGLUDescriptor::groupSize() const noexcept
   if (ccv_nnc_mfa_tiled_rate(format))
     return 256;
   switch (format) {
+    case CCV_NNC_QX_8I_ROWWISE_NVFP4:
     case CCV_NNC_QX_8I_ROWWISE_Q4_K:
     case CCV_NNC_QX_8I_ROWWISE_Q2_K:
     case CCV_NNC_QX_8I_ROWWISE_IQ1_M:
       return 16;
     case CCV_NNC_QX_8I_ROWWISE_IQ2_XXS:
     case CCV_NNC_QX_8I_ROWWISE_IQ1_S:
+    case CCV_NNC_QX_8I_ROWWISE_MXFP4:
       return 32;
     case CCV_NNC_QX_8I_ROWWISE_IQ2_XS:
     case CCV_NNC_QX_8I_ROWWISE_IQ3_XXS:
@@ -69,6 +71,12 @@ uint64_t SegmentedInt8SwiGLUDescriptor::inputScaleOffset() const noexcept
     return (payloadBytes + 127) & ~UINT64_C(127);
   }
   switch (format) {
+    case CCV_NNC_QX_8I_ROWWISE_MXFP4: {
+      const uint64_t payloadBits =
+        (uint64_t)expertCount * matrixDimensions[0] * groupsPerRow() * 130;
+      const uint64_t payloadBytes = (payloadBits + 7) / 8;
+      return (payloadBytes + 127) & ~UINT64_C(127);
+    }
     case CCV_NNC_QX_8I_ROWWISE_IQ2_XXS: {
       const uint64_t payloadBytes =
         (uint64_t)expertCount * matrixDimensions[0] * groupsPerRow() * 8;
@@ -99,6 +107,7 @@ uint64_t SegmentedInt8SwiGLUDescriptor::inputScaleOffset() const noexcept
       const uint64_t payloadBytes = (payloadBits + 7) / 8;
       return (payloadBytes + 127) & ~UINT64_C(127);
     }
+    case CCV_NNC_QX_8I_ROWWISE_NVFP4:
     case CCV_NNC_QX_8I_ROWWISE_Q4_K: {
       const uint64_t payloadBytes =
         (uint64_t)expertCount * matrixDimensions[0] * groupsPerRow() * 9;
@@ -148,6 +157,10 @@ uint64_t SegmentedInt8SwiGLUDescriptor::weightExpertStride() const noexcept
       CCV_NNC_MFA_PRECONDITION((expertBits % 8) == 0);
       return expertBits / 8;
     }
+    case CCV_NNC_QX_8I_ROWWISE_MXFP4:
+    case CCV_NNC_QX_8I_ROWWISE_NVFP4:
+      // FP4 uses global group indices because MXFP4 experts need not start on a byte.
+      return 0;
     case CCV_NNC_QX_8I_ROWWISE_Q4_K:
       return (uint64_t)matrixDimensions[0] * groupsPerRow() * 9;
     default:
