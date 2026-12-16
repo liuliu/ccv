@@ -16,10 +16,8 @@ enum class NGramLookupOutputFormat : uint8_t {
 enum class NGramLookupMode : uint8_t {
   // Decodes the table's rows at the row indices.
   Indexed = 0,
-  // Decodes the table's rows in order: they were staged.
-  Staged = 1,
-  // Compares the staged row IDs with the rows; it decodes nothing, so its output format is FP32.
-  Check = 2,
+  // Copies 32-bit words independently of the output format.
+  Copy = 1,
 };
 
 struct NGramLookupKernelDescriptor {

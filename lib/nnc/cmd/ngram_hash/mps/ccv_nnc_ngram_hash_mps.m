@@ -4,92 +4,6 @@
 #include <nnc/ccv_nnc_easy.h>
 #include <nnc/ccv_nnc_internal.h>
 #include <nnc/mps/ccv_nnc_mps.h>
-#import <objc/runtime.h>
-#import <os/lock.h>
-
-// Each NGRAM_HASH signals once its rows are visible to the CPU, so a FileBacked NGRAM_LOOKUP of them starts reading
-// as soon as the hash runs rather than after the layers between. The lookup checks the rows again where it runs.
-@interface MFANGramHashSignalState : NSObject {
-@public
-	id<MTLBuffer> generation_buffer;
-	uint32_t generation;
-	uint32_t committed_generation;
-	off_t offset;
-	size_t size; // 0 when the latest NGRAM_HASH into the buffer did not signal.
-}
-@end
-
-@implementation MFANGramHashSignalState
-- (void)dealloc
-{
-	[generation_buffer release];
-	[super dealloc];
-}
-@end
-
-static char ccv_nnc_ngram_hash_signal_key;
-static os_unfair_lock ccv_nnc_ngram_hash_signal_lock = OS_UNFAIR_LOCK_INIT;
-
-int ccv_nnc_mps_ngram_hash_signal(id<MTLBuffer> const rows_buffer, ccv_nnc_mps_ngram_hash_signal_t* const signal)
-{
-	if (!rows_buffer || !signal)
-		return 0;
-	os_unfair_lock_lock(&ccv_nnc_ngram_hash_signal_lock);
-	MFANGramHashSignalState* const state = objc_getAssociatedObject(rows_buffer, &ccv_nnc_ngram_hash_signal_key);
-	if (!state || state->size == 0)
-	{
-		os_unfair_lock_unlock(&ccv_nnc_ngram_hash_signal_lock);
-		return 0;
-	}
-	signal->generation_buffer = state->generation_buffer;
-	signal->generation = state->generation;
-	signal->committed = state->committed_generation >= state->generation;
-	signal->offset = state->offset;
-	signal->size = state->size;
-	os_unfair_lock_unlock(&ccv_nnc_ngram_hash_signal_lock);
-	return 1;
-}
-
-void ccv_nnc_mps_ngram_hash_signal_committed(id<MTLBuffer> const rows_buffer, const uint32_t generation)
-{
-	os_unfair_lock_lock(&ccv_nnc_ngram_hash_signal_lock);
-	MFANGramHashSignalState* const state = objc_getAssociatedObject(rows_buffer, &ccv_nnc_ngram_hash_signal_key);
-	if (state && state->committed_generation < generation)
-		state->committed_generation = generation;
-	os_unfair_lock_unlock(&ccv_nnc_ngram_hash_signal_lock);
-}
-
-// Makes the rows visible to the CPU and advances the buffer's generation, in the hash's own command batch and
-// without a commit: the first FileBacked NGRAM_LOOKUP to wait for it commits.
-static void _ccv_nnc_ngram_hash_signal(mtl_command_batch_t* const command_batch, id<MTLBuffer> const rows_buffer, const off_t offset, const size_t size)
-{
-	if (!rows_buffer || size == 0)
-		return;
-	os_unfair_lock_lock(&ccv_nnc_ngram_hash_signal_lock);
-	MFANGramHashSignalState* state = objc_getAssociatedObject(rows_buffer, &ccv_nnc_ngram_hash_signal_key);
-	if (!state)
-	{
-		state = [[MFANGramHashSignalState new] autorelease];
-		state->generation_buffer = [ccv_nnc_default_device() newBufferWithLength:sizeof(uint32_t) options:MTLResourceCPUCacheModeDefaultCache | MTLResourceStorageModeShared];
-		if (!state->generation_buffer)
-		{
-			os_unfair_lock_unlock(&ccv_nnc_ngram_hash_signal_lock);
-			return;
-		}
-		*(uint32_t*)state->generation_buffer.contents = 0;
-		objc_setAssociatedObject(rows_buffer, &ccv_nnc_ngram_hash_signal_key, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-	}
-	state->size = 0;
-	// The signal moves the word from the last generation to this one, so a failed encode keeps the last.
-	if (rows_buffer.storageMode == MTLStorageModeShared && size > 0 && state->generation < UINT32_MAX &&
-		ccv_nnc_mps_encode_fast_fence_signal_in_command_batch(command_batch, state->generation_buffer, 0, state->generation, state->generation + 1, rows_buffer, offset, size))
-	{
-		state->generation += 1;
-		state->offset = offset;
-		state->size = size;
-	}
-	os_unfair_lock_unlock(&ccv_nnc_ngram_hash_signal_lock);
-}
 
 static int _ccv_nnc_ngram_hash_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint, const int flags, ccv_nnc_tensor_t* const* const inputs, const int input_size, ccv_nnc_tensor_t* const* const outputs, const int output_size, ccv_nnc_stream_context_t* const stream_context)
 {
@@ -186,8 +100,6 @@ static int _ccv_nnc_ngram_hash_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_
 			context_out ? context_out->dataof : 0,
 		};
 		ccv_nnc_mfa_encode_ngram_hash(mfa_context, params, command_batch, tensors, tensor_offsets);
-		if (T)
-			_ccv_nnc_ngram_hash_signal(command_batch, mpgetbuffer(outputs[0]), rows->dataof, sizeof(int32_t) * L * T * heads);
 		ccv_nnc_stream_context_finish_command_batch(stream_context, command_batch);
 	}
 	return CCV_NNC_EXEC_SUCCESS;

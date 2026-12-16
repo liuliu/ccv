@@ -779,6 +779,8 @@ static void _ngram_lookup_compare(char* __case_name__, int* __case_result__, ccv
 	ccv_nnc_tensor_free(out);
 }
 
+static int _write_file(const uint8_t* const data, const size_t size, const size_t mapped_size, char* const path);
+
 TEST_CASE("n-gram lookup decodes every E4M3 value at every E8M0 scale as the engram reader does")
 {
 	enum { head_dim = 256, row_bytes = 264, table_rows = 256 + 64, N = table_rows + 8 };
@@ -799,6 +801,14 @@ TEST_CASE("n-gram lookup decodes every E4M3 value at every E8M0 scale as the eng
 	memcpy(hrows->data.i32, row_ids, sizeof(row_ids));
 	const int mps = ccv_nnc_cmd_ok(CCV_NNC_NGRAM_LOOKUP_FORWARD, CCV_NNC_BACKEND_MPS);
 	ccv_nnc_tensor_t* const gtable = mps ? _gpu_copy(htable) : 0;
+	char path[] = "/tmp/ccv-ngram-lookup-XXXXXX";
+	ccv_nnc_tensor_t* file = 0;
+	if (mps)
+	{
+		const ccv_nnc_tensor_param_t params = GPU_TENSOR_NHWC(000, 8U, table_rows, row_bytes);
+		REQUIRE(_write_file(htable->data.u8, table_rows * row_bytes, ccv_nnc_tensor_data_size(params), path), "the table should be written to a temporary file");
+		file = ccv_nnc_tensor_new_from_file(params, path, 0, CCV_NNC_TENSOR_MEMORY_MAP_ON_DEMAND);
+	}
 	const int datatypes[3] = { CCV_32F, CCV_16F, CCV_16BF };
 	for (k = 0; k < 3; k++)
 	{
@@ -830,15 +840,41 @@ TEST_CASE("n-gram lookup decodes every E4M3 value at every E8M0 scale as the eng
 			REQUIRE_EQ(ccv_nnc_cmd_exec(CMD_NGRAM_LOOKUP_FORWARD(head_dim, 0), ccv_nnc_no_hint, 0, TENSOR_LIST(gtable, grows), TENSOR_LIST(gout), 0), CCV_NNC_EXEC_SUCCESS, "GPU n-gram lookup should execute");
 			ccv_nnc_tensor_t* const out = _host_copy(gout);
 			REQUIRE(!_bits_differ(out->data.u8, expected, (size_t)N * head_dim, size, &first), "GPU n-gram lookup should match the engram reader bit for bit (datatype %x, row %d, column %d)", datatype, (int)(first / head_dim), (int)(first % head_dim));
+			ccv_nnc_tensor_free(out);
+			// Write a view with a nonzero offset and immediately consume it on the GPU.
+			ccv_nnc_cmd_exec(CMD_SET_FORWARD(0), ccv_nnc_no_hint, 0, TENSOR_LIST(), TENSOR_LIST(gout), 0);
+			ccv_nnc_tensor_param_t padded = hout->info;
+			padded.dim[0] += 2;
+			ccv_nnc_tensor_t* const sentinel = ccv_nnc_tensor_new(0, padded, 0);
+			memset(sentinel->data.u8, 0x5a, (N + 2) * head_dim * size);
+			ccv_nnc_tensor_t* const buffer = _gpu_copy(sentinel);
+			ccv_nnc_tensor_view_t* const view = ccv_nnc_tensor_view_new(buffer, output_params, DIM_ALLOC(1, 0), DIM_ALLOC(head_dim, 1));
+			ccv_nnc_stream_context_t* const stream = ccv_nnc_stream_context_new(CCV_STREAM_CONTEXT_GPU);
+			REQUIRE_EQ(ccv_nnc_cmd_exec(CMD_NGRAM_LOOKUP_FORWARD(head_dim, 0), ccv_nnc_no_hint, 0, TENSOR_LIST(file, grows), TENSOR_LIST((ccv_nnc_tensor_t*)view), stream), CCV_NNC_EXEC_SUCCESS, "file lookup should execute");
+			REQUIRE_EQ(ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST((ccv_nnc_tensor_t*)view), TENSOR_LIST(gout), stream), CCV_NNC_EXEC_SUCCESS, "the GPU should copy the decoded view");
+			ccv_nnc_stream_context_wait(stream);
+			ccv_nnc_tensor_t* const decoded = _host_copy(gout);
+			REQUIRE(!_bits_differ(decoded->data.u8, expected, (size_t)N * head_dim, size, &first), "file lookup should match the engram reader bit for bit (datatype %x, row %d, column %d)", datatype, (int)(first / head_dim), (int)(first % head_dim));
+			ccv_nnc_tensor_t* const guarded = _host_copy(buffer);
+			const size_t row_size = head_dim * size;
+			REQUIRE_ARRAY_EQ(uint8_t, guarded->data.u8, sentinel->data.u8, row_size, "lookup must preserve the row before the output view");
+			REQUIRE_ARRAY_EQ(uint8_t, guarded->data.u8 + (N + 1) * row_size, sentinel->data.u8, row_size, "lookup must preserve the row after the output view");
+			ccv_nnc_tensor_free(guarded);
+			ccv_nnc_tensor_free(sentinel);
+			ccv_nnc_stream_context_free(stream);
+			ccv_nnc_tensor_free(decoded);
+			ccv_nnc_tensor_view_free(view);
+			ccv_nnc_tensor_free(buffer);
 			ccv_nnc_tensor_free(grows);
 			ccv_nnc_tensor_free(gout);
-			ccv_nnc_tensor_free(out);
 		}
 		ccfree(expected);
 		ccv_nnc_tensor_free(hout);
 	}
 	if (mps)
 	{
+		ccv_nnc_tensor_free(file);
+		unlink(path);
 		// Rows of 33 and 66 bytes do not start on a word.
 		const int head_dims[2] = { 32, 64 };
 		for (k = 0; k < 2; k++)
@@ -1024,7 +1060,7 @@ TEST_CASE("n-gram lookup streams two tables from one file through a row cache")
 		gtables[l] = ccv_nnc_tensor_view_new(gfile, GPU_TENSOR_NHWC(000, 8U, table_rows[l], 264), ofs, stride);
 	}
 	// Without the hash: misses, then hits, repeats and rows outside the table, eviction past 64 cached rows, the
-	// evicted rows again, and a chunk past the persistent staging, synchronously and on a stream.
+	// evicted rows again, and a larger chunk, synchronously and on a stream.
 	int32_t row_ids[600];
 	for (i = 0; i < 600; i++)
 		row_ids[i] = (int32_t)(((int64_t)i * 7919 + 17) % table_rows[1]);
@@ -1111,9 +1147,10 @@ TEST_CASE("n-gram lookup streams two tables from one file through a row cache")
 				ccv_nnc_tensor_free(out);
 				ccv_nnc_tensor_free(outs[l][k]);
 			}
-		// One step reading the first layer's table twice, the second time with the second layer's rows: both wait
-		// for the same hash, so the second must not stage over the first before it decodes.
+		// Reuse one output for both slices of the hash. The first GPU copy must finish before
+		// the second lookup overwrites the beginning of the output with its IDs.
 		htoken->data.i32[0] = raw[3 + steps - 1];
+		ccv_nnc_tensor_t* const reused = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 16F, 1, 24 * 256), 0);
 		ccv_nnc_tensor_t* const twice[2] = {
 			ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 16F, 1, 24 * 256), 0),
 			ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 16F, 1, 24 * 256), 0),
@@ -1123,8 +1160,12 @@ TEST_CASE("n-gram lookup streams two tables from one file through a row cache")
 		ccv_nnc_tensor_t* const context_twice = _gpu_copy(hcontext_twice);
 		REQUIRE_EQ(ccv_nnc_cmd_exec(CMD_NGRAM_HASH_FORWARD(4, 8, -1, 0), ccv_nnc_no_hint, 0, TENSOR_LIST(context_twice, tokens[steps - 1], parameters[0], parameters[1], parameters[2], parameters[3]), TENSOR_LIST(rows), stream), CCV_NNC_EXEC_SUCCESS, "the hash should execute");
 		for (l = 0; l < 2; l++)
-			REQUIRE_EQ(ccv_nnc_cmd_exec(CMD_NGRAM_LOOKUP_FORWARD(256, cache_rows), ccv_nnc_no_hint, 0, TENSOR_LIST((ccv_nnc_tensor_t*)gtables[0], (ccv_nnc_tensor_t*)rows_views[l]), TENSOR_LIST(twice[l]), stream), CCV_NNC_EXEC_SUCCESS, "the first table should be read with the rows of layer %d", l);
+		{
+			REQUIRE_EQ(ccv_nnc_cmd_exec(CMD_NGRAM_LOOKUP_FORWARD(256, cache_rows), ccv_nnc_no_hint, 0, TENSOR_LIST((ccv_nnc_tensor_t*)gtables[0], (ccv_nnc_tensor_t*)rows_views[l]), TENSOR_LIST(reused), stream), CCV_NNC_EXEC_SUCCESS, "the first table should be read with the rows of layer %d", l);
+			REQUIRE_EQ(ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(reused), TENSOR_LIST(twice[l]), stream), CCV_NNC_EXEC_SUCCESS, "the GPU should consume lookup %d before reuse", l);
+		}
 		ccv_nnc_stream_context_wait(stream);
+		ccv_nnc_tensor_free(reused);
 		for (l = 0; l < 2; l++)
 		{
 			int32_t step_rows[24];
@@ -1151,7 +1192,7 @@ TEST_CASE("n-gram lookup streams two tables from one file through a row cache")
 		ccfree(expected_rows);
 		ccfree(raw);
 	}
-	// A prefill chunk past the persistent staging, twice: from the file, then from the cache.
+	// A prefill chunk, twice: from the file, then from the cache.
 	enum { T = 515 };
 	int32_t* const raw = _random_tokens(3 + T, DEEPSEEK_VOCABULARY, 111);
 	int32_t* const expected_rows = (int32_t*)ccmalloc(sizeof(int32_t) * 2 * T * 24);
@@ -1244,9 +1285,7 @@ TEST_CASE("n-gram lookup streams two tables from one file through a row cache")
 	ccfree(token_map);
 }
 
-// GPU work between the hash and the lookup can write the rows again: the lookup decodes the rows the GPU has where it
-// runs. Right after the hash, the worker may read the rows before or after the write; after a first lookup has
-// submitted the hash, a second one reads them before the write is submitted, so the GPU finds them stale.
+// Each lookup captures the IDs where it runs, including writes after the hash or a previous lookup.
 TEST_CASE("n-gram lookup of a file decodes the rows written after the hash")
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_NGRAM_HASH_FORWARD, CCV_NNC_BACKEND_MPS) && ccv_nnc_cmd_ok(CCV_NNC_NGRAM_LOOKUP_FORWARD, CCV_NNC_BACKEND_MPS));
@@ -1272,7 +1311,7 @@ TEST_CASE("n-gram lookup of a file decodes the rows written after the hash")
 		parameters[i] = _gpu_copy(hparameters[i]);
 	ccv_nnc_stream_context_t* const stream = ccv_nnc_stream_context_new(CCV_STREAM_CONTEXT_GPU);
 	// Layer 0's rows of a decode step all rewritten by a GPU copy right after the hash, then all or one of them
-	// rewritten from the host after a first lookup, and one of a prefill chunk's, past the persistent staging.
+	// rewritten from the host after a first lookup, and one of a prefill chunk's.
 	const int Ts[] = { 1, 1, 1, 515 };
 	for (c = 0; c < 4; c++)
 	{
@@ -1314,9 +1353,6 @@ TEST_CASE("n-gram lookup of a file decodes the rows written after the hash")
 		}
 		ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(c == 0 ? gnew : hnew), TENSOR_LIST((ccv_nnc_tensor_t*)changed_view), stream);
 		REQUIRE_EQ(ccv_nnc_cmd_exec(CMD_NGRAM_LOOKUP_FORWARD(256, 0), ccv_nnc_no_hint, 0, TENSOR_LIST(gtable, (ccv_nnc_tensor_t*)rows_view), TENSOR_LIST(outs[1]), stream), CCV_NNC_EXEC_SUCCESS, "case %d should look up the rewritten rows", c);
-		// Time for the worker to read the hash's rows before the wait submits the write.
-		if (c > 0)
-			usleep(20000);
 		ccv_nnc_stream_context_wait(stream);
 		int k;
 		for (k = c > 0 ? 0 : 1; k < 2; k++)
@@ -1450,14 +1486,30 @@ typedef struct {
 static void* _ngram_lookup_thread(void* const argument)
 {
 	ngram_lookup_thread_t* const thread = (ngram_lookup_thread_t*)argument;
+	const int forked = ccv_nnc_fork();
+	ccv_nnc_stream_context_t* const stream = ccv_nnc_stream_context_new(CCV_STREAM_CONTEXT_GPU);
 	int k;
 	for (k = 0; k < NGRAM_LOOKUP_CALLS; k++)
-		thread->results[k] = ccv_nnc_cmd_exec(CMD_NGRAM_LOOKUP_FORWARD(256, thread->cache_rows), ccv_nnc_no_hint, 0, TENSOR_LIST(thread->table, thread->rows[k]), TENSOR_LIST(thread->outs[k]), 0);
+	{
+		// Exercise both synchronous lookups and independent streams. A GPU copy observes an early
+		// release of the wait even if the worker catches up before the threads join.
+		ccv_nnc_tensor_t* const out = k & 1 ? ccv_nnc_tensor_new(0, thread->outs[k]->info, 0) : thread->outs[k];
+		thread->results[k] = ccv_nnc_cmd_exec(CMD_NGRAM_LOOKUP_FORWARD(256, thread->cache_rows), ccv_nnc_no_hint, 0, TENSOR_LIST(thread->table, thread->rows[k]), TENSOR_LIST(out), k & 1 ? stream : 0);
+		if (k & 1)
+		{
+			if (thread->results[k] == CCV_NNC_EXEC_SUCCESS)
+				thread->results[k] = ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(out), TENSOR_LIST(thread->outs[k]), stream);
+			ccv_nnc_tensor_free(out);
+		}
+	}
+	ccv_nnc_stream_context_wait(stream);
+	ccv_nnc_stream_context_free(stream);
+	if (forked)
+		ccv_nnc_join();
 	return 0;
 }
 
-// Lookups without a stream from many threads at once: four share one table's state and its staging, two create
-// another state at once, and two create one each.
+// Four threads share one table's state, two create another state at once, and two create one each.
 TEST_CASE("n-gram lookup of a file from many threads")
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_NGRAM_LOOKUP_FORWARD, CCV_NNC_BACKEND_MPS));
@@ -1559,7 +1611,7 @@ TEST_CASE("n-gram hash and lookup models read two tables of a file")
 	for (i = 0; i < 4; i++)
 		parameters[i] = _gpu_copy(hparameters[i]);
 	ccv_nnc_stream_context_t* const stream = ccv_nnc_stream_context_new(CCV_STREAM_CONTEXT_GPU);
-	// A decode step, and a prefill chunk past the persistent staging, both past the 64 cached rows.
+	// A decode step, and a prefill chunk, both past the 64 cached rows.
 	const int Ts[] = { 1, 515 };
 	for (c = 0; c < 2; c++)
 	{

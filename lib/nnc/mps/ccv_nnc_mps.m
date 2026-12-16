@@ -1417,6 +1417,22 @@ void ccv_nnc_stream_context_finish_command_buffer(ccv_nnc_stream_context_t* cons
 	[committed_command_buffer release];
 }
 
+void ccv_nnc_stream_context_commit_command_batch(ccv_nnc_stream_context_t* const stream_context, MTLCommandBatch* command_batch)
+{
+	if (!stream_context)
+	{
+		ccv_nnc_stream_context_finish_command_batch(stream_context, command_batch);
+		return;
+	}
+	// A separate finish and commit lets another thread check this buffer out in between.
+	MPSCommandBuffer* const command_buffer = checked_out_mps_command_buffer;
+	assert(command_buffer && command_buffer.commandBuffer == (id<MTLCommandBuffer>)command_batch->command_buffer);
+	ccv_nnc_finish_command_batch(command_batch);
+	checked_out_mps_command_buffer = nil;
+	_ccv_nnc_mps_reset_checked_out_command_buffer_accounting();
+	_ccv_nnc_mps_commit_command_buffer(command_buffer);
+}
+
 void ccv_nnc_stream_context_finish_command_batch(ccv_nnc_stream_context_t* const stream_context, MTLCommandBatch* command_batch)
 {
 	ccv_nnc_stream_context_finish_command_buffer(stream_context, nil, command_batch);

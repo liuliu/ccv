@@ -21,7 +21,7 @@ struct NGramLookupKernel {
 
 private:
   std::string createSource() const noexcept;
-  std::string createCheckSource() const noexcept;
+  std::string createCopySource() const noexcept;
   std::string createConstants() const noexcept;
 };
 

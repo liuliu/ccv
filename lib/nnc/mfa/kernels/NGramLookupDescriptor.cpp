@@ -34,11 +34,11 @@ std::pair<NGramLookupKernelDescriptor, PipelineValue<NGramLookupKernel>*> NGramL
   auto createPipeline =
   [=](MTL::Library* library) -> MTL::ComputePipelineState* {
     auto constants = NS::TransferPtr(MTL::FunctionConstantValues::alloc()->init());
-    if (mode != NGramLookupMode::Check) {
+    if (mode != NGramLookupMode::Copy) {
       constants->setConstantValue(&headDim, MTL::DataTypeUInt, NS::UInteger(0));
       constants->setConstantValue(&totalRows, MTL::DataTypeUInt, NS::UInteger(1));
     }
-    NS::String* swiftName = NS::String::string(mode == NGramLookupMode::Check ? "ngram_lookup_check" : "ngram_lookup", NS::UTF8StringEncoding);
+    NS::String* swiftName = NS::String::string(mode == NGramLookupMode::Copy ? "ngram_lookup_copy" : "ngram_lookup", NS::UTF8StringEncoding);
     NS::Error* error = nil;
     auto function = NS::TransferPtr(library->newFunction(swiftName, constants.get(), &error));
     CCV_NNC_MFA_CHECK_ERROR(error);

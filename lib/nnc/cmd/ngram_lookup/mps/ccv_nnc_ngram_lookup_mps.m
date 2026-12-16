@@ -5,6 +5,7 @@
 #include <nnc/ccv_nnc_internal.h>
 #include <nnc/mps/ccv_nnc_mps.h>
 #include "3rdparty/khash/khash.h"
+#include "../ccv_nnc_ngram_lookup_internal.h"
 #import <objc/runtime.h>
 #import <errno.h>
 #import <fcntl.h>
@@ -19,24 +20,17 @@ KHASH_MAP_INIT_INT(ccv_nnc_ngram_lookup_rows, uint32_t)
 
 enum {
 	CCV_NNC_NGRAM_LOOKUP_DEFAULT_CACHE_ROWS = 32768,
-	// Decode and verify steps fit the persistent staging buffer; longer chunks stage into a buffer of their own.
-	CCV_NNC_NGRAM_LOOKUP_STAGING_ROWS = 512,
 	// A decode step or a verify misses a few rows, so advise every read before the first blocking one: the batch
 	// waits about one device latency rather than one per row. A prefill chunk misses thousands, where one
 	// advisory per row costs more than it saves.
 	CCV_NNC_NGRAM_LOOKUP_ADVISED_ROWS = 32,
 	CCV_NNC_NGRAM_LOOKUP_READERS = 32,
+	CCV_NNC_NGRAM_LOOKUP_SCRATCH_ROWS = 512,
+	CCV_NNC_NGRAM_LOOKUP_DECODE_VALUES = 32768,
 };
 
-// A table read from its file through the CPU. Each call stages its row IDs and their rows' raw bytes in order, from
-// a cache of the rows read before or from the file, on the table's serial queue, and the GPU decodes them. When the
-// latest NGRAM_HASH into the rows' buffer wrote them, the worker reads them as soon as the hash signals, so the reads
-// overlap the layers between. GPU work since may have written the rows again, so where the lookup runs the GPU
-// compares the rows with the staged IDs: it decodes straight away when they match, and otherwise it writes the rows
-// it read into the staging buffer and the worker stages those. The GPU orders work only by the buffers it shares, so
-// the CPU's reads and writes are ordered explicitly: each decode signals once it has read the staging buffer, and the
-// next worker waits for that before writing it; the check binds the rows, so the next GPU write to them waits until
-// the lookup, after the worker's early read.
+// The lookup copies its row IDs to the front of its own output. Once the GPU signals, the table's
+// serial worker saves the IDs, reads and decodes the rows over them, and releases the GPU wait.
 @interface MFANGramLookupState : NSObject {
 @public
 	off_t region_offset;
@@ -49,19 +43,15 @@ enum {
 	// Encoding, under encode_lock, so calls take their generations in the order their workers run.
 	pthread_mutex_t encode_lock;
 	uint32_t generation;
-	uint32_t consumed_generation;
-	id<MTLBuffer> staging; // The staged row IDs, the IDs the check read, then the rows, for CCV_NNC_NGRAM_LOOKUP_STAGING_ROWS.
-	id<MTLBuffer> words; // CCV_NNC_MFA_NGRAM_LOOKUP_WORDS of them.
+	id<MTLBuffer> ids_ready;
+	id<MTLBuffer> rows_ready;
 	// The worker only.
+	int32_t* scratch; // Only small lookups keep their workspace between calls.
 	uint8_t* cache;
 	int32_t* cache_slot_rows; // -1 for an empty slot.
 	uint32_t cache_next; // Slots are replaced first in, first out.
 	khash_t(ccv_nnc_ngram_lookup_rows)* cache_index;
 	khash_t(ccv_nnc_ngram_lookup_rows)* batch_index;
-	uint32_t* sources; // The first index with each index's row, or UINT32_MAX for a row outside the table.
-	uint32_t* misses;
-	uint8_t* failed;
-	size_t scratch_capacity;
 	int reported;
 }
 @end
@@ -74,17 +64,15 @@ enum {
 	if (io_queue)
 		dispatch_release(io_queue);
 	pthread_mutex_destroy(&encode_lock);
-	[staging release];
-	[words release];
+	[ids_ready release];
+	[rows_ready release];
+	ccfree(scratch);
 	ccfree(cache);
 	ccfree(cache_slot_rows);
 	if (cache_index)
 		kh_destroy(ccv_nnc_ngram_lookup_rows, cache_index);
 	if (batch_index)
 		kh_destroy(ccv_nnc_ngram_lookup_rows, batch_index);
-	ccfree(sources);
-	ccfree(misses);
-	ccfree(failed);
 	[super dealloc];
 }
 @end
@@ -125,15 +113,18 @@ static MFANGramLookupState* _ccv_nnc_ngram_lookup_new_state(const ccv_nnc_mps_fi
 	dispatch_queue_attr_t const attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
 	state->io_queue = dispatch_queue_create("ccv.nnc.ngram-lookup", attr);
 	id<MTLDevice> const device = ccv_nnc_default_device();
-	state->staging = [device newBufferWithLength:(size_t)CCV_NNC_NGRAM_LOOKUP_STAGING_ROWS * (2 * sizeof(int32_t) + row_bytes) options:MTLResourceCPUCacheModeDefaultCache | MTLResourceStorageModeShared];
-	state->words = [device newBufferWithLength:sizeof(uint32_t) * CCV_NNC_MFA_NGRAM_LOOKUP_WORDS options:MTLResourceCPUCacheModeDefaultCache | MTLResourceStorageModeShared];
+	// Metal tracks dependencies per buffer. Order GPU updates to ids_ready with each other
+	// without making an independent capture depend on a wait for rows_ready.
+	state->ids_ready = [device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
+	state->rows_ready = [device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
 	state->cache = (uint8_t*)ccmalloc((size_t)cache_rows * row_bytes);
 	state->cache_slot_rows = (int32_t*)ccmalloc(sizeof(int32_t) * cache_rows);
 	state->cache_index = kh_init(ccv_nnc_ngram_lookup_rows);
 	state->batch_index = kh_init(ccv_nnc_ngram_lookup_rows);
-	if (!state->io_queue || !state->staging || !state->words || !state->cache || !state->cache_slot_rows || !state->cache_index || !state->batch_index)
+	if (!state->io_queue || !state->ids_ready || !state->rows_ready || !state->cache || !state->cache_slot_rows || !state->cache_index || !state->batch_index)
 		return nil;
-	memset(state->words.contents, 0, sizeof(uint32_t) * CCV_NNC_MFA_NGRAM_LOOKUP_WORDS);
+	*(uint32_t*)state->ids_ready.contents = 0;
+	*(uint32_t*)state->rows_ready.contents = 0;
 	memset(state->cache_slot_rows, 0xff, sizeof(int32_t) * cache_rows);
 	return state;
 }
@@ -199,46 +190,26 @@ static int _ccv_nnc_ngram_lookup_wait(const uint32_t* const word, const uint32_t
 	return 1;
 }
 
-static void _ccv_nnc_ngram_lookup_publish(uint32_t* const word, const uint32_t generation)
-{
-	uint32_t current = __atomic_load_n(word, __ATOMIC_ACQUIRE);
-	while (current < generation && !__atomic_compare_exchange_n(word, &current, generation, 1, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {}
-}
-
-static int _ccv_nnc_ngram_lookup_reserve(MFANGramLookupState* const state, const size_t count)
-{
-	if (count <= state->scratch_capacity)
-		return 1;
-	uint32_t* const sources = (uint32_t*)ccrealloc(state->sources, sizeof(uint32_t) * count);
-	if (sources)
-		state->sources = sources;
-	uint32_t* const misses = (uint32_t*)ccrealloc(state->misses, sizeof(uint32_t) * count);
-	if (misses)
-		state->misses = misses;
-	uint8_t* const failed = (uint8_t*)ccrealloc(state->failed, count);
-	if (failed)
-		state->failed = failed;
-	if (!sources || !misses || !failed)
-		return 0;
-	state->scratch_capacity = count;
-	return 1;
-}
-
-// Stages each row's raw bytes at its index: hits from the cache, misses from the file, a row repeated from its
-// first index, and zeros for a row outside the table or one that fails to read. The misses then replace the
-// oldest cached rows; a call that misses more than the cache holds keeps its last.
-static void _ccv_nnc_ngram_lookup_load(MFANGramLookupState* const state, const int32_t* const rows, const uint32_t row_count, uint8_t* const staging)
+// Save the IDs before overwriting the output. Keep a single allocation for decode steps and
+// release the larger prefill workspace as soon as all readers and decoders finish.
+static void _ccv_nnc_ngram_lookup_load(MFANGramLookupState* const state, uint8_t* const destination, const uint32_t row_count, const int head_dim, const int datatype, const size_t stride)
 {
 	const size_t row_bytes = state->row_bytes;
-	if (!_ccv_nnc_ngram_lookup_reserve(state, row_count))
+	const size_t scratch_bytes = sizeof(int32_t) + 2 * sizeof(uint32_t) + sizeof(uint8_t) + row_bytes;
+	if (row_count <= CCV_NNC_NGRAM_LOOKUP_SCRATCH_ROWS && !state->scratch)
+		state->scratch = (int32_t*)ccmalloc(scratch_bytes * CCV_NNC_NGRAM_LOOKUP_SCRATCH_ROWS);
+	int32_t* const rows = row_count <= CCV_NNC_NGRAM_LOOKUP_SCRATCH_ROWS ? state->scratch : (int32_t*)ccmalloc(scratch_bytes * row_count);
+	if (!rows)
 	{
-		memset(staging, 0, row_bytes * row_count);
+		memset(destination, 0, stride * row_count);
 		return;
 	}
+	memcpy(rows, destination, sizeof(int32_t) * row_count);
+	uint32_t* const sources = (uint32_t*)(rows + row_count); // First occurrence or UINT32_MAX for an invalid ID.
+	uint32_t* const misses = sources + row_count;
+	uint8_t* const failed = (uint8_t*)(misses + row_count);
+	uint8_t* const staging = failed + row_count;
 	kh_clear(ccv_nnc_ngram_lookup_rows, state->batch_index);
-	uint32_t* const sources = state->sources;
-	uint32_t* const misses = state->misses;
-	uint8_t* const failed = state->failed;
 	uint32_t miss_count = 0;
 	uint32_t i;
 	for (i = 0; i < row_count; i++)
@@ -283,10 +254,10 @@ static void _ccv_nnc_ngram_lookup_load(MFANGramLookupState* const state, const i
 		uint32_t j;
 		for (j = (uint32_t)reader; j < miss_count; j += readers)
 		{
-			uint8_t* const destination = staging + row_bytes * misses[j];
-			failed[j] = !_ccv_nnc_ngram_lookup_pread(fd, region_offset + (off_t)rows[misses[j]] * (off_t)row_bytes, destination, row_bytes);
+			uint8_t* const packed = staging + row_bytes * misses[j];
+			failed[j] = !_ccv_nnc_ngram_lookup_pread(fd, region_offset + (off_t)rows[misses[j]] * (off_t)row_bytes, packed, row_bytes);
 			if (failed[j])
-				memset(destination, 0, row_bytes);
+				memset(packed, 0, row_bytes);
 		}
 	};
 	if (miss_count == 1)
@@ -330,6 +301,20 @@ static void _ccv_nnc_ngram_lookup_load(MFANGramLookupState* const state, const i
 		state->reported = 1;
 		fprintf(stderr, "ccv_nnc_ngram_lookup: cannot read %d rows of the table; they decode to zeros\n", failures);
 	}
+	// Decode contiguous ranges of rows. Small lookups stay on the worker.
+	const size_t rows_per_chunk = ccv_max(1, CCV_NNC_NGRAM_LOOKUP_DECODE_VALUES / head_dim);
+	void (^decode)(size_t) = ^(size_t chunk) {
+		const size_t end = ccv_min((chunk + 1) * rows_per_chunk, row_count);
+		size_t j;
+		for (j = chunk * rows_per_chunk; j < end; j++)
+			_ccv_nnc_ngram_lookup_decode(staging + j * row_bytes, head_dim, datatype, destination + j * stride);
+	};
+	if (row_count <= rows_per_chunk)
+		decode(0);
+	else
+		dispatch_apply((row_count + rows_per_chunk - 1) / rows_per_chunk, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), decode);
+	if (rows != state->scratch)
+		ccfree(rows);
 }
 
 static int _ccv_nnc_ngram_lookup_mtl_data_type(const int datatype)
@@ -367,7 +352,7 @@ static int _ccv_nnc_ngram_lookup_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hin
 	const size_t row_count = ccv_nnc_tensor_count(rows->info);
 	const size_t total_rows = ccv_nnc_tensor_count(table->info) / row_bytes;
 	if (table_nd < 1 || table->info.dim[table_nd - 1] != (int)row_bytes || total_rows > UINT32_MAX ||
-		ccv_nnc_tensor_count(embeddings->info) != row_count * head_dim || row_count * head_dim > UINT32_MAX)
+		row_count > UINT32_MAX / head_dim || ccv_nnc_tensor_count(embeddings->info) != row_count * head_dim)
 		return CCV_NNC_EXEC_INVALID;
 	// The kernel loads a row's values a word at a time and stores 4 outputs at once.
 	const size_t output_alignment = 4 * CCV_GET_DATA_TYPE_SIZE(embeddings->info.datatype);
@@ -389,7 +374,6 @@ static int _ccv_nnc_ngram_lookup_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hin
 				.head_dim = (uint32_t)head_dim,
 				.total_rows = (uint32_t)total_rows,
 				.data_type = (uint64_t)data_type,
-				.staged = 0,
 			};
 			mtl_command_batch_t* const command_batch = ccv_nnc_stream_context_start_command_batch(stream_context);
 			mtl_buffer_t* tensors[] = {
@@ -412,125 +396,81 @@ static int _ccv_nnc_ngram_lookup_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hin
 		MFANGramLookupState* const state = _ccv_nnc_ngram_lookup_state((const ccv_nnc_tensor_t*)table, region, (uint32_t)total_rows, row_bytes, (uint32_t)cache_rows);
 		if (!state)
 			return CCV_NNC_EXEC_INVALID;
-		id<MTLBuffer> const rows_buffer = mpgetbuffer(inputs[1]);
-		const off_t rows_offset = rows->dataof;
-		const size_t rows_size = sizeof(int32_t) * row_count;
-		// The staged row IDs, the IDs the check read, then the rows. The block and the command buffer that decodes
-		// them each retain a chunk's own staging buffer.
-		id<MTLBuffer> const staging = row_count <= CCV_NNC_NGRAM_LOOKUP_STAGING_ROWS ? [[state->staging retain] autorelease] :
-			[[ccv_nnc_default_device() newBufferWithLength:(2 * sizeof(int32_t) + row_bytes) * row_count options:MTLResourceCPUCacheModeDefaultCache | MTLResourceStorageModeShared] autorelease];
-		if (!staging)
+		id<MTLBuffer> const output = mpgetbuffer(outputs[0]);
+		const int datatype = embeddings->info.datatype;
+		const size_t stride = (size_t)head_dim * CCV_GET_DATA_TYPE_SIZE(datatype);
+		const size_t output_size_bytes = row_count * stride;
+		const size_t ids_size = row_count * sizeof(int32_t);
+		if (!output || (size_t)embeddings->dataof > output.length || output_size_bytes > output.length - embeddings->dataof)
 			return CCV_NNC_EXEC_INVALID;
+		// On Intel the output can be private. Only then use a shared buffer and copy the result after the wait.
+		id<MTLBuffer> const shared = output.storageMode == MTLStorageModeShared ? output :
+			[[ccv_nnc_default_device() newBufferWithLength:output_size_bytes options:MTLResourceStorageModeShared] autorelease];
+		if (!shared)
+			return CCV_NNC_EXEC_INVALID;
+		const size_t offset = shared == output ? embeddings->dataof : 0;
+		// The fast fence indexes the entire ID range in 32-bit words. Reject it before writing any IDs.
+		if (offset / sizeof(uint32_t) + row_count - 1 > UINT32_MAX)
+			return CCV_NNC_EXEC_INVALID;
+		// Every capture is committed to the same MPS queue under encode_lock. The GPU advances ids_ready
+		// in that order and the serial queue publishes rows_ready in the same order, even across streams.
 		pthread_mutex_lock(&state->encode_lock);
-		if (state->generation == UINT32_MAX || state->consumed_generation == UINT32_MAX)
+		if (state->generation == UINT32_MAX)
 		{
 			pthread_mutex_unlock(&state->encode_lock);
 			return CCV_NNC_EXEC_INVALID;
-		}
-		// When the latest NGRAM_HASH into the buffer covers these rows, read them through the CPU as soon as it runs.
-		ccv_nnc_mps_ngram_hash_signal_t signal = {};
-		const int early = rows_buffer.storageMode == MTLStorageModeShared && ccv_nnc_mps_ngram_hash_signal(rows_buffer, &signal) && rows_offset >= signal.offset &&
-			(size_t)(rows_offset - signal.offset) <= signal.size && rows_size <= signal.size - (size_t)(rows_offset - signal.offset);
-		// Submit the hash so the GPU runs it, and the read starts, while this thread encodes the layers ahead.
-		if (early && !signal.committed)
-		{
-			ccv_nnc_stream_context_commit(stream_context);
-			ccv_nnc_mps_ngram_hash_signal_committed(rows_buffer, signal.generation);
 		}
 		const uint32_t generation = state->generation + 1;
-		const uint32_t consumed = state->consumed_generation;
-		mtl_command_batch_t* const command_batch = ccv_nnc_stream_context_start_command_batch(stream_context);
-		if (!ccv_nnc_mps_encode_fast_fence_wait_in_command_batch(command_batch, state->words, sizeof(uint32_t) * CCV_NNC_MFA_NGRAM_LOOKUP_READY, generation))
+		mtl_command_batch_t* const capture = ccv_nnc_stream_context_start_command_batch(stream_context);
+		mtl_buffer_t* tensors[] = { mpgetbuffer(inputs[1]), shared };
+		size_t offsets[] = { rows->dataof, offset };
+		ccv_nnc_mfa_encode_ngram_lookup_copy(mfa_context, (uint32_t)row_count, capture, tensors, offsets);
+		const int signaled = ccv_nnc_mps_encode_fast_fence_signal_in_command_batch(capture, state->ids_ready, 0, state->generation, generation, shared, offset, ids_size);
+		// Submit the IDs now so the worker can read while the caller encodes the layers ahead.
+		ccv_nnc_stream_context_commit_command_batch(stream_context, capture);
+		if (!signaled)
 		{
-			ccv_nnc_stream_context_finish_command_batch(stream_context, command_batch);
 			pthread_mutex_unlock(&state->encode_lock);
 			return CCV_NNC_EXEC_INVALID;
 		}
-		// The rest encodes too: the same fences with the same buffers. The check binds the rows, so GPU work after
-		// the lookup cannot write them before the worker has read them.
-		const ccv_nnc_mfa_ngram_lookup_check_params_t check_params = {
-			.row_count = (uint32_t)row_count,
-			.generation = generation,
-		};
-		mtl_buffer_t* check_tensors[] = {
-			(__bridge mtl_buffer_t*)rows_buffer,
-			(__bridge mtl_buffer_t*)staging,
-			(__bridge mtl_buffer_t*)state->words,
-		};
-		size_t check_tensor_offsets[] = {
-			rows_offset,
-			0,
-			0,
-		};
-		ccv_nnc_mfa_encode_ngram_lookup_check(mfa_context, check_params, command_batch, check_tensors, check_tensor_offsets);
-		ccv_nnc_mps_encode_fast_fence_wait_in_command_batch(command_batch, state->words, sizeof(uint32_t) * CCV_NNC_MFA_NGRAM_LOOKUP_FINAL, generation);
-		const ccv_nnc_mfa_ngram_lookup_params_t params = {
-			.row_count = (uint32_t)row_count,
-			.head_dim = (uint32_t)head_dim,
-			.total_rows = 0,
-			.data_type = (uint64_t)data_type,
-			.staged = 1,
-		};
-		mtl_buffer_t* tensors[] = {
-			(__bridge mtl_buffer_t*)staging,
-			0,
-			mpgetbuffer(outputs[0]),
-		};
-		size_t tensor_offsets[] = {
-			2 * rows_size,
-			0,
-			embeddings->dataof,
-		};
-		ccv_nnc_mfa_encode_ngram_lookup(mfa_context, params, command_batch, tensors, tensor_offsets);
-		// The signal rewrites a word of the staging buffer, so it runs once the decode has read it.
-		const int signaled = ccv_nnc_mps_encode_fast_fence_signal_in_command_batch(command_batch, state->words, sizeof(uint32_t) * CCV_NNC_MFA_NGRAM_LOOKUP_CONSUMED, consumed, consumed + 1, staging, 0, sizeof(uint32_t));
 		state->generation = generation;
-		if (signaled)
-			state->consumed_generation = consumed + 1;
-		// The worker starts before the batch finishes: without a stream, finishing waits for the decode.
-		id<MTLBuffer> const wait_buffer = early ? signal.generation_buffer : nil;
-		const uint32_t wait_value = signal.generation;
-		const int32_t* const rows_data = early ? (const int32_t*)((const uint8_t*)rows_buffer.contents + rows_offset) : 0;
-		uint32_t* const words = (uint32_t*)state->words.contents;
-		[state retain];
-		[wait_buffer retain];
-		[rows_buffer retain];
-		[staging retain];
-		dispatch_async(state->io_queue, ^{
+		dispatch_block_t load = ^{
 			@autoreleasepool {
-				int32_t* const staged_ids = (int32_t*)staging.contents;
-				const int32_t* const checked_ids = staged_ids + row_count;
-				uint8_t* const staged_rows = (uint8_t*)staging.contents + 2 * rows_size;
-				// The previous call's decode reads the staging buffer until it signals.
-				const int writable = _ccv_nnc_ngram_lookup_wait(words + CCV_NNC_MFA_NGRAM_LOOKUP_CONSUMED, consumed);
-				if (writable && wait_buffer && _ccv_nnc_ngram_lookup_wait((const uint32_t*)wait_buffer.contents, wait_value))
-				{
-					memcpy(staged_ids, rows_data, rows_size);
-					_ccv_nnc_ngram_lookup_load(state, staged_ids, (uint32_t)row_count, staged_rows);
-					__atomic_store_n(words + CCV_NNC_MFA_NGRAM_LOOKUP_STAGED, generation, __ATOMIC_RELEASE);
-				}
-				_ccv_nnc_ngram_lookup_publish(words + CCV_NNC_MFA_NGRAM_LOOKUP_READY, generation);
-				// The GPU has read the rows where the lookup runs: unless it found them staged, stage the ones it read.
-				if (_ccv_nnc_ngram_lookup_wait(words + CCV_NNC_MFA_NGRAM_LOOKUP_CHECKED, generation))
-				{
-					if (__atomic_load_n(words + CCV_NNC_MFA_NGRAM_LOOKUP_MISMATCH, __ATOMIC_ACQUIRE) == generation)
-						_ccv_nnc_ngram_lookup_load(state, checked_ids, (uint32_t)row_count, staged_rows);
-				} else
-					fprintf(stderr, "ccv_nnc_ngram_lookup: the GPU did not reach the lookup in a minute; it decodes what was staged\n");
-				// Always publish, so the GPU never waits on a failed read.
-				_ccv_nnc_ngram_lookup_publish(words + CCV_NNC_MFA_NGRAM_LOOKUP_FINAL, generation);
-				[staging release];
-				[rows_buffer release];
-				[wait_buffer release];
-				[state release];
+				if (_ccv_nnc_ngram_lookup_wait((const uint32_t*)state->ids_ready.contents, generation))
+					_ccv_nnc_ngram_lookup_load(state, (uint8_t*)shared.contents + offset, (uint32_t)row_count, head_dim, datatype, stride);
+				else
+					fprintf(stderr, "ccv_nnc_ngram_lookup: the GPU did not reach the lookup in a minute\n");
+				// Always publish, including on a failed read.
+				__atomic_store_n((uint32_t*)state->rows_ready.contents, generation, __ATOMIC_RELEASE);
 			}
-		});
-		ccv_nnc_stream_context_finish_command_batch(stream_context, command_batch);
-		// Without an early read, the worker reads at the check: submit the lookup so the GPU gets there.
-		if (!early && stream_context)
-			ccv_nnc_stream_context_commit(stream_context);
+		};
+		// With no stream and no copy back, the only consumer waiting here is the calling thread.
+		// Enqueue under the lock in generation order, then wait for just this call outside the lock.
+		if (!stream_context && shared == output)
+		{
+			dispatch_block_t const work = dispatch_block_create(0, load);
+			dispatch_async(state->io_queue, work);
+			pthread_mutex_unlock(&state->encode_lock);
+			dispatch_block_wait(work, DISPATCH_TIME_FOREVER);
+			Block_release(work);
+			return CCV_NNC_EXEC_SUCCESS;
+		}
+		dispatch_async(state->io_queue, load);
 		pthread_mutex_unlock(&state->encode_lock);
-		return signaled ? CCV_NNC_EXEC_SUCCESS : CCV_NNC_EXEC_INVALID;
+		// Leave the GPU wait for the next commit.
+		mtl_command_batch_t* const batch = ccv_nnc_stream_context_start_command_batch(stream_context);
+		// Track the CPU write with the wait even if the next consumer is in another encoder.
+		if (shared == output)
+			[(id<MTLComputeCommandEncoder>)batch->command_encoder useResource:output usage:MTLResourceUsageWrite];
+		const int wait_encoded = ccv_nnc_mps_encode_fast_fence_wait_in_command_batch(batch, state->rows_ready, 0, generation);
+		if (wait_encoded && shared != output)
+		{
+			mtl_buffer_t* copies[] = { shared, output };
+			size_t copy_offsets[] = { 0, embeddings->dataof };
+			ccv_nnc_mfa_encode_ngram_lookup_copy(mfa_context, (uint32_t)(output_size_bytes / sizeof(uint32_t)), batch, copies, copy_offsets);
+		}
+		ccv_nnc_stream_context_finish_command_batch(stream_context, batch);
+		return wait_encoded ? CCV_NNC_EXEC_SUCCESS : CCV_NNC_EXEC_INVALID;
 	}
 }
 
