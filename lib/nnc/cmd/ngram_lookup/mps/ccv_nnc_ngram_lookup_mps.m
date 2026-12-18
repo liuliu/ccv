@@ -390,8 +390,7 @@ static int _ccv_nnc_ngram_lookup_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hin
 			ccv_nnc_stream_context_finish_command_batch(stream_context, command_batch);
 			return CCV_NNC_EXEC_SUCCESS;
 		}
-		// The waits and signals below cannot fail to encode once their pipelines exist.
-		if ((uint64_t)total_rows * row_bytes > region.size || !ccv_nnc_mfa_prepare_fast_fence(mfa_context))
+		if ((uint64_t)total_rows * row_bytes > region.size)
 			return CCV_NNC_EXEC_INVALID;
 		MFANGramLookupState* const state = _ccv_nnc_ngram_lookup_state((const ccv_nnc_tensor_t*)table, region, (uint32_t)total_rows, row_bytes, (uint32_t)cache_rows);
 		if (!state)
@@ -400,7 +399,6 @@ static int _ccv_nnc_ngram_lookup_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hin
 		const int datatype = embeddings->info.datatype;
 		const size_t stride = (size_t)head_dim * CCV_GET_DATA_TYPE_SIZE(datatype);
 		const size_t output_size_bytes = row_count * stride;
-		const size_t ids_size = row_count * sizeof(int32_t);
 		if (!output || (size_t)embeddings->dataof > output.length || output_size_bytes > output.length - embeddings->dataof)
 			return CCV_NNC_EXEC_INVALID;
 		// On Intel the output can be private. Only then use a shared buffer and copy the result after the wait.
@@ -409,9 +407,47 @@ static int _ccv_nnc_ngram_lookup_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hin
 		if (!shared)
 			return CCV_NNC_EXEC_INVALID;
 		const size_t offset = shared == output ? embeddings->dataof : 0;
-		// The fast fence indexes the entire ID range in 32-bit words. Reject it before writing any IDs.
-		if (offset / sizeof(uint32_t) + row_count - 1 > UINT32_MAX)
+		// An iPad's GPU restarts once a kernel has waited about half a second, less than a slow read of the file
+		// takes. With the fast fence disabled, the caller waits for the IDs on the CPU and writes the rows before
+		// it encodes their consumers, so no kernel waits on the file.
+		if (ccv_nnc_flags() & CCV_NNC_DISABLE_MFA_NGRAM_LOOKUP_FAST_FENCE)
+		{
+			mtl_command_batch_t* const capture = ccv_nnc_stream_context_start_command_batch(stream_context);
+			mtl_buffer_t* tensors[] = { mpgetbuffer(inputs[1]), shared };
+			size_t offsets[] = { rows->dataof, offset };
+			ccv_nnc_mfa_encode_ngram_lookup_copy(mfa_context, (uint32_t)row_count, capture, tensors, offsets);
+			id<MTLCommandBuffer> const command_buffer = [(id<MTLCommandBuffer>)capture->command_buffer retain];
+			ccv_nnc_stream_context_commit_command_batch(stream_context, capture);
+			[command_buffer waitUntilCompleted];
+			const int captured = command_buffer.status == MTLCommandBufferStatusCompleted;
+			[command_buffer release];
+			uint8_t* const destination = (uint8_t*)shared.contents + offset;
+			if (captured)
+			{
+				// The cache stays the worker's, so the read takes its turn on the queue.
+				dispatch_sync(state->io_queue, ^{
+					_ccv_nnc_ngram_lookup_load(state, destination, (uint32_t)row_count, head_dim, datatype, stride);
+				});
+			} else {
+				// The command buffer failed, as after a GPU restart, and the output holds no IDs to read.
+				memset(destination, 0, output_size_bytes);
+				fprintf(stderr, "ccv_nnc_ngram_lookup: the GPU did not capture the row IDs; the rows decode to zeros\n");
+			}
+			if (shared != output)
+			{
+				mtl_command_batch_t* const batch = ccv_nnc_stream_context_start_command_batch(stream_context);
+				mtl_buffer_t* copies[] = { shared, output };
+				size_t copy_offsets[] = { 0, embeddings->dataof };
+				ccv_nnc_mfa_encode_ngram_lookup_copy(mfa_context, (uint32_t)(output_size_bytes / sizeof(uint32_t)), batch, copies, copy_offsets);
+				ccv_nnc_stream_context_finish_command_batch(stream_context, batch);
+			}
+			return CCV_NNC_EXEC_SUCCESS;
+		}
+		// The fast fence indexes the entire ID range in 32-bit words. Check the range and prepare
+		// the signal and wait pipelines before writing any IDs.
+		if (offset / sizeof(uint32_t) + row_count - 1 > UINT32_MAX || !ccv_nnc_mfa_prepare_fast_fence(mfa_context))
 			return CCV_NNC_EXEC_INVALID;
+		const size_t ids_size = row_count * sizeof(int32_t);
 		// Every capture is committed to the same MPS queue under encode_lock. The GPU advances ids_ready
 		// in that order and the serial queue publishes rows_ready in the same order, even across streams.
 		pthread_mutex_lock(&state->encode_lock);

@@ -781,6 +781,15 @@ static void _ngram_lookup_compare(char* __case_name__, int* __case_result__, ccv
 
 static int _write_file(const uint8_t* const data, const size_t size, const size_t mapped_size, char* const path);
 
+// Runs a file-backed case with the caller waiting for the rows on the CPU instead of a kernel on the GPU.
+static void _with_fast_fence_disabled(void (*const run)(char*, int*), char* __case_name__, int* __case_result__)
+{
+	const uint64_t old_flags = ccv_nnc_flags();
+	ccv_nnc_enable_flag(CCV_NNC_DISABLE_MFA_NGRAM_LOOKUP_FAST_FENCE);
+	run(__case_name__, __case_result__);
+	ccv_nnc_disable_flag(CCV_NNC_DISABLE_MFA_NGRAM_LOOKUP_FAST_FENCE & ~old_flags);
+}
+
 TEST_CASE("n-gram lookup decodes every E4M3 value at every E8M0 scale as the engram reader does")
 {
 	enum { head_dim = 256, row_bytes = 264, table_rows = 256 + 64, N = table_rows + 8 };
@@ -1035,7 +1044,7 @@ static ccv_nnc_tensor_t* _engram_expected(ccv_nnc_tensor_t* const htable, const 
 	return hout;
 }
 
-TEST_CASE("n-gram lookup streams two tables from one file through a row cache")
+static void _ngram_lookup_two_tables_through_a_row_cache(char* __case_name__, int* __case_result__)
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_NGRAM_HASH_FORWARD, CCV_NNC_BACKEND_MPS) && ccv_nnc_cmd_ok(CCV_NNC_NGRAM_LOOKUP_FORWARD, CCV_NNC_BACKEND_MPS));
 	int32_t sizes[2][24], offsets[2][24];
@@ -1285,8 +1294,18 @@ TEST_CASE("n-gram lookup streams two tables from one file through a row cache")
 	ccfree(token_map);
 }
 
+TEST_CASE("n-gram lookup streams two tables from one file through a row cache")
+{
+	_ngram_lookup_two_tables_through_a_row_cache(__case_name__, __case_result__);
+}
+
+TEST_CASE("n-gram lookup streams two tables from one file through a row cache with the fast fence disabled")
+{
+	_with_fast_fence_disabled(_ngram_lookup_two_tables_through_a_row_cache, __case_name__, __case_result__);
+}
+
 // Each lookup captures the IDs where it runs, including writes after the hash or a previous lookup.
-TEST_CASE("n-gram lookup of a file decodes the rows written after the hash")
+static void _ngram_lookup_rows_written_after_the_hash(char* __case_name__, int* __case_result__)
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_NGRAM_HASH_FORWARD, CCV_NNC_BACKEND_MPS) && ccv_nnc_cmd_ok(CCV_NNC_NGRAM_LOOKUP_FORWARD, CCV_NNC_BACKEND_MPS));
 	int32_t sizes[2][24], offsets[2][24];
@@ -1389,6 +1408,16 @@ TEST_CASE("n-gram lookup of a file decodes the rows written after the hash")
 	ccv_nnc_tensor_free(htable);
 	unlink(path);
 	ccfree(token_map);
+}
+
+TEST_CASE("n-gram lookup of a file decodes the rows written after the hash")
+{
+	_ngram_lookup_rows_written_after_the_hash(__case_name__, __case_result__);
+}
+
+TEST_CASE("n-gram lookup of a file decodes the rows written after the hash with the fast fence disabled")
+{
+	_with_fast_fence_disabled(_ngram_lookup_rows_written_after_the_hash, __case_name__, __case_result__);
 }
 
 // The production .engram file: layer 1's table and layer 14's, 384006168 rows of 264 bytes each, back to back in
@@ -1510,7 +1539,7 @@ static void* _ngram_lookup_thread(void* const argument)
 }
 
 // Four threads share one table's state, two create another state at once, and two create one each.
-TEST_CASE("n-gram lookup of a file from many threads")
+static void _ngram_lookup_from_many_threads(char* __case_name__, int* __case_result__)
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_NGRAM_LOOKUP_FORWARD, CCV_NNC_BACKEND_MPS));
 	int32_t sizes[2][24], offsets[2][24];
@@ -1571,6 +1600,16 @@ TEST_CASE("n-gram lookup of a file from many threads")
 	ccv_nnc_tensor_free(gtable);
 	ccv_nnc_tensor_free(htable);
 	unlink(path);
+}
+
+TEST_CASE("n-gram lookup of a file from many threads")
+{
+	_ngram_lookup_from_many_threads(__case_name__, __case_result__);
+}
+
+TEST_CASE("n-gram lookup of a file from many threads with the fast fence disabled")
+{
+	_with_fast_fence_disabled(_ngram_lookup_from_many_threads, __case_name__, __case_result__);
 }
 
 // DeepSeek's Engram as models: the hash, then each layer's lookup of its slice of the rows in its table, a slice of
