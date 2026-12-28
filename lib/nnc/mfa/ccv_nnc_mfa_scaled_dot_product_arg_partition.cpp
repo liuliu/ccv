@@ -304,14 +304,16 @@ static void _ccv_nnc_mfa_encode_candid_aware_sdpap(ccv_nnc_mfa_context_t* contex
 void ccv_nnc_mfa_encode_scaled_dot_product_arg_partition(ccv_nnc_mfa_context_t* context, ccv_nnc_mfa_scaled_dot_product_arg_partition_params_t params, MTL::CommandBatch* command_batch, MTL::Buffer** tensors, size_t* tensor_offsets)
 {
   CCV_NNC_MFA_PRECONDITION(params.kth > 0);
-  CCV_NNC_MFA_PRECONDITION(params.kth <= 1024);
+  CCV_NNC_MFA_PRECONDITION(params.kth <= 2048);
   CCV_NNC_MFA_PRECONDITION(params.compression_ratio > 0);
   CCV_NNC_MFA_PRECONDITION(tensors[0] != nullptr);
   CCV_NNC_MFA_PRECONDITION(tensors[1] != nullptr);
   CCV_NNC_MFA_PRECONDITION(tensors[2] != nullptr);
   CCV_NNC_MFA_PRECONDITION(tensors[3] != nullptr);
 
-  if (params.has_candidates || params.output_candidates || params.sort_indices) {
+  // The two-list merge has room for 2 x 2048 score/index pairs. Use it
+  // for large selections even when the caller needs no candidate pool.
+  if (params.kth > 1024 || params.has_candidates || params.output_candidates || params.sort_indices) {
     _ccv_nnc_mfa_encode_candid_aware_sdpap(context, params, command_batch, tensors, tensor_offsets);
     return;
   }

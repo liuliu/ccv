@@ -110,7 +110,7 @@ static int candidate_compare(const int T, const int C, const int H, const int kt
 	if (malformed == 1 || malformed == 3)
 		for (t = 0; t < T; t++)
 			for (i = 0; i < pool_size; i++)
-				actual_pool->data.i32[t * pool_size + i] = malformed == 3 ? (i % 2 ? -2 : INT_MAX) : i % 5 == 0 ? INT_MAX : (i % 5 == 1 ? -2 : (i % 5 == 2 ? 0 : (pool_size - i) / 2));
+				actual_pool->data.i32[t * pool_size + i] = malformed == 3 ? (i % 2 ? -2 : INT_MAX) : i % 5 == 0 ? INT_MAX : (i % 5 == 1 ? -2 : (i % 5 == 2 ? 0 : (i % 5 == 3 ? (pool_size - i) / 2 : pool_size - 1 - (i - 4))));
 	ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(actual_pool), TENSOR_LIST(pool), 0);
 	ccv_nnc_cmd_exec(cmd, ccv_nnc_no_hint, 0, TENSOR_LIST(hq, hk, hw, actual_pool), TENSOR_LIST(reference), 0);
 	status = ccv_nnc_cmd_exec(cmd, ccv_nnc_no_hint, 0, TENSOR_LIST(q, k, w, pool), TENSOR_LIST(selected), 0);
@@ -157,21 +157,24 @@ TEST_CASE("candidate indexer produces causal pools and restricts readers across 
 		if (mode % 4 == 3) ccv_nnc_enable_flag(CCV_NNC_DISABLE_MFA_GEMM_SPECIALIZING_M); else ccv_nnc_disable_flag(CCV_NNC_DISABLE_MFA_GEMM_SPECIALIZING_M);
 		if (mode % 4 == 2) ccv_nnc_enable_flag(CCV_NNC_DISABLE_MFA); else ccv_nnc_disable_flag(CCV_NNC_DISABLE_MFA);
 		if (mode % 4 == 1) ccv_nnc_enable_flag(CCV_NNC_DISABLE_MFA_NEURAL_ACCELERATORS); else ccv_nnc_disable_flag(CCV_NNC_DISABLE_MFA_NEURAL_ACCELERATORS);
+		const int mps_graph = mode % 4 == 2;
 		for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++)
 		{
 			const int C = sizes[i];
-			REQUIRE_EQ(candidate_compare(17, C, 3, 512, 8, C >= 8192 ? 2048 : 7, 2, C * 2 - 9, CCV_32F, 0, i % 2 ? CCV_TENSOR_FORMAT_NCHW : CCV_TENSOR_FORMAT_NHWC, mode / 4), 0, "source and reader should preserve causal rows, block membership, newest block and padding");
+			REQUIRE_EQ(candidate_compare(17, C, 3, 512, 8, C >= 8192 ? 2048 : (mps_graph ? 17 : 7), 2, C * 2 - 9, CCV_32F, 0, i % 2 ? CCV_TENSOR_FORMAT_NCHW : CCV_TENSOR_FORMAT_NHWC, mode / 4), 0, "source and reader should preserve causal rows, block membership, newest block and padding");
 		}
-		REQUIRE_EQ(candidate_compare(3, 513, 32, 511, 8, 7, 1, 512, CCV_16F, 1, CCV_TENSOR_FORMAT_NHWC, mode / 4), 0, "FP16 readers should ignore duplicate, negative and out-of-range block ids");
-		REQUIRE_EQ(candidate_compare(17, 513, 32, 513, 8, 7, 2, -9, CCV_16BF, 0, CCV_TENSOR_FORMAT_NHWC, mode / 4), 0, "BF16 should handle partially visible and empty causal rows with full-width top-k");
-		REQUIRE_EQ(candidate_compare(3, 4097, 3, 513, 8, 7, 2, 8193, CCV_32F, 1, CCV_TENSOR_FORMAT_NHWC, mode / 4), 0, "candidate-only readers should ignore malformed ids across a wide top-k merge");
+		REQUIRE_EQ(candidate_compare(3, 513, 32, 511, 8, mps_graph ? 17 : 7, 1, 512, CCV_16F, 1, CCV_TENSOR_FORMAT_NHWC, mode / 4), 0, "FP16 readers should ignore duplicate, negative and out-of-range block ids");
+		REQUIRE_EQ(candidate_compare(17, 513, 32, 513, 8, mps_graph ? 17 : 7, 2, -9, CCV_16BF, 0, CCV_TENSOR_FORMAT_NHWC, mode / 4), 0, "BF16 should handle partially visible and empty causal rows with full-width top-k");
+		REQUIRE_EQ(candidate_compare(3, 4097, 3, 513, 8, mps_graph ? 17 : 7, 2, 8193, CCV_32F, 1, CCV_TENSOR_FORMAT_NHWC, mode / 4), 0, "candidate-only readers should ignore malformed ids across a wide top-k merge");
 		REQUIRE_EQ(candidate_compare(3, 17017, 3, 512, 8, 2048, 2, 34000, CCV_32F, 2, CCV_TENSOR_FORMAT_NHWC, mode / 4), 0, "ties should preserve eligibility, uniqueness and mandatory newest-block inclusion");
-		REQUIRE_EQ(candidate_compare(17, 513, 3, 7, 1, 1, 2, 1000, CCV_16F, 0, CCV_TENSOR_FORMAT_NHWC, mode / 4), 0, "a singleton pool should retain only its newest block");
+		if (!mps_graph)
+			REQUIRE_EQ(candidate_compare(17, 513, 3, 7, 1, 1, 2, 1000, CCV_16F, 0, CCV_TENSOR_FORMAT_NHWC, mode / 4), 0, "a singleton pool should retain only its newest block");
 		REQUIRE_EQ(candidate_compare(1, 131073, 3, 512, 8, 2048, 2, 262145, CCV_16F, 0, CCV_TENSOR_FORMAT_NHWC, mode / 4), 0, "long-cache decode should enumerate and normalize a full 2048-block pool");
-		REQUIRE_EQ(candidate_compare(17, 127, 3, 17, 3, 5, 2, 245, CCV_32F, 0, CCV_TENSOR_FORMAT_NHWC, mode / 4), 0, "block size need not divide the reader's key tile");
-		REQUIRE_EQ(candidate_compare(273, 127, 1, 17, 8, 3, 2, 0, CCV_32F, 0, CCV_TENSOR_FORMAT_NHWC, mode / 4), 0, "query tiling must preserve per-query pools and absolute causal offsets");
+		REQUIRE_EQ(candidate_compare(17, 127, 3, 17, 3, mps_graph ? 17 : 5, 2, 245, CCV_32F, 0, CCV_TENSOR_FORMAT_NHWC, mode / 4), 0, "block size need not divide the reader's key tile");
+		REQUIRE_EQ(candidate_compare(273, 127, 1, 17, 8, mps_graph ? 17 : 3, 2, 0, CCV_32F, 0, CCV_TENSOR_FORMAT_NHWC, mode / 4), 0, "query tiling must preserve per-query pools and absolute causal offsets");
 		REQUIRE_EQ(candidate_compare(3, 512, 32, 512, 8, 2048, 2, 1018, CCV_16F, 0, CCV_TENSOR_FORMAT_NHWC, mode / 4), 0, "full-width positions and pools should enumerate each query's causal ids");
 		REQUIRE_EQ(candidate_compare(3, 1024, 3, 1024, 1, 2048, 1, 1021, CCV_32F, 1, CCV_TENSOR_FORMAT_NCHW, mode / 4), 0, "full-width readers should compact malformed pools across all 1024 block bits");
+		REQUIRE_EQ(candidate_compare(3, 2048, 3, 2048, 1, 2048, 1, 2045, CCV_32F, 1, CCV_TENSOR_FORMAT_NCHW, mode / 4), 0, "full-width readers should compact malformed pools across all 2048 block bits");
 		REQUIRE_EQ(candidate_compare(3, 1022, 3, 1024, 3, 2048, 1, 1020, CCV_16BF, 1, CCV_TENSOR_FORMAT_NHWC, mode / 4), 0, "full-width readers should clip retained partial blocks and pad compacted ids");
 		REQUIRE_EQ(candidate_compare(273, 127, 3, 512, 8, 2048, 2, -9, CCV_16F, 1, CCV_TENSOR_FORMAT_NHWC, mode / 4), 0, "full-width reader enumeration must preserve per-query pools and causal offsets across large batches");
 		REQUIRE_EQ(candidate_compare(3, 511, 3, 512, 8, 2048, 1, 510, CCV_32F, 3, CCV_TENSOR_FORMAT_NHWC, mode / 4), 0, "full-width readers should return only padding for an entirely invalid pool");
@@ -336,6 +339,162 @@ TEST_CASE("candidate indexer infers compact pool shapes and validates IO roles")
 	REQUIRE_EQ(ccv_nnc_cmd_bitmask(cmd, 4, 1, &input_mask, 1, &output_mask, 1), 1, "reader should accept a fourth input");
 	cmd.info.scaled_dot_product_arg_partition.candidate_block_size = 0;
 	REQUIRE_EQ(ccv_nnc_cmd_bitmask(cmd, 4, 1, &input_mask, 1, &output_mask, 1), 0, "candidate IO requires a block size");
+}
+
+TEST_CASE("four-head indexer selects 2048 causal rows without a candidate pool")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SCALED_DOT_PRODUCT_ARG_PARTITION_FORWARD, CCV_NNC_BACKEND_MPS));
+	const int T = 5, H = 4, C = 4103, K = 2048;
+	ccv_nnc_tensor_t* const hq = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, T, H, 128), 0);
+	ccv_nnc_tensor_t* const hk = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, C, 128), 0);
+	ccv_nnc_tensor_t* const hw = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, T, H), 0);
+	ccv_nnc_tensor_zero(hq);
+	ccv_nnc_tensor_zero(hk);
+	int i, t, sorted;
+	for (i = 0; i < T * H; i++)
+	{
+		hq->data.f32[i * 128] = 256;
+		hq->data.f32[i * 128 + 1] = 1;
+		hw->data.f32[i] = 1;
+	}
+	// A score strictly increasing with position, represented exactly even in half precision.
+	for (i = 0; i < C; i++)
+	{
+		hk->data.f32[i * 128] = i / 256;
+		hk->data.f32[i * 128 + 1] = i % 256;
+	}
+	ccv_nnc_tensor_t* const q = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32F, T, H, 128), 0);
+	ccv_nnc_tensor_t* const k = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32F, C, 128), 0);
+	ccv_nnc_tensor_t* const w = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32F, T, H), 0);
+	ccv_nnc_tensor_t* const ids = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32S, T, K), 0);
+	ccv_nnc_tensor_t* const actual = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32S, T, K), 0);
+	ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(hq, hk, hw), TENSOR_LIST(q, k, w), 0);
+	for (sorted = 0; sorted < 2; sorted++)
+	{
+		// Exercise the boundary and selection across three nonempty tiles.
+		const int offset = sorted ? C - T : K - 3;
+		ccv_nnc_cmd_t cmd = CMD_SCALED_DOT_PRODUCT_ARG_PARTITION_FORWARD(K, 1, 1, 1, offset);
+		cmd.info.scaled_dot_product_arg_partition.sort_indices = sorted;
+		// Without candidate tensors, even a pool wider than the MFA limit is unused.
+		cmd.info.scaled_dot_product_arg_partition.candidate_block_size = 8;
+		cmd.info.scaled_dot_product_arg_partition.candidate_kth = 4096;
+		REQUIRE_EQ(ccv_nnc_cmd_exec(cmd, ccv_nnc_no_hint, 0, TENSOR_LIST(q, k, w), TENSOR_LIST(ids), 0), CCV_NNC_EXEC_SUCCESS, "select 2048 rows");
+		ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(ids), TENSOR_LIST(actual), 0);
+		for (t = 0; t < T; t++)
+			for (i = 0; i < K; i++)
+			{
+				const int last = offset + t;
+				const int expected = sorted ? last + 1 - K + i : ccv_max(-1, last - i);
+				REQUIRE_EQ(actual->data.i32[t * K + i], expected, "selected row %d of query %d (sorted %d)", i, t, sorted);
+			}
+	}
+	// Mixed signed scores and many exact ties exercise selection at the
+	// boundary. The two active heads reconstruct x = ReLU(x) - ReLU(-x).
+	ccv_nnc_tensor_zero(hq);
+	for (t = 0; t < T; t++)
+	{
+		hq->data.f32[t * H * 128] = 1;
+		hq->data.f32[(t * H + 1) * 128] = -1;
+		hw->data.f32[t * H + 1] = -1;
+	}
+	for (i = 0; i < C; i++)
+		hk->data.f32[i * 128] = (i * 37) % 97 - 57;
+	ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(hq, hk, hw), TENSOR_LIST(q, k, w), 0);
+	ccv_nnc_tensor_t* const expected = ccv_nnc_tensor_new(0, actual->info, 0);
+	const int offsets[] = { -3, K - 3, C - T };
+	const uint64_t flags = ccv_nnc_flags();
+	for (i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i)
+	{
+		ccv_nnc_cmd_t cmd = CMD_SCALED_DOT_PRODUCT_ARG_PARTITION_FORWARD(K, 1, 1, 1, offsets[i]);
+		cmd.info.scaled_dot_product_arg_partition.sort_indices = 1;
+		ccv_nnc_cmd_exec(cmd, ccv_nnc_no_hint, 0, TENSOR_LIST(hq, hk, hw), TENSOR_LIST(expected), 0);
+		int generic;
+		for (generic = 0; generic < 2; ++generic)
+		{
+			if (generic)
+				ccv_nnc_enable_flag(CCV_NNC_DISABLE_MFA_NEURAL_ACCELERATORS);
+			const int status = ccv_nnc_cmd_exec(cmd, ccv_nnc_no_hint, 0, TENSOR_LIST(q, k, w), TENSOR_LIST(ids), 0);
+			if (!(flags & CCV_NNC_DISABLE_MFA_NEURAL_ACCELERATORS))
+				ccv_nnc_disable_flag(CCV_NNC_DISABLE_MFA_NEURAL_ACCELERATORS);
+			REQUIRE_EQ(status, CCV_NNC_EXEC_SUCCESS, "select tied rows");
+			ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(ids), TENSOR_LIST(actual), 0);
+			REQUIRE_TENSOR_EQ(actual, expected, "sorted rows should break ties in position order");
+		}
+	}
+	ccv_nnc_tensor_free(expected);
+	ccv_nnc_tensor_t* const tensors[] = { hq, hk, hw, q, k, w, ids, actual };
+	for (i = 0; i < sizeof(tensors) / sizeof(tensors[0]); i++)
+		ccv_nnc_tensor_free(tensors[i]);
+}
+
+TEST_CASE("full-width reader clears all 2048 block bitset bits across rows")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SCALED_DOT_PRODUCT_ARG_PARTITION_FORWARD, CCV_NNC_BACKEND_MPS));
+	const int T = 256, H = 1, C = 2048, K = 2048, P = 4;
+	ccv_nnc_tensor_t* const hq = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, T, H, 128), 0);
+	ccv_nnc_tensor_t* const hk = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, C, 128), 0);
+	ccv_nnc_tensor_t* const hw = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, T, H), 0);
+	ccv_nnc_tensor_t* const hpool = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32S, T, P), 0);
+	ccv_nnc_tensor_zero(hq);
+	ccv_nnc_tensor_zero(hk);
+	ccv_nnc_tensor_zero(hw);
+	int t, i, generic;
+	for (t = 0; t < T; t++)
+	{
+		int* const row = hpool->data.i32 + t * P;
+		if (t < T / 2)
+		{
+			row[0] = 2047;
+			row[1] = 1024;
+			row[2] = 1535;
+			row[3] = 1024;
+		} else {
+			row[0] = 0;
+			row[1] = -1;
+			row[2] = C;
+			row[3] = 0;
+		}
+	}
+	ccv_nnc_tensor_t* const q = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32F, T, H, 128), 0);
+	ccv_nnc_tensor_t* const k = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32F, C, 128), 0);
+	ccv_nnc_tensor_t* const w = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32F, T, H), 0);
+	ccv_nnc_tensor_t* const pool = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32S, T, P), 0);
+	ccv_nnc_tensor_t* const ids = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32S, T, K), 0);
+	ccv_nnc_tensor_t* const actual = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32S, T, K), 0);
+	ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(hq, hk, hw, hpool), TENSOR_LIST(q, k, w, pool), 0);
+	ccv_nnc_cmd_t cmd = CMD_SCALED_DOT_PRODUCT_ARG_PARTITION_FORWARD(K, 1, 0, 1, 0);
+	cmd.info.scaled_dot_product_arg_partition.candidate_block_size = 1;
+	cmd.info.scaled_dot_product_arg_partition.candidate_kth = P;
+	const uint64_t flags = ccv_nnc_flags();
+	for (generic = 0; generic < 2; ++generic)
+	{
+		if (generic)
+			ccv_nnc_enable_flag(CCV_NNC_DISABLE_MFA_NEURAL_ACCELERATORS);
+		const int status = ccv_nnc_cmd_exec(cmd, ccv_nnc_no_hint, 0, TENSOR_LIST(q, k, w, pool), TENSOR_LIST(ids), 0);
+		if (!(flags & CCV_NNC_DISABLE_MFA_NEURAL_ACCELERATORS))
+			ccv_nnc_disable_flag(CCV_NNC_DISABLE_MFA_NEURAL_ACCELERATORS);
+		REQUIRE_EQ(status, CCV_NNC_EXEC_SUCCESS, "enumerate restricted 2048-row pools");
+		ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(ids), TENSOR_LIST(actual), 0);
+		for (t = 0; t < T; t++)
+		{
+			const int* const row = actual->data.i32 + t * K;
+			if (t < T / 2)
+			{
+				REQUIRE_EQ(row[0], 1024, "row %d slot 0 (generic %d)", t, generic);
+				REQUIRE_EQ(row[1], 1535, "row %d slot 1 (generic %d)", t, generic);
+				REQUIRE_EQ(row[2], 2047, "row %d slot 2 (generic %d)", t, generic);
+				for (i = 3; i < K; i++)
+					REQUIRE_EQ(row[i], -1, "row %d padding %d (generic %d)", t, i, generic);
+			} else {
+				REQUIRE_EQ(row[0], 0, "row %d slot 0 (generic %d)", t, generic);
+				for (i = 1; i < K; i++)
+					REQUIRE_EQ(row[i], -1, "row %d padding %d (generic %d)", t, i, generic);
+			}
+		}
+	}
+	ccv_nnc_tensor_t* const tensors[] = { hq, hk, hw, hpool, q, k, w, pool, ids, actual };
+	for (i = 0; i < sizeof(tensors) / sizeof(tensors[0]); i++)
+		ccv_nnc_tensor_free(tensors[i]);
 }
 
 #include "case_main.h"

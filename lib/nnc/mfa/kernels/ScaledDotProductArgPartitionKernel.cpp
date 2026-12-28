@@ -622,7 +622,7 @@ kernel void index_ids(
   const uint length = options.x;
   const uint mode = options.y; // 0: normalize, 1: sort, 2: enumerate rows, 3: bitset, 4: enumerate blocks, 5: enumerate restricted rows.
   threadgroup int ids[2048];
-  if (mode == 5 && candidate_block_size > 0) { // C <= kth <= 1024: enumerate the pool's eligible rows.
+  if (mode == 5 && candidate_block_size > 0) { // C <= kth <= 2048: enumerate the pool's eligible rows.
     const uint visible = candidate_visible(t, runtime_params);
     const uint blocks = (visible + candidate_block_size - 1) / candidate_block_size;
     // Produced full pools begin with every visible block in order. Check that
@@ -642,7 +642,8 @@ kernel void index_ids(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup atomic_uint* bits = reinterpret_cast<threadgroup atomic_uint*>(ids);
-    if (tid < 32) { atomic_store_explicit(bits + tid, 0, memory_order_relaxed); }
+    const uint words = (blocks + 31) / 32;
+    for (uint i = tid; i < words; i += 256) { atomic_store_explicit(bits + i, 0, memory_order_relaxed); }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = tid; i < candidate_count; i += 256) {
       const int id = input[t * candidate_count + i];
@@ -652,7 +653,7 @@ kernel void index_ids(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint count = 0;
-    for (uint word = 0; word < (blocks + 31) / 32; ++word) {
+    for (uint word = 0; word < words; ++word) {
       count += popcount(atomic_load_explicit(bits + word, memory_order_relaxed)) * candidate_block_size;
     }
     if (visible % candidate_block_size != 0 &&

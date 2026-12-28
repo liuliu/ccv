@@ -131,6 +131,8 @@ static int _ccv_nnc_scaled_dot_product_arg_partition_candidates_graph(const ccv_
 				MPSGraphTensor* const newest = [graph floorWithTensor:[graph divisionWithPrimaryTensor:[graph subtractionWithPrimaryTensor:visible secondaryTensor:[graph constantWithScalar:1 dataType:MPSDataTypeFloat32] name:nil] secondaryTensor:[graph constantWithScalar:block_size dataType:MPSDataTypeFloat32] name:nil] name:nil];
 				MPSGraphTensor* const block_ids = [graph castTensor:[graph coordinateAlongAxis:1 withShape:@[@1, @(blocks)] name:nil] toType:MPSDataTypeFloat32 name:nil];
 				block_scores = [graph selectWithPredicateTensor:[graph equalWithPrimaryTensor:block_ids secondaryTensor:newest name:nil] truePredicateTensor:[graph constantWithScalar:INFINITY dataType:MPSDataTypeFloat32] falsePredicateTensor:block_scores name:nil];
+				// MPSGraph topK with k <= 16 drops -FLT_MAX entries and leaves padded slots unwritten.
+				assert(keep == blocks || keep > 16);
 				NSArray<MPSGraphTensor*>* const top = keep == blocks ? @[[graph sortWithTensor:block_scores axis:1 descending:YES name:nil], [graph argSortWithTensor:block_scores axis:1 descending:YES name:nil]] : [graph topKWithSourceTensor:block_scores k:keep name:nil];
 				MPSGraphTensor* const sentinel = [graph constantWithScalar:blocks dataType:MPSDataTypeInt32];
 				pool = [graph selectWithPredicateTensor:[graph greaterThanWithPrimaryTensor:top[0] secondaryTensor:negative name:nil] truePredicateTensor:top[1] falsePredicateTensor:sentinel name:nil];
@@ -170,6 +172,8 @@ static int _ccv_nnc_scaled_dot_product_arg_partition_candidates_graph(const ccv_
 					selected = [graph sortWithTensor:selected axis:1 descending:NO name:nil];
 				selected = [graph selectWithPredicateTensor:[graph lessThanWithPrimaryTensor:selected secondaryTensor:width name:nil] truePredicateTensor:selected falsePredicateTensor:minus_one name:nil];
 			} else {
+				// MPSGraph topK with k <= 16 drops -FLT_MAX entries and leaves padded slots unwritten.
+				assert(keep == C || keep > 16);
 				NSArray<MPSGraphTensor*>* const top = keep == C ? @[[graph sortWithTensor:scores axis:1 descending:YES name:nil], [graph argSortWithTensor:scores axis:1 descending:YES name:nil]] : [graph topKWithSourceTensor:scores k:keep name:nil];
 				selected = [graph selectWithPredicateTensor:[graph greaterThanWithPrimaryTensor:top[0] secondaryTensor:negative name:nil] truePredicateTensor:top[1] falsePredicateTensor:width name:nil];
 				if (cmd.info.scaled_dot_product_arg_partition.sort_indices)
@@ -233,10 +237,11 @@ static int _ccv_nnc_scaled_dot_product_arg_partition_forw(const ccv_nnc_cmd_t cm
 	assert(selected->info.dim[1] == kth);
 	assert(kth > 0);
 	assert(compression_ratio > 0);
-	const int block_size = cmd.info.scaled_dot_product_arg_partition.candidate_block_size;
-	const int pool_size = cmd.info.scaled_dot_product_arg_partition.candidate_kth;
-	const int extended = input_size == 4 || output_size == 2 || cmd.info.scaled_dot_product_arg_partition.sort_indices;
-	if (input_size == 4 || output_size == 2)
+	const int has_candidate_io = input_size == 4 || output_size == 2;
+	const int block_size = has_candidate_io ? cmd.info.scaled_dot_product_arg_partition.candidate_block_size : 0;
+	const int pool_size = has_candidate_io ? cmd.info.scaled_dot_product_arg_partition.candidate_kth : 0;
+	const int extended = has_candidate_io || cmd.info.scaled_dot_product_arg_partition.sort_indices;
+	if (has_candidate_io)
 	{
 		assert(input_size == 3 || output_size == 1);
 		assert(block_size > 0 && pool_size > 0);
@@ -276,7 +281,7 @@ static int _ccv_nnc_scaled_dot_product_arg_partition_forw(const ccv_nnc_cmd_t cm
 			}
 		}
 		// Both score shaders tile over H, but their dot-product width is fixed at 128.
-		if (use_mfa && (D != 128 || kth > 1024 || (extended && pool_size > 2048)))
+		if (use_mfa && (D != 128 || kth > 2048 || pool_size > 2048))
 			use_mfa = false;
 		if (use_mfa)
 		{

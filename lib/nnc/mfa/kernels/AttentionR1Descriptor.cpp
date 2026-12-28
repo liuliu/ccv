@@ -37,16 +37,14 @@ AttentionR1Descriptor AttentionR1Descriptor::select(
     uint32_t R,
     bool isCausal,
     uint32_t batchDimension,
-    uint32_t coreCount) noexcept
+    uint32_t coreCount,
+    bool allowRowSplitting) noexcept
 {
   AttentionR1Descriptor descriptor;
   descriptor.memoryPrecision = memoryPrecision;
-  descriptor.C = C;
   descriptor.Hq = Hq;
   descriptor.Hk = Hk;
   descriptor.D = D;
-  descriptor.R = R;
-  descriptor.isCausal = isCausal && R > 1;
   descriptor.scale = scale;
   descriptor.loadC = loadC;
   descriptor.attentionSinks = attentionSinks;
@@ -65,13 +63,10 @@ AttentionR1Descriptor AttentionR1Descriptor::select(
   // register footprint while halving K/V loads for each pair.
   descriptor.headsPerSIMD = D == 128 && headsPerGroup % 2 == 0 ? 2 : 1;
   descriptor.headsPerGroup = headsPerGroup;
-  // A SIMD group holds up to four D=128 queries or two D=256 ones, rows as well as heads, and
-  // reads each key and value once for all of them. Rows split evenly over the fewest groups.
-  const uint32_t maxRowsPerSIMD = std::max(1u, (D == 128 ? 4u : 2u) / descriptor.headsPerSIMD);
-  const uint32_t rowGroups = (R + maxRowsPerSIMD - 1) / maxRowsPerSIMD;
-  descriptor.rowsPerSIMD = (R + rowGroups - 1) / rowGroups;
-  descriptor.simdgroups = headsPerGroup / descriptor.headsPerSIMD * rowGroups;
-  descriptor.workgroups = 1;
+  // For causal verification, use the same reduction as decoding each query
+  // separately. Adjacent queries can share a dispatch until the reduction changes.
+  const bool matchDecode = allowRowSplitting && isCausal && C >= R;
+  const uint32_t reductionRows = matchDecode ? 1 : R;
   const uint64_t groupsPerPartition = uint64_t(batchDimension) * (Hq / headsPerGroup);
   const uint32_t cores = coreCount ? coreCount : 32;
   // Pairing halves the SIMD count in a workgroup; supply more workgroups
@@ -88,43 +83,65 @@ AttentionR1Descriptor AttentionR1Descriptor::select(
   // extra KV splits reduce its serial latency. This traversal limit does not
   // decrease with batch size and can dominate the other split budgets. Scratch
   // stores D+2 floats per query/head/partition, capped at 1024 partitions.
-  const uint64_t independentQueries = uint64_t(batchDimension) * R * Hq;
+  const uint64_t independentQueries = uint64_t(batchDimension) * reductionRows * Hq;
   const uint32_t rowsPerPartition = descriptor.headsPerSIMD == 2 || independentQueries < cores ? 128 : 256;
-  const uint64_t traversalWork = uint64_t(C) * cores * R * descriptor.headsPerSIMD;
-  if (R > 1) {
-    // A SIMD group's rows share each key it reads, so a traversal costs little next to merging
-    // R * Hq partial outputs for each partition: at least 64 partitions, of at most 640 keys.
-    // On M5 Ultra, 8 rows of 48 heads over 8: 1,024 partitions took 1.6-2.4x as long at 8K-32K.
-    while (descriptor.workgroups < 1024 && descriptor.workgroups * 16 < C &&
-        (descriptor.workgroups < 64 || uint64_t(descriptor.workgroups) * 640 < C))
-      descriptor.workgroups *= 2;
-  } else {
-    while (descriptor.workgroups < 1024 && descriptor.workgroups <= C / 16 &&
-        (groupsPerPartition * descriptor.workgroups < targetGroups ||
-         uint64_t(C) > uint64_t(rowsPerPartition) * descriptor.workgroups ||
-         4ull * descriptor.workgroups * descriptor.workgroups * batchDimension * Hq < traversalWork))
-      descriptor.workgroups *= 2;
+  for (uint32_t rows = reductionRows; rows <= R; ++rows) {
+    const uint32_t columns = C - (R - rows);
+    uint32_t workgroups = 1;
+    // Share short KV traversals among 16 SIMD streams per query/head. Allow
+    // up to sixteen rows per stream when at most two workgroups per core run.
+    const bool cooperative = columns >= 8 && columns <= 16 * 16 &&
+        (columns <= 16 * 4 || independentQueries <= uint64_t(cores) * 2);
+    if (!cooperative) {
+      if (reductionRows > 1) {
+        // A SIMD group's rows share each key it reads, so a traversal costs little next to merging
+        // R * Hq partial outputs for each partition: at least 64 partitions, of at most 640 keys.
+        // On M5 Ultra, 8 rows of 48 heads over 8: 1,024 partitions took 1.6-2.4x as long at 8K-32K.
+        while (workgroups < 1024 && workgroups * 16 < columns &&
+            (workgroups < 64 || uint64_t(workgroups) * 640 < columns))
+          workgroups *= 2;
+      } else {
+        const uint64_t traversalWork = uint64_t(columns) * cores * descriptor.headsPerSIMD;
+        while (workgroups < 1024 && workgroups <= columns / 16 &&
+            (groupsPerPartition * workgroups < targetGroups ||
+             uint64_t(columns) > uint64_t(rowsPerPartition) * workgroups ||
+             4ull * workgroups * workgroups * batchDimension * Hq < traversalWork))
+          workgroups *= 2;
+      }
+    }
+    const Mode mode = cooperative ? Mode::cooperative : workgroups == 1 ? Mode::direct : Mode::splitReduce;
+    if (rows > reductionRows && (descriptor.mode != mode || descriptor.workgroups != workgroups))
+      break;
+    descriptor.C = columns;
+    descriptor.R = rows;
+    descriptor.mode = mode;
+    descriptor.workgroups = workgroups;
   }
+  descriptor.isCausal = isCausal && descriptor.R > 1;
+  if (descriptor.mode == Mode::cooperative) {
+    // The cooperative merge reads one SIMD group's statistics per lane, so SIMDGroups <= 32.
+    descriptor.simdgroups = 16;
+    descriptor.headsPerSIMD = 1;
+    descriptor.rowsPerSIMD = 1;
+    descriptor.reductionSIMDGroups = 1;
+    return descriptor;
+  }
+  // A SIMD group holds up to four D=128 queries or two D=256 ones, rows as well as heads, and
+  // reads each key and value once for all of them. Rows split evenly over the fewest groups.
+  const uint32_t maxRowsPerSIMD = std::max(1u, (D == 128 ? 4u : 2u) / descriptor.headsPerSIMD);
+  const uint32_t rowGroups = (descriptor.R + maxRowsPerSIMD - 1) / maxRowsPerSIMD;
+  descriptor.rowsPerSIMD = (descriptor.R + rowGroups - 1) / rowGroups;
+  // Four queries per SIMD switch to scattered keys in AttentionR1Kernel.
+  // Preserve decode's contiguous key order while still sharing KV loads.
+  if (matchDecode && descriptor.rowsPerSIMD * descriptor.headsPerSIMD == 4)
+    descriptor.rowsPerSIMD /= 2;
+  descriptor.simdgroups = headsPerGroup / descriptor.headsPerSIMD *
+      ((descriptor.R + descriptor.rowsPerSIMD - 1) / descriptor.rowsPerSIMD);
   // Spread the vector merge across SIMD groups, retaining at least four
   // partials per SIMD when possible. Large splits amortize a wider reduction;
   // otherwise bound its shared memory at 16 KiB for D=256.
   const uint32_t reductionLimit = descriptor.workgroups >= 512 ? 32 : 16;
   descriptor.reductionSIMDGroups = std::min(reductionLimit, std::max(4u, descriptor.workgroups / 4));
-  descriptor.mode = descriptor.workgroups == 1 ? Mode::direct : Mode::splitReduce;
-  // Share short KV traversals among 16 SIMD streams in one workgroup per
-  // query/head. Up to four rows per stream amortizes the merge even with
-  // many queries. Allow up to sixteen rows when at most two workgroups per
-  // core must run; larger batches benefit from grouped-query cache reuse.
-  if (C >= 8 && C <= 16 * 16 &&
-      (C <= 16 * 4 || uint64_t(batchDimension) * R * Hq <= uint64_t(cores) * 2)) {
-    descriptor.mode = Mode::cooperative;
-    // The cooperative merge reads one SIMD group's statistics per lane, so SIMDGroups <= 32.
-    descriptor.simdgroups = 16;
-    descriptor.headsPerSIMD = 1;
-    descriptor.rowsPerSIMD = 1;
-    descriptor.workgroups = 1;
-    descriptor.reductionSIMDGroups = 1;
-  }
   return descriptor;
 }
 

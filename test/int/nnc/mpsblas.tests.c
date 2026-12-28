@@ -9616,7 +9616,7 @@ TEST_CASE("scaled dot product attention mps decode with a -inf sink and a closed
 	}
 }
 
-TEST_CASE("scaled dot product attention R1 and R2 mps decode cache transitions")
+TEST_CASE("scaled dot product attention R1 mps decode cache transitions")
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SCALED_DOT_PRODUCT_ATTENTION_FORWARD, CCV_NNC_BACKEND_MPS));
 	const struct { int B, R, C, Hq, Hk, D, large_v; } cases[] = {
@@ -9635,6 +9635,14 @@ TEST_CASE("scaled dot product attention R1 and R2 mps decode cache transitions")
 		{ 2, 2, 8192, 16, 4, 256, 1 }, // Large finite V must not overflow unnormalized partials.
 		{ 1, 1, 65537, 8, 2, 256, 0 }, // 1024 partitions, 32-SIMD reduction and a KV tail.
 		{ 1, 2, 65537, 8, 2, 256, 0 }, // At least 512 partitions on 10/40/80-core devices.
+		{ 1, 2, 8, 16, 1, 256, 0 },
+		{ 1, 3, 257, 16, 1, 256, 0 }, // Cross the cooperative reduction limit.
+		{ 1, 4, 512, 16, 1, 256, 0 }, // A partition count can change on the last row.
+		{ 1, 3, 1031, 16, 1, 256, 0 },
+		{ 1, 5, 258, 24, 8, 128, 0 }, // Odd GQA ratio across a cooperative transition.
+		{ 1, 8, 1031, 16, 4, 128, 0 }, // Paired heads can change key order across rows.
+		{ 1, 6, 8192, 16, 4, 256, 0 }, // Same single-row reduction throughout the block.
+		{ 1, 7, 513, 8, 8, 128, 0 }, // No KV head sharing.
 		{ 2, 2, 257, 7, 1, 256, 0 }, // GQA ratio does not divide eight.
 		{ 2, 1, 7, 8, 2, 128, 0 }, // Revisit the direct pipeline after splits.
 	};
@@ -9712,6 +9720,23 @@ TEST_CASE("scaled dot product attention R1 and R2 mps decode cache transitions")
 				{
 					REQUIRE_EQ(storage_data[i], 0x4242, "decode should preserve prefix");
 					REQUIRE_EQ(storage_data[offset + q_count + i], 0x4242, "decode should preserve suffix");
+				}
+				// Verify the in-place FP16 and BF16 block against the same queries decoded separately.
+				if (is_causal && B == 1 && C >= R && R > 1)
+				{
+					ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(q_input), TENSOR_LIST((ccv_nnc_tensor_t*)gpu_q), 0);
+					q_input_info.dim[1] = 1;
+					for (int r = 0; r < R; r++)
+					{
+						kv_input_info.dim[1] = C - R + 1 + r;
+						ccv_nnc_tensor_view_t qr = ccv_nnc_tensor_view(gpu_storage, q_input_info, DIM_ALLOC(0, r + 1, 0, 0), DIM_ALLOC(R * Hq * D, Hq * D, D, 1));
+						ccv_nnc_tensor_view_t kr = ccv_nnc_tensor_view(gpu_k, kv_input_info, DIM_ALLOC(0, 0, 0, 0), DIM_ALLOC(C * Hk * D, Hk * D, D, 1));
+						ccv_nnc_tensor_view_t vr = ccv_nnc_tensor_view(gpu_v, kv_input_info, DIM_ALLOC(0, 0, 0, 0), DIM_ALLOC(C * Hk * D, Hk * D, D, 1));
+						const int result = ccv_nnc_cmd_exec(cmd, ccv_nnc_no_hint, 0, TENSOR_LIST((ccv_nnc_tensor_t*)&qr, (ccv_nnc_tensor_t*)&kr, (ccv_nnc_tensor_t*)&vr), TENSOR_LIST((ccv_nnc_tensor_t*)&qr), 0);
+						REQUIRE_EQ(result, CCV_NNC_EXEC_SUCCESS, "single-row causal decode should execute");
+					}
+					ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST((ccv_nnc_tensor_t*)gpu_q), TENSOR_LIST(q_input), 0);
+					REQUIRE_ARRAY_EQ(uint16_t, (uint16_t*)q_input->data.f16, storage_data + offset, q_count, "causal block and serial decode should agree at C=%d", C);
 				}
 				ccv_nnc_tensor_free(gpu_v);
 				ccv_nnc_tensor_free(gpu_k);

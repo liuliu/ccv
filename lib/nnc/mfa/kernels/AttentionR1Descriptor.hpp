@@ -105,6 +105,8 @@ struct AttentionR1Descriptor {
 
   bool operator==(const AttentionR1Descriptor& rhs) const;
 
+  // When row splitting is allowed, R and C describe the first group of rows
+  // with a common decode reduction. Pass the remaining rows with the same C.
   static AttentionR1Descriptor select(
       GEMMOperandPrecision memoryPrecision,
       uint32_t C,
@@ -117,7 +119,8 @@ struct AttentionR1Descriptor {
       uint32_t R,
       bool isCausal,
       uint32_t batchDimension,
-      uint32_t coreCount) noexcept;
+      uint32_t coreCount,
+      bool allowRowSplitting = false) noexcept;
 
   std::pair<AttentionR1KernelDescriptor, PipelineValue<AttentionR1Kernel>*> findKernel(
       MTL::Device* const device,

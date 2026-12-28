@@ -121,14 +121,19 @@ void ccv_nnc_mfa_encode_attention(mfa::context* context, ccv_nnc_mfa_attention_p
         (hash.D == 128 || hash.D == 256) &&
         hash.Hk > 0 &&
         (hash.Hq % hash.Hk) == 0;
-    if (useAttentionR1) {
+    for (uint32_t firstRow = 0; useAttentionR1 && firstRow < hash.R;) {
       // The keys the rows read, and where they start in the bound keys and values (FP16 or BF16):
       // with a sliding window, the last row's window and the R - 1 keys before it.
       const uint32_t keyCount = hash.sliding_window > 0 && hash.sliding_window + hash.R - 1 < hash.C ? hash.sliding_window + hash.R - 1 : hash.C;
       const size_t keyOffset = (size_t)(hash.C - keyCount) * hash.Hk * hash.D * 2;
+      // A range of query rows must remain contiguous, with no per-row side inputs.
+      const bool allowRowSplitting = batch_sizes[0] == 1 && !hash.masked && !hash.attention_sinks &&
+          !hash.sliding_window && !hash.relative_bias_extent;
+      const size_t queryOffset = size_t(firstRow) * hash.Hq * hash.D * sizeof(uint16_t);
       AttentionR1Descriptor attentionDesc = AttentionR1Descriptor::select(
           attentionR1Precision, keyCount, hash.Hq, hash.Hk, hash.D, hash.alpha, true, hash.attention_sinks,
-          hash.R, hash.is_causal, batch_sizes[0], context->device_properties.coreCount);
+          hash.R - firstRow, hash.is_causal, batch_sizes[0], context->device_properties.coreCount, allowRowSplitting);
+      firstRow += attentionDesc.R;
       attentionDesc.sinksPerQuery = hash.sinks_per_query;
       attentionDesc.relativeBiasExtent = hash.relative_bias_extent;
       // Rows start their windows at different keys only when the keys exceed a window.
@@ -154,11 +159,11 @@ void ccv_nnc_mfa_encode_attention(mfa::context* context, ccv_nnc_mfa_attention_p
         if (hash.attention_sinks) {
           encoder->useResource(tensors[8], MTL::ResourceUsageRead);
         }
-        encoder->setBuffer(tensors[0], tensor_offsets[0], 0);
+        encoder->setBuffer(tensors[0], tensor_offsets[0] + queryOffset, 0);
         encoder->setBuffer(tensors[1], tensor_offsets[1] + keyOffset, 1);
         encoder->setBuffer(tensors[2], tensor_offsets[2] + keyOffset, 2);
-        encoder->setBuffer(tensors[3], tensor_offsets[3], 3);
-        encoder->setBytes(&keyCount, sizeof(keyCount), 4);
+        encoder->setBuffer(tensors[3], tensor_offsets[3] + queryOffset, 3);
+        encoder->setBytes(&attentionDesc.C, sizeof(attentionDesc.C), 4);
         if (hash.attention_sinks) {
           encoder->setBuffer(tensors[8], tensor_offsets[8], 19);
           encoder->setBytes(&params.sink_head_stride, sizeof(params.sink_head_stride), 20);
@@ -173,15 +178,15 @@ void ccv_nnc_mfa_encode_attention(mfa::context* context, ccv_nnc_mfa_attention_p
         }
         encoder->dispatchThreadgroups(
             attentionDesc.mode == AttentionR1Descriptor::Mode::cooperative
-                ? MTL::Size(hash.Hq, batch_sizes[0], hash.R)
+                ? MTL::Size(hash.Hq, batch_sizes[0], attentionDesc.R)
                 : MTL::Size(hash.Hq / attentionDesc.headsPerGroup, batch_sizes[0], 1),
             MTL::Size(threadgroupSize, 1, 1));
         command_batch->finishCommand(encoder);
-        return;
+        continue;
       }
 
       const size_t partialBytes =
-          (size_t)batch_sizes[0] * hash.R * hash.Hq * attentionDesc.workgroups * (hash.D + 2) * sizeof(float);
+          (size_t)batch_sizes[0] * attentionDesc.R * hash.Hq * attentionDesc.workgroups * (hash.D + 2) * sizeof(float);
       auto scratch = context->request_scratch(partialBytes);
       auto encoder = command_batch->startCommand();
       encoder->setComputePipelineState(pipeline.get());
@@ -193,11 +198,11 @@ void ccv_nnc_mfa_encode_attention(mfa::context* context, ccv_nnc_mfa_attention_p
       if (hash.attention_sinks) {
         encoder->useResource(tensors[8], MTL::ResourceUsageRead);
       }
-      encoder->setBuffer(tensors[0], tensor_offsets[0], 0);
+      encoder->setBuffer(tensors[0], tensor_offsets[0] + queryOffset, 0);
       encoder->setBuffer(tensors[1], tensor_offsets[1] + keyOffset, 1);
       encoder->setBuffer(tensors[2], tensor_offsets[2] + keyOffset, 2);
       encoder->setBuffer(scratch, 0, 3);
-      encoder->setBytes(&keyCount, sizeof(keyCount), 4);
+      encoder->setBytes(&attentionDesc.C, sizeof(attentionDesc.C), 4);
       if (hash.attention_sinks) {
         encoder->setBuffer(tensors[8], tensor_offsets[8], 19);
         encoder->setBytes(&params.sink_head_stride, sizeof(params.sink_head_stride), 20);
@@ -222,13 +227,14 @@ void ccv_nnc_mfa_encode_attention(mfa::context* context, ccv_nnc_mfa_attention_p
       reduceEncoder->useResource(scratch, MTL::ResourceUsageRead);
       reduceEncoder->useResource(tensors[3], MTL::ResourceUsageWrite);
       reduceEncoder->setBuffer(scratch, 0, 0);
-      reduceEncoder->setBuffer(tensors[3], tensor_offsets[3], 1);
+      reduceEncoder->setBuffer(tensors[3], tensor_offsets[3] + queryOffset, 1);
       reduceEncoder->dispatchThreadgroups(
-          MTL::Size(hash.Hq, batch_sizes[0], hash.R),
+          MTL::Size(hash.Hq, batch_sizes[0], attentionDesc.R),
           MTL::Size(32 * attentionDesc.reductionSIMDGroups, 1, 1));
       command_batch->finishCommand(reduceEncoder);
-      return;
     }
+    if (useAttentionR1)
+      return;
     if (params.type == 0 && params.use_neural_accelerators && params.use_quantized_attention) {
       NAInt8AttentionDescriptor attentionDesc;
       attentionDesc.quantizePV = params.quantize_pv;
