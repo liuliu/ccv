@@ -986,10 +986,11 @@ kernel void segmented_int8_gemv(
   uint tiisg [[thread_index_in_simdgroup]]
 ) {
   constexpr uint ROWS = )";
-  shader += std::to_string(kSegmentedInt8GemvRowsPerSIMDGroup);
+  const uint32_t simdgroups = segmentedInt8GemvSIMDGroupsPerThreadgroup(format);
+  shader += std::to_string(segmentedInt8GemvRowsPerThreadgroup(format) / simdgroups);
   shader += R"(;
   constexpr uint S = )";
-  shader += std::to_string(kSegmentedInt8GemvSIMDGroupsPerThreadgroup);
+  shader += std::to_string(simdgroups);
   shader += R"(;
   const uint rows_per_threadgroup = ROWS * S;
   const uint threadgroups_per_route = (nrows + rows_per_threadgroup - 1u) / rows_per_threadgroup;
@@ -1023,6 +1024,45 @@ kernel void segmented_int8_gemv(
   const uint rb = (tgpig * S + sgitg) * ROWS;
   if (rb >= nrows)
     return;
+)";
+  if (format == CCV_NNC_QX_8I_ROWWISE_MXFP4) {
+    shader += R"(
+  // Each lane reads eight activations and reuses them across four weight rows.
+  device const real4* y4 = (device const real4*)src1;
+  const ulong first = ((ulong)expert * nrows + rb) * groups_per_row;
+  // Sixteen 130-bit groups occupy 260 bytes. Rebase on a whole block so
+  // the inner loop can use 32-bit group indices even for large expert banks.
+  src0 += (first >> 4) * 260ul;
+  const uint base = uint(first & 15ul);
+  float sums[ROWS] = {};
+  for (uint col = tiisg * 2; col < ncols / 4; col += 64) {
+    const float4 x = float4(y4[col]);
+    const float4 y = col + 1 < ncols / 4 ? float4(y4[col + 1]) : float4(0);
+    for (uint i = 0; i < ROWS; ++i) {
+      if (nrows % ROWS == 0 || rb + i < nrows) {
+        float4 lo, hi;
+        const uint group = base + i * groups_per_row + col / 8;
+        const float scale = mxfp4_eight(src0, group, (col / 2) % 4, lo, hi);
+        sums[i] += scale * (dot(lo, x) + dot(hi, y));
+      }
+    }
+  }
+  for (uint i = 0; i < ROWS; ++i) {
+    const float sum = simd_sum(sums[i]);
+    if (tiisg == i && rb + i < nrows) {
+      float value = sum * (float)scales[rb + i];
+)";
+    if (fusedBias)
+      shader += "      value += (float)bias[(ulong)expert * nrows + rb + i];\n";
+    shader += R"(
+      dst[rb + i] = (real)value;
+    }
+  }
+}
+)";
+    return;
+  }
+  shader += R"(
   const bool active1 = rb + 1 < nrows;
   device const real4* y4 = (device const real4*)src1;
 

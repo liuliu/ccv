@@ -259,34 +259,64 @@ MTL::Size Dequantize8iRowwiseXKernel::gridSize(uint32_t dispatchItems) const noe
 	return MTL::Size((dispatchItems + 255) / 256, 1, 1);
 }
 
-std::string Dequantize8iRowwiseXKernel::createFP4UnitSource(const uint32_t format) noexcept
+std::string Dequantize8iRowwiseXKernel::createFP4PairSource(const uint32_t format, const bool packed) noexcept
 {
 	// A byte selects two signed E2M1 values, doubled to match the rowwise integer decoder.
-	// Keep the table independent of the group scale so both GEMVs need only 1 KiB.
 	constexpr int levels[] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
-	std::string shader = "constant half2 fp4_pairs[256] = {";
+	std::string shader = packed ? "constant ushort fp4_pairs[256] = {" : "constant half2 fp4_pairs[256] = {";
 	for (int i = 0; i < 256; ++i)
 	{
 		if (i % 8 == 0)
 			shader += "\n  ";
-		shader += "half2(" + std::to_string(levels[i & 15]) + "," + std::to_string(levels[i >> 4]) + "),";
+		const int lo = levels[i & 15], hi = levels[i >> 4];
+		if (packed)
+			shader += std::to_string(uint8_t(lo) | (uint32_t(uint8_t(hi)) << 8)) + "u,";
+		else
+			shader += "half2(" + std::to_string(lo) + "," + std::to_string(hi) + "),";
 	}
-	shader += R"(
-};
+	shader += "\n};\n";
+	if (format == CCV_NNC_QX_8I_ROWWISE_MXFP4)
+		shader += R"(
+// A 130-bit group spans five words starting at any even bit in the first.
+// The exponent fits in the fifth word. The payload is padded to 128 bytes.
+template <typename Index>
+inline uchar4 mxfp4_codes(device const uchar* source, Index group, uint i, thread uint& exponent)
+{
+  const uint shift = uint(group & Index(15)) * 2u;
+  device const packed_uchar4* p = (device const packed_uchar4*)source + group * Index(4) + (group >> 4);
+  exponent = (as_type<uint>(p[4]) >> shift) & 3u;
+  // Split the left shift to avoid shifting by 32 for aligned groups.
+  return as_type<uchar4>((as_type<uint>(p[i]) >> shift) | ((as_type<uint>(p[i + 1]) << 1u) << (31u - shift)));
+}
+)";
+	return shader;
+}
 
+std::string Dequantize8iRowwiseXKernel::createFP4UnitSource(const uint32_t format) noexcept
+{
+	std::string shader = createFP4PairSource(format, false);
+	if (format == CCV_NNC_QX_8I_ROWWISE_MXFP4)
+		shader += R"(
+template <typename Index>
+inline float mxfp4_eight(device const uchar* source, Index group, uint i, thread float4& lo, thread float4& hi)
+{
+  uint exponent;
+  const uchar4 bytes = mxfp4_codes(source, group, i, exponent);
+  lo = float4(half4(fp4_pairs[bytes.x], fp4_pairs[bytes.y]));
+  hi = float4(half4(fp4_pairs[bytes.z], fp4_pairs[bytes.w]));
+  return float(1u << exponent);
+}
+)";
+	shader += R"(
 inline void fp4_unit_values(device const uchar* source, ulong group, thread float4* w)
 {
 )";
 	if (format == CCV_NNC_QX_8I_ROWWISE_MXFP4)
 		shader += R"(
-  // A 130-bit group can start at bit 0, 2, 4 or 6, even in the first row of an expert.
-  device const uchar* p = source + group * 16ul + (group >> 2);
-  const uint shift = uint(group & 3ul) * 2u;
-  const half scale = half(1u << ((p[16] >> shift) & 3u));
-  for (uint i = 0; i < 8; ++i) {
-    const uint bits = (uint(p[2*i]) | (uint(p[2*i+1]) << 8) | (uint(p[2*i+2]) << 16)) >> shift;
-    const half4 x = half4(fp4_pairs[bits & 255u], fp4_pairs[(bits >> 8) & 255u]);
-    w[i] = float4(x * scale);
+  for (uint i = 0; i < 4; ++i) {
+    const float scale = mxfp4_eight(source, group, i, w[2 * i], w[2 * i + 1]);
+    w[2 * i] *= scale;
+    w[2 * i + 1] *= scale;
   }
 )";
 	else

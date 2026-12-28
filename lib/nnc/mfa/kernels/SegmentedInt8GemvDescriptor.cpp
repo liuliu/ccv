@@ -232,5 +232,7 @@ uint32_t segmentedInt8GemvRowsPerThreadgroup(const uint32_t format)
   // TMCQ / FTQ: one 16-row tile row per threadgroup, its SIMD groups splitting K.
   if (ccv_nnc_mfa_tiled_rate(format))
     return 16;
-  return kSegmentedInt8GemvRowsPerSIMDGroup * segmentedInt8GemvSIMDGroupsPerThreadgroup(format);
+  // MXFP4 shares one activation slice over four output rows.
+  const uint32_t rows = format == CCV_NNC_QX_8I_ROWWISE_MXFP4 ? 4 : kSegmentedInt8GemvRowsPerSIMDGroup;
+  return rows * segmentedInt8GemvSIMDGroupsPerThreadgroup(format);
 }

@@ -20,7 +20,10 @@ struct Dequantize8iRowwiseXKernel {
 	// Metal source defining decode_group(source, group_index, q8) for one packed format, shared with fused kernels.
 	static std::string createDecodeGroupSource(uint32_t format) noexcept;
 
-	// Decode one group at a time for GEMV and segmented GEMV.
+	// FP4 pair lookup and MXFP4 word extraction. Register tiles use two packed signed bytes per pair.
+	static std::string createFP4PairSource(uint32_t format, bool packed) noexcept;
+
+	// Decode one group at a time for GEMV and segmented SwiGLU.
 	static std::string createFP4UnitSource(uint32_t format) noexcept;
 
 private:

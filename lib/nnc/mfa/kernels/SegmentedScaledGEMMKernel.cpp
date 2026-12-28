@@ -185,20 +185,20 @@ uint32_t SegmentedScaledGEMMKernel::maxTileRecords(uint32_t originalM, uint32_t 
   return bincount * (tilesPerBin > 0 ? tilesPerBin : 1u);
 }
 
-// IQ2_XXS, Q2_K, Q4_K, IQ3_XXS, TMCQ and static-rate FTQ expand weight fragments in registers.
+// IQ2_XXS, Q2_K, Q4_K, IQ3_XXS, MXFP4, TMCQ and static-rate FTQ expand weight fragments in registers.
 // A SIMD group's 32 weight rows are two whole TMCQ/FTQ tile rows, and a lane's 16 consecutive K values
 // one row of a tile.
 bool SegmentedScaledGEMMKernel::usesRegisterTiles(const uint32_t format) noexcept
 {
   return format == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS || format == CCV_NNC_QX_8I_ROWWISE_Q2_K || format == CCV_NNC_QX_8I_ROWWISE_Q4_K ||
-    format == CCV_NNC_QX_8I_ROWWISE_IQ3_XXS || ccv_nnc_mfa_tiled_rate(format);
+    format == CCV_NNC_QX_8I_ROWWISE_IQ3_XXS || format == CCV_NNC_QX_8I_ROWWISE_MXFP4 || ccv_nnc_mfa_tiled_rate(format);
 }
 
 bool SegmentedScaledGEMMKernel::supportsPackedShape(uint32_t format, uint32_t N, uint32_t K) noexcept
 {
-  // Each decoder consumes complete tiles. The 128-wide tile also ensures
-  // byte-aligned row starts for 50-bit IQ1_S and 130-bit MXFP4 groups.
-  const uint32_t tile = usesRegisterTiles(format) ? 64 : 128;
+  // Keep the 128-wide packed shape for MXFP4. Four 130-bit groups
+  // give a whole number of bytes per row for the register decoder.
+  const uint32_t tile = usesRegisterTiles(format) && format != CCV_NNC_QX_8I_ROWWISE_MXFP4 ? 64 : 128;
   return format != 0 && !(format & ~CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK) && N % tile == 0 && K % tile == 0;
 }
 
@@ -214,6 +214,10 @@ bool SegmentedScaledGEMMKernel::fusesPackedFormat(uint32_t format, uint64_t M, u
   // about 3% faster.
   if (ccv_nnc_mfa_tmcq_rate(format))
     return M <= (uint64_t)binCount * 4096;
+  // On M5 Max, MXFP4 register tiles beat expanding selected experts at 256 rows per bin
+  // for both GEMM and SwiGLU. At 512 the results were mixed, and at 1024 expansion won.
+  if (format == CCV_NNC_QX_8I_ROWWISE_MXFP4)
+    return M <= (uint64_t)binCount * 256;
   // Dedicated tile decoders beat expanding the expert bank at every measured batch size.
   if (format == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS || format == CCV_NNC_QX_8I_ROWWISE_IQ3_XXS || format == CCV_NNC_QX_8I_ROWWISE_Q2_K ||
       format == CCV_NNC_QX_8I_ROWWISE_Q4_K || format == CCV_NNC_QX_8I_ROWWISE_IQ1_S || format == CCV_NNC_QX_8I_ROWWISE_IQ1_M)
@@ -262,7 +266,7 @@ std::string SegmentedScaledGEMMKernel::createSource() const noexcept
     source.SetValue("PACKED_ROW_BYTES", packedRowBytes);
     // TMCQ takes the raw 512-pair table at buffer(7); FTQ takes the expanded 2048-entry fold LUT in scratch at buffer(7).
     source.SetValue("TMCQ_CODEBOOK_ARGUMENT", tileRate ? "    device const ushort* codebook [[buffer(7)]],\n" : "");
-    source.SetValue("REGISTER_WEIGHT_ROW_OFFSET", tileRate || format == CCV_NNC_QX_8I_ROWWISE_Q2_K ?
+    source.SetValue("REGISTER_WEIGHT_ROW_OFFSET", tileRate || format == CCV_NNC_QX_8I_ROWWISE_Q2_K || format == CCV_NNC_QX_8I_ROWWISE_MXFP4 ?
       "  // Address the row inside decode_weight_tiles." :
       "  B += uint(origin.y) * " + packedRowBytes + ";");
   }
@@ -456,6 +460,8 @@ inline uint4 ftq_decode_row_bytes(device const uint* tile, uint n, uint r, devic
   return uint4(t[0] | (t[1] << 16), t[2] | (t[3] << 16), t[4] | (t[5] << 16), t[6] | (t[7] << 16));
 }
 )";
+  } else if (format == CCV_NNC_QX_8I_ROWWISE_MXFP4) {
+    source += Dequantize8iRowwiseXKernel::createFP4PairSource(format, true);
   } else if (format && format != CCV_NNC_QX_8I_ROWWISE_Q2_K && format != CCV_NNC_QX_8I_ROWWISE_Q4_K)
     source += Dequantize8iRowwiseXKernel::createDecodeGroupSource(format);
   if (blockDimensions[2] == 64) {
@@ -464,7 +470,7 @@ inline uint4 ftq_decode_row_bytes(device const uint* tile, uint n, uint r, devic
     // expands its own weight fragments straight into registers, so no tile goes through
     // threadgroup memory or waits on a threadgroup barrier per K step. Fragment layout and
     // MPP register assembly follow NAInt8MatMulKernel's register path.
-    CCV_NNC_MFA_PRECONDITION(format == CCV_NNC_QX_8I_ROWWISE_IQ2_XXS || format == CCV_NNC_QX_8I_ROWWISE_Q2_K || format == CCV_NNC_QX_8I_ROWWISE_Q4_K || format == CCV_NNC_QX_8I_ROWWISE_IQ3_XXS || tileRate);
+    CCV_NNC_MFA_PRECONDITION(usesRegisterTiles(format));
     CCV_NNC_MFA_PRECONDITION((blockDimensions[0] == 32 || (blockDimensions[0] == 64 && ftqRate)) && blockDimensions[1] == 32 * executionSIMDGroups);
     source += R"(
 // A 16x16 fragment has eight values per lane: four adjacent columns in each of
@@ -487,7 +493,7 @@ struct accumulator_tile {
 // the product unchanged: in K32 step kk, a lane's fragment columns origin.x...+3
 // and origin.x + 16...+19 read K offsets 4 * origin.x + 8 * kk...+7. A lane
 // therefore holds 16 consecutive K values per row: one 16-byte activation load,
-// half an IQ2_XXS group, a whole Q2_K or Q4_K group, or a pair of IQ3_XXS groups.
+// half an IQ2_XXS or MXFP4 group, a whole Q2_K or Q4_K group, or a pair of IQ3_XXS groups.
 __attribute__((always_inline)) inline void set_fragments(thread register_tile (&tiles)[2], short m, short r, uint4 words) {
   #pragma clang loop unroll(full)
   for (short kk = 0; kk < 2; ++kk) {
@@ -642,6 +648,40 @@ __attribute__((always_inline)) inline void decode_weight_tiles(thread register_t
     #pragma clang loop unroll(full)
     for (short r = 0; r < 2; ++r)
       set_fragments(tiles, n, r, ftq_decode_row_bytes(tile + uint(n) * (K / 16u) * ({{TMCQ_RATE}}u / 2u), {{TMCQ_RATE}}u, uint(origin.y) + uint(r) * 8u, tables.table));
+  }
+}
+)";
+    } else if (format == CCV_NNC_QX_8I_ROWWISE_MXFP4) {
+      source += R"(
+struct decode_tables {
+};
+
+// A lane reads 16 consecutive codes from one half of a 130-bit group.
+// Count groups from the SIMD group's first row because a row can start inside a word.
+__attribute__((always_inline)) inline void decode_weight_tiles(thread register_tile (&tiles)[2],
+    const device uchar* B, decode_tables tables, uint k, short2 origin) {
+  const uint col = k + uint(origin.x) * 4u;
+  const uint part = (col % 32u) / 8u;
+  #pragma clang loop unroll(full)
+  for (short n = 0; n < 2; ++n) {
+    #pragma clang loop unroll(full)
+    for (short r = 0; r < 2; ++r) {
+      const uint row = n * 16 + r * 8 + origin.y;
+      const uint group = row * (K / 32u) + col / 32u;
+      uint4 words;
+      #pragma clang loop unroll(full)
+      for (uint i = 0; i < 2; ++i) {
+        uint exponent;
+        const uchar4 pairs = mxfp4_codes(B, group, part + i, exponent);
+        // Clear carries between adjacent bytes after shifting the packed signed values.
+        const uint mask = ((255u << exponent) & 255u) * 0x01010101u;
+        const uint a = uint(fp4_pairs[pairs.x]) | (uint(fp4_pairs[pairs.y]) << 16);
+        const uint b = uint(fp4_pairs[pairs.z]) | (uint(fp4_pairs[pairs.w]) << 16);
+        words[i * 2] = (a << exponent) & mask;
+        words[i * 2 + 1] = (b << exponent) & mask;
+      }
+      set_fragments(tiles, n, r, words);
+    }
   }
 }
 )";

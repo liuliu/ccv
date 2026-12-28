@@ -3247,6 +3247,46 @@ TEST_CASE("mps packed rowwise alignment uses whole decode units and complete pre
 	}
 }
 
+TEST_CASE("mps segmented MXFP4 GEMV over wide and narrow expert projections")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_GEMM_FORWARD, CCV_NNC_BACKEND_MPS));
+	// Include a partial SIMD row group and a final four-activation load with bias.
+	const int dims[][4] = { { 4096, 768, CCV_32F, 0 }, { 768, 4096, CCV_32F, 1 }, { 513, 772, CCV_16F, 1 } };
+	int i;
+	for (i = 0; i < sizeof(dims) / sizeof(dims[0]); i++)
+	{
+		const int n = dims[i][0], k = dims[i][1], datatype = dims[i][2], bias = dims[i][3];
+		double max_abs = 0, max_rel = 0;
+		REQUIRE_EQ(_mps_segmented_scaled_gemm_validate_format_shape_experts_dims(
+			datatype, bias, 1, CCV_NNC_QX_8I_ROWWISE_MXFP4, 10, 12, 10, 1, n, k, &max_abs, &max_rel), 0, "run segmented MXFP4 GEMV with guard rows");
+		REQUIRE(max_rel < (datatype == CCV_16F ? 3e-3 : 1e-4), "MXFP4 GEMV N=%d K=%d abs=%g rel=%g", n, k, max_abs, max_rel);
+	}
+}
+
+TEST_CASE("mps segmented MXFP4 GEMM decodes full and partial tiles into registers")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_GEMM_FORWARD, CCV_NNC_BACKEND_MPS));
+#ifdef HAVE_MPS
+	GUARD_ELSE_RETURN(ccv_nnc_mfa_has_neural_accelerators(ccv_nnc_default_mfa_context()));
+	// At K = 640, each 325-byte row starts one byte further into a word.
+	// Splitting 131 rows among four bins gives three one-row tails.
+	const int dims[][4] = {
+		{ 4096, 768, 7, CCV_32F }, { 768, 4096, 7, CCV_32F },
+		{ 128, 640, 131, CCV_32F }, { 384, 128, 256, CCV_16F },
+	};
+	int i;
+	for (i = 0; i < sizeof(dims) / sizeof(dims[0]); i++)
+	{
+		const int n = dims[i][0], k = dims[i][1], m = dims[i][2], datatype = dims[i][3];
+		REQUIRE(ccv_nnc_mfa_segmented_scaled_gemm_fuses_packed_format(CCV_NNC_QX_8I_ROWWISE_MXFP4, m, 4, n, k), "use packed MXFP4 tiles");
+		double max_abs = 0, max_rel = 0;
+		REQUIRE_EQ(_mps_segmented_scaled_gemm_validate_format_shape_experts_dims(
+			datatype, 0, 0, CCV_NNC_QX_8I_ROWWISE_MXFP4, m, 6, 4, 1, n, k, &max_abs, &max_rel), 0, "run MXFP4 GEMM with guard rows");
+		REQUIRE(max_rel < (datatype == CCV_16F ? 3e-3 : 1e-4), "MXFP4 GEMM M=%d N=%d K=%d abs=%g rel=%g", m, n, k, max_abs, max_rel);
+	}
+#endif
+}
+
 TEST_CASE("mps segmented int8 gemv with packed row-wise 8i-x weights")
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_GEMM_FORWARD, CCV_NNC_BACKEND_MPS));
