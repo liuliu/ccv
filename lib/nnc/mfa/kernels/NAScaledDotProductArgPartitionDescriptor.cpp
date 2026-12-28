@@ -1,6 +1,7 @@
 #include "NAScaledDotProductArgPartitionDescriptor.hpp"
 #include "NAScaledDotProductArgPartitionKernel.hpp"
 #include "NAScaledDotProductArgPartitionKernelDescriptor.hpp"
+#include "ScaledDotProductArgPartitionRadix.hpp"
 #include "../ccv_nnc_mfa_error.hpp"
 #include "../ccv_nnc_mfa_hash.hpp"
 #include <simd/simd.h>
@@ -109,6 +110,10 @@ std::pair<NAScaledDotProductArgPartitionKernelDescriptor, PipelineValue<NAScaled
   output->fourth = topKMergePipeline;
   if (scoreMode != 0) {
     output->fifth = NS::TransferPtr(createPipeline(kernel->library.get(), "index_ids"));
+  }
+  if (sdpapSupportsRadix(scoreMode, kth)) {
+    output->sixth = NS::TransferPtr(createPipeline(kernel->library.get(), "topk_radix"));
+    output->seventh = NS::TransferPtr(createPipeline(kernel->library.get(), "topk_radix_tiles"));
   }
   return std::make_pair(kernelDesc, output);
 }

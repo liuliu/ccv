@@ -497,4 +497,61 @@ TEST_CASE("full-width reader clears all 2048 block bitset bits across rows")
 		ccv_nnc_tensor_free(tensors[i]);
 }
 
+TEST_CASE("long sorted indexer keeps earlier tied rows across tiles")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SCALED_DOT_PRODUCT_ARG_PARTITION_FORWARD, CCV_NNC_BACKEND_MPS));
+	const int H = 4, K = 2048;
+	// Cover a partial 4096-key tile and full 8192-key tiles with all 256 masks.
+	const int dims[][2] = { { 3, 65543 }, { 8, 65536 } };
+	const uint64_t flags = ccv_nnc_flags();
+	for (int d = 0; d < sizeof(dims) / sizeof(dims[0]); d++)
+	{
+		const int T = dims[d][0], C = dims[d][1];
+		ccv_nnc_tensor_t* const hq = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, T, H, 128), 0);
+		ccv_nnc_tensor_t* const hk = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, C, 128), 0);
+		ccv_nnc_tensor_t* const hw = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, T, H), 0);
+		ccv_nnc_tensor_zero(hq);
+		ccv_nnc_tensor_zero(hk);
+		int i, generic;
+		for (i = 0; i < T * H; i++)
+		{
+			hq->data.f32[i * 128] = 1;
+			hw->data.f32[i] = 1 - (i / H) % 3;
+		}
+		// Every 64th key wins outright for positive weights, including the
+		// last key in each full tile. Also test all-equal and nonpositive scores.
+		for (i = 0; i < C; i++)
+			hk->data.f32[i * 128] = i % 64 == 63 ? 2 : (i % 32 == 0);
+		ccv_nnc_tensor_t* const q = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32F, T, H, 128), 0);
+		ccv_nnc_tensor_t* const k = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32F, C, 128), 0);
+		ccv_nnc_tensor_t* const w = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32F, T, H), 0);
+		ccv_nnc_tensor_t* const ids = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32S, T, K), 0);
+		ccv_nnc_tensor_t* const actual = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32S, T, K), 0);
+		ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(hq, hk, hw), TENSOR_LIST(q, k, w), 0);
+		ccv_nnc_tensor_t* const expected = ccv_nnc_tensor_new(0, actual->info, 0);
+		// Cross the middle tile boundary with whole tiles still masked out.
+		const int offsets[] = { K - T, C / 2 - T / 2, C - T };
+		for (i = 0; i < sizeof(offsets) / sizeof(offsets[0]); i++)
+		{
+			ccv_nnc_cmd_t cmd = CMD_SCALED_DOT_PRODUCT_ARG_PARTITION_FORWARD(K, 1, 1, 1, offsets[i]);
+			cmd.info.scaled_dot_product_arg_partition.sort_indices = 1;
+			REQUIRE_EQ(ccv_nnc_cmd_exec(cmd, ccv_nnc_no_hint, 0, TENSOR_LIST(hq, hk, hw), TENSOR_LIST(expected), 0), CCV_NNC_EXEC_SUCCESS, "compute reference indices");
+			for (generic = 0; generic < 2; generic++)
+			{
+				if (generic)
+					ccv_nnc_enable_flag(CCV_NNC_DISABLE_MFA_NEURAL_ACCELERATORS);
+				const int status = ccv_nnc_cmd_exec(cmd, ccv_nnc_no_hint, 0, TENSOR_LIST(q, k, w), TENSOR_LIST(ids), 0);
+				if (!(flags & CCV_NNC_DISABLE_MFA_NEURAL_ACCELERATORS))
+					ccv_nnc_disable_flag(CCV_NNC_DISABLE_MFA_NEURAL_ACCELERATORS);
+				REQUIRE_EQ(status, CCV_NNC_EXEC_SUCCESS, "select from a long score row");
+				ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(ids), TENSOR_LIST(actual), 0);
+				REQUIRE_TENSOR_EQ(actual, expected, "sorted rows should preserve causal padding and earlier ties across tiles");
+			}
+		}
+		ccv_nnc_tensor_t* const tensors[] = { hq, hk, hw, q, k, w, ids, actual, expected };
+		for (i = 0; i < sizeof(tensors) / sizeof(tensors[0]); i++)
+			ccv_nnc_tensor_free(tensors[i]);
+	}
+}
+
 #include "case_main.h"

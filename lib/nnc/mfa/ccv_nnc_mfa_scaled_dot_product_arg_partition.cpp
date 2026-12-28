@@ -88,6 +88,8 @@ struct SDPAPCandidatePipeline {
   MTL::ComputePipelineState* tile;
   MTL::ComputePipelineState* merge;
   MTL::ComputePipelineState* ids;
+  MTL::ComputePipelineState* radix;
+  MTL::ComputePipelineState* radixTiles;
   MTL::Size scoreThreads;
   uint32_t blockM;
   uint32_t blockN;
@@ -114,7 +116,8 @@ static SDPAPCandidatePipeline _ccv_nnc_mfa_candid_aware_sdpap_pipeline(ccv_nnc_m
     descriptor.candidateCount = params.candidate_count;
   };
   auto result = [](auto p) -> SDPAPCandidatePipeline {
-    return { p->pipeline.get(), p->third.get(), p->fourth.get(), p->fifth.get(), p->kernel->scoreThreadgroupSize, p->kernel->scoreBlockM, p->kernel->scoreBlockN };
+    return { p->pipeline.get(), p->third.get(), p->fourth.get(), p->fifth.get(), p->sixth.get(), p->seventh.get(),
+      p->kernel->scoreThreadgroupSize, p->kernel->scoreBlockM, p->kernel->scoreBlockN };
   };
   if (params.use_neural_accelerators && mode != 2) {
     NAScaledDotProductArgPartitionDescriptor descriptor;
@@ -205,7 +208,18 @@ static void _ccv_nnc_mfa_encode_candid_aware_sdpap(ccv_nnc_mfa_context_t* contex
     const size_t inputIDs = reserve(params.has_candidates ? (size_t)params.T * (denseCandidates ? ((params.C + params.candidate_block_size - 1) / params.candidate_block_size + 31) / 32 : params.candidate_count) * sizeof(int32_t) : 0);
     const size_t scores = reserve((size_t)params.T * width * sizeof(float));
     const size_t blockScores = reserve(selectBlocks ? (size_t)params.T * blocks * sizeof(float) : 0);
-    const uint32_t positionTiles = (width + 2047) / 2048;
+    // The parallel selector uses one prefix-sum lane per tile and one
+    // 32-key mask per lane. Keep the original merge for longer rows.
+    constexpr uint32_t maxTileWidth = 256 * 32;
+    const bool radix = position.radix && params.sort_indices && !params.has_candidates &&
+      !params.output_candidates && width <= 256 * maxTileWidth;
+    // A single group per row avoids extra dispatches through 32K keys. For
+    // longer rows, halve the tile width below 64 full tiles of work per batch.
+    const uint32_t tileWidth = (uint64_t)params.T * width < 64 * maxTileWidth ? maxTileWidth / 2 : maxTileWidth;
+    const uint32_t radixTiles = radix && width > 32768 ? (width + tileWidth - 1) / tileWidth : 0;
+    // 256 histogram bins and two counts per tile, four cutoff / rank pairs per row.
+    const size_t histograms = radixTiles ? reserve((size_t)params.T * (radixTiles * 258 + 8) * sizeof(uint32_t)) : 0;
+    const uint32_t positionTiles = radix ? 0 : (width + 2047) / 2048;
     const uint32_t blockTiles = selectBlocks ? (blocks + 2047) / 2048 : 0;
     const size_t candidates = (size_t)params.T * std::max((size_t)positionTiles * params.kth, (size_t)blockTiles * params.candidate_count);
     const size_t mergeCandidates = (size_t)params.T * std::max((size_t)((positionTiles + 1) / 2) * params.kth, (size_t)((blockTiles + 1) / 2) * params.candidate_count);
@@ -282,9 +296,30 @@ static void _ccv_nnc_mfa_encode_candid_aware_sdpap(ccv_nnc_mfa_context_t* contex
         std::swap(inID, outID);
       }
     };
-    if (!params.has_candidates && params.C <= params.kth)
+    if (radix) {
+      auto encoder = batch->startCommand();
+      encoder->setComputePipelineState(radixTiles ? position.radixTiles : position.radix);
+      encoder->useResource(scratch, radixTiles ? MTL::ResourceUsageRead | MTL::ResourceUsageWrite : MTL::ResourceUsageRead);
+      encoder->useResource(tensors[3], MTL::ResourceUsageWrite);
+      encoder->setBuffer(scratch, scores, 0);
+      encoder->setBuffer(tensors[3], selectedOffset, 1);
+      encoder->setBytes(&runtime, sizeof(runtime), 2);
+      if (radixTiles) {
+        encoder->setBuffer(scratch, histograms, 3);
+        // Four histogram / rank pairs, then count and scatter in position order.
+        for (uint32_t stage = 0; stage < 10; ++stage) {
+          const uint32_t pass[] = { stage, radixTiles };
+          encoder->setBytes(pass, sizeof(pass), 4);
+          const bool rank = stage < 8 && (stage & 1);
+          encoder->dispatchThreadgroups(MTL::Size(rank ? 1 : radixTiles, params.T, 1), MTL::Size(256, 1, 1));
+        }
+      } else {
+        encoder->dispatchThreadgroups(MTL::Size(params.T, 1, 1), MTL::Size(512, 1, 1));
+      }
+      batch->finishCommand(encoder);
+    } else if (!params.has_candidates && params.C <= params.kth) {
       encodeIDs(position, tensors[3], selectedOffset, tensors[3], selectedOffset, params.kth, 2);
-    else {
+    } else {
       select(position, scores, width, params.kth, params.has_candidates, tensors[3], selectedOffset);
       if (params.sort_indices)
         encodeIDs(position, tensors[3], selectedOffset, tensors[3], selectedOffset, params.kth, 1);
@@ -311,8 +346,8 @@ void ccv_nnc_mfa_encode_scaled_dot_product_arg_partition(ccv_nnc_mfa_context_t* 
   CCV_NNC_MFA_PRECONDITION(tensors[2] != nullptr);
   CCV_NNC_MFA_PRECONDITION(tensors[3] != nullptr);
 
-  // The two-list merge has room for 2 x 2048 score/index pairs. Use it
-  // for large selections even when the caller needs no candidate pool.
+  // Large selections use either radix selection or the two-list merge,
+  // even when the caller needs no candidate pool.
   if (params.kth > 1024 || params.has_candidates || params.output_candidates || params.sort_indices) {
     _ccv_nnc_mfa_encode_candid_aware_sdpap(context, params, command_batch, tensors, tensor_offsets);
     return;

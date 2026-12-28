@@ -1,5 +1,6 @@
 #include "ScaledDotProductArgPartitionKernel.hpp"
 #include "CodeWriter.hpp"
+#include "ScaledDotProductArgPartitionRadix.hpp"
 #include "GEMMHeaders.hpp"
 #include "../ccv_nnc_mfa.hpp"
 
@@ -723,5 +724,7 @@ kernel void index_ids(
 }
 )";
   }
+  if (sdpapSupportsRadix(scoreMode, kth))
+    source += scaledDotProductArgPartitionRadix;
   return source.ToString();
 }

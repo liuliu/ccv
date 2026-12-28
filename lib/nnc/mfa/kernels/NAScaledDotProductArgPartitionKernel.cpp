@@ -1,5 +1,6 @@
 #include "NAScaledDotProductArgPartitionKernel.hpp"
 #include "CodeWriter.hpp"
+#include "ScaledDotProductArgPartitionRadix.hpp"
 #include "../ccv_nnc_mfa.hpp"
 
 NAScaledDotProductArgPartitionKernel::NAScaledDotProductArgPartitionKernel(NAScaledDotProductArgPartitionKernelDescriptor descriptor, MTL::Device *const device) {
@@ -731,5 +732,7 @@ kernel void index_ids(
 }
 )";
   }
+  if (sdpapSupportsRadix(scoreMode, kth))
+    source += scaledDotProductArgPartitionRadix;
   return source.ToString();
 }
