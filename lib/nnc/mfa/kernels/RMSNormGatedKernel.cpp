@@ -48,6 +48,9 @@ std::string RMSNormGatedKernel::createSource() const noexcept {
 #include <metal_stdlib>
 using namespace metal;
 
+constant bool NormAfterGate [[function_constant(0)]];
+constant uint ScaleRows [[function_constant(1)]];
+
 inline float stable_sigmoid(float z)
 {
   const float tail = precise::divide(1.0f, 1.0f + precise::exp(abs(z)));
@@ -69,7 +72,23 @@ kernel void rmsnorm_gated(
   source += tgid.x * ColumnCount;
   gate += (tgid.x / GateGroupRows) * GateGroupStride + (tgid.x % GateGroupRows) * ColumnCount;
   destination += tgid.x * ColumnCount;
+  scale += (tgid.x % ScaleRows) * ColumnCount;
 
+  if (NormAfterGate) {
+    // One SIMD group per head. A strided gate can stay in the input projection.
+    float values[(ColumnCount + 31) / 32];
+    float squares = 0;
+    for (uint i = simd_lane; i < ColumnCount; i += 32) {
+      const float z = float(gate[i]);
+      const float value = float(source[i]) * (SigmoidGate ? stable_sigmoid(z) : z * stable_sigmoid(z));
+      values[i / 32] = value;
+      squares += value * value;
+    }
+    const float inv = rsqrt(simd_sum(squares) / float(ColumnCount) + Epsilon);
+    for (uint i = simd_lane; i < ColumnCount; i += 32)
+      destination[i] = realA(values[i / 32] * inv * float(scale[i]));
+    return;
+  }
   float variance = 0;
   for (uint i = lid; i < ColumnCount; i += ThreadgroupSize) {
     const float x = float(source[i]);

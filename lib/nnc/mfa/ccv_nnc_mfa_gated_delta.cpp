@@ -38,6 +38,7 @@ void ccv_nnc_mfa_encode_gated_delta(ccv_nnc_mfa_context_t* context, ccv_nnc_mfa_
   descriptor.gateLowerBound = params.sigmoid_gate ? params.gate_lower_bound : 0;
   descriptor.sigmoidBeta = params.sigmoid_beta != 0;
   descriptor.softplusGate = params.softplus_gate != 0;
+  descriptor.reflections = params.reflections ? params.reflections : 1;
   CCV_NNC_MFA_PRECONDITION(params.data_type == MTL::DataTypeFloat || params.data_type == MTL::DataTypeHalf || params.data_type == MTL::DataTypeBFloat);
   CCV_NNC_MFA_PRECONDITION(params.beta_data_type == MTL::DataTypeFloat || params.beta_data_type == MTL::DataTypeHalf || params.beta_data_type == MTL::DataTypeBFloat);
   CCV_NNC_MFA_PRECONDITION(params.state_checkpoint_count < params.sequence_length);
@@ -48,9 +49,9 @@ void ccv_nnc_mfa_encode_gated_delta(ccv_nnc_mfa_context_t* context, ccv_nnc_mfa_
   descriptor.logDecay = params.log_decay != 0;
   descriptor.channelDecay = params.channel_decay != 0;
   descriptor.loadM = params.loadM != 0;
-  // Short sequences (decode, speculative verification) keep the per-column kernel, whose
-  // launch is lighter; from 256 steps the blocked kernel is about twice as fast.
-  descriptor.blocked = params.key_dim % 32 == 0 && params.key_dim <= 256 && params.sequence_length >= 256;
+  // The blocked kernel stages one update per token. For single-update sequences it
+  // is about twice as fast from 256 steps, while shorter runs favor a lighter launch.
+  descriptor.blocked = descriptor.reflections == 1 && params.key_dim % 32 == 0 && params.key_dim <= 256 && params.sequence_length >= 256;
 
   auto pool = NS::AutoreleasePool::alloc()->init();
   auto& shaderCache = context->kernel_cache;

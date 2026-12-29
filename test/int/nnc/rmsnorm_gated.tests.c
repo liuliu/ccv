@@ -71,16 +71,22 @@ TEST_CASE("gpu rmsnorm gated matches CPU across precision, axes, views and in-pl
 				ccv_nnc_cmd_t cmd = variant == 2 ? CMD_RMSNORM_GATED_FORWARD(1e-6, affine, 1, 2) : CMD_RMSNORM_GATED_FORWARD(1e-6, affine, variant == 1 ? 1 : 2);
 				ccv_nnc_tensor_t* cpu_inputs[] = {(ccv_nnc_tensor_t*)a, (ccv_nnc_tensor_t*)g, scale};
 				ccv_nnc_tensor_t* gpu_inputs[] = {(ccv_nnc_tensor_t*)ga, (ccv_nnc_tensor_t*)gg, gpu_scale};
-				REQUIRE_EQ(ccv_nnc_cmd_exec(cmd, ccv_nnc_no_hint, 0, cpu_inputs, affine ? 3 : 2, TENSOR_LIST((ccv_nnc_tensor_t*)expected), 0), CCV_NNC_EXEC_SUCCESS, "CPU gated norm should execute");
-				REQUIRE_EQ(ccv_nnc_cmd_exec(cmd, ccv_nnc_no_hint, 0, gpu_inputs, affine ? 3 : 2, TENSOR_LIST((ccv_nnc_tensor_t*)(variant == 3 ? ga : gb)), 0), CCV_NNC_EXEC_SUCCESS, "GPU gated norm should execute");
-				ccv_nnc_cmd_exec(CMD_DATATYPE_CONVERSION_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(variant == 3 ? gpu_input : gpu_output), TENSOR_LIST(gpu_source), 0);
-				ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(gpu_source), TENSOR_LIST(actual_storage), 0);
-				const float tolerance = datatypes[dtype] == CCV_32F ? 2e-5 : datatypes[dtype] == CCV_16F ? 1e-3 : 5e-3;
-				for (i = 0; i < 3 * 11 * 129; i++)
+				// Keep the last run for the in-place variant, which overwrites the source.
+				int norm_after_gate;
+				for (norm_after_gate = 1; norm_after_gate >= 0; norm_after_gate--)
 				{
-					const int offset = (i / 129) * columns + i % 129;
-					const float expected_value = expected_storage->data.f32[offset];
-					REQUIRE_EQ_WITH_TOLERANCE(actual_storage->data.f32[offset], expected_value, tolerance * fmaxf(1, fabsf(expected_value)), "GPU gated norm must match CPU for datatype=%d variant=%d format=%d", datatypes[dtype], variant, format);
+					cmd.info.rmsnorm_gated.norm_after_gate = norm_after_gate;
+					REQUIRE_EQ(ccv_nnc_cmd_exec(cmd, ccv_nnc_no_hint, 0, cpu_inputs, affine ? 3 : 2, TENSOR_LIST((ccv_nnc_tensor_t*)expected), 0), CCV_NNC_EXEC_SUCCESS, "CPU gated norm should execute");
+					REQUIRE_EQ(ccv_nnc_cmd_exec(cmd, ccv_nnc_no_hint, 0, gpu_inputs, affine ? 3 : 2, TENSOR_LIST((ccv_nnc_tensor_t*)(variant == 3 && !norm_after_gate ? ga : gb)), 0), CCV_NNC_EXEC_SUCCESS, "GPU gated norm should execute");
+					ccv_nnc_cmd_exec(CMD_DATATYPE_CONVERSION_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(variant == 3 && !norm_after_gate ? gpu_input : gpu_output), TENSOR_LIST(gpu_source), 0);
+					ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(gpu_source), TENSOR_LIST(actual_storage), 0);
+					const float tolerance = datatypes[dtype] == CCV_32F ? 2e-5 : datatypes[dtype] == CCV_16F ? 1e-3 : 5e-3;
+					for (i = 0; i < 3 * 11 * 129; i++)
+					{
+						const int offset = (i / 129) * columns + i % 129;
+						const float expected_value = expected_storage->data.f32[offset];
+						REQUIRE_EQ_WITH_TOLERANCE(actual_storage->data.f32[offset], expected_value, tolerance * fmaxf(1, fabsf(expected_value)), "GPU gated norm must match CPU for datatype=%d variant=%d format=%d", datatypes[dtype], variant, format);
+					}
 				}
 				ccv_nnc_tensor_view_free(a);
 				ccv_nnc_tensor_view_free(g);
@@ -100,6 +106,64 @@ TEST_CASE("gpu rmsnorm gated matches CPU across precision, axes, views and in-pl
 				ccv_nnc_tensor_free(scale);
 				ccv_nnc_tensor_free(gpu_scale);
 			}
+}
+
+TEST_CASE("rmsnorm after gating normalizes channels and learns a separate scale for each head")
+{
+	const int T = 11, H = 5, D = 65;
+	const ccv_nnc_tensor_param_t params = CPU_TENSOR_NHWC(32F, T, H, D);
+	ccv_cnnp_model_t* const original = ccv_cnnp_rmsnorm_after_gate(1e-5f, DIM_ALLOC(2), 1, DIM_ALLOC(1, 2), 2, 1, 0);
+	ccv_cnnp_model_t* const model = ccv_cnnp_model_copy(original, 0);
+	ccv_cnnp_model_free(original);
+	ccv_cnnp_model_compile(model, TENSOR_PARAM_LIST(params, params), CMD_NOOP(), CMD_NOOP());
+	ccv_nnc_tensor_t* const x = ccv_nnc_tensor_new(0, params, 0);
+	ccv_nnc_tensor_t* const gate = ccv_nnc_tensor_new(0, params, 0);
+	ccv_nnc_tensor_t* const scale = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, 1, H, D), 0);
+	ccv_nnc_tensor_t* const y = ccv_nnc_tensor_new(0, params, 0);
+	ccv_nnc_tensor_t* const expected = ccv_nnc_tensor_new(0, params, 0);
+	dsfmt_t dsfmt;
+	dsfmt_init_gen_rand(&dsfmt, 111);
+	int i, j;
+	for (i = 0; i < H * D; i++)
+		scale->data.f32[i] = 0.5f + dsfmt_genrand_open_close(&dsfmt);
+	for (i = 0; i < T * H; i++)
+	{
+		float sum = 0;
+		for (j = 0; j < D; j++)
+		{
+			const int k = i * D + j;
+			x->data.f32[k] = dsfmt_genrand_open_close(&dsfmt) - 0.5;
+			const float z = gate->data.f32[k] = (dsfmt_genrand_open_close(&dsfmt) - 0.5) * 8;
+			const float v = expected->data.f32[k] = x->data.f32[k] * z / (1 + expf(-z));
+			sum += v * v;
+		}
+		for (j = 0; j < D; j++)
+			expected->data.f32[i * D + j] *= scale->data.f32[i % H * D + j] / sqrtf(sum / D + 1e-5f);
+	}
+	ccv_cnnp_model_set_parameter(model, ccv_cnnp_model_parameters(model, ALL_PARAMETERS, 0), scale);
+	ccv_cnnp_model_evaluate(model, (ccv_cnnp_evaluate_param_t){.is_test = 1}, TENSOR_LIST(x, gate), TENSOR_LIST(y), 0, 0);
+	REQUIRE_ARRAY_EQ_WITH_TOLERANCE(float, y->data.f32, expected->data.f32, T * H * D, 2e-5, "the model normalizes the gated product per head");
+	ccv_cnnp_model_free(model);
+	if (ccv_nnc_cmd_ok(CCV_NNC_RMSNORM_GATED_FORWARD, CCV_NNC_BACKEND_MPS) || ccv_nnc_cmd_ok(CCV_NNC_RMSNORM_GATED_FORWARD, CCV_NNC_BACKEND_GPU_REF))
+	{
+		ccv_nnc_tensor_t* const gx = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32F, T, H, D), 0);
+		ccv_nnc_tensor_t* const gg = ccv_nnc_tensor_new(0, gx->info, 0);
+		ccv_nnc_tensor_t* const gs = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32F, 1, H, D), 0);
+		ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(x, gate, scale), TENSOR_LIST(gx, gg, gs), 0);
+		ccv_nnc_cmd_t cmd = CMD_RMSNORM_GATED_FORWARD(1e-5f, 1, 2);
+		cmd.info.rmsnorm_gated.norm_after_gate = 1;
+		REQUIRE_EQ(ccv_nnc_cmd_exec(cmd, ccv_nnc_no_hint, 0, TENSOR_LIST(gx, gg, gs), TENSOR_LIST(gx), 0), CCV_NNC_EXEC_SUCCESS, "normalize the gated product in place");
+		ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(gx), TENSOR_LIST(y), 0);
+		REQUIRE_ARRAY_EQ_WITH_TOLERANCE(float, y->data.f32, expected->data.f32, T * H * D, 2e-5, "a contiguous gate still uses per-head scales");
+		ccv_nnc_tensor_free(gx);
+		ccv_nnc_tensor_free(gg);
+		ccv_nnc_tensor_free(gs);
+	}
+	ccv_nnc_tensor_free(x);
+	ccv_nnc_tensor_free(gate);
+	ccv_nnc_tensor_free(scale);
+	ccv_nnc_tensor_free(y);
+	ccv_nnc_tensor_free(expected);
 }
 
 // The gate as heads of each row of a [T, W] tensor, columns [offset, offset + heads * D), whose

@@ -12,6 +12,9 @@ typedef struct {
   // The gate's rows come in groups of gate_group_rows packed rows, gate_group_stride elements apart.
   uint32_t gate_group_rows;
   uint32_t gate_group_stride;
+  // Number of contiguous scale rows before broadcasting repeats.
+  uint32_t scale_rows;
+  uint8_t norm_after_gate;
 } ccv_nnc_mfa_rmsnorm_gated_params_t;
 
 #ifdef __cplusplus

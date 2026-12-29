@@ -3267,7 +3267,7 @@ static void _ccv_cnnp_gated_delta_build(ccv_cnnp_model_t* const super, ccv_nnc_s
 {
 	PRINT(CCV_CLI_VERBOSE, "[cnnp_gated_delta_build] -\n");
 	ccv_cnnp_model_gated_delta_t* const self = (ccv_cnnp_model_gated_delta_t*)super;
-	assert(input_size == ((self->sigmoid_gate || self->softplus_gate) ? 8 : 6));
+	assert(input_size == ((self->sigmoid_gate || self->softplus_gate) ? 8 : 6) || (self->softplus_gate && self->log_decay && input_size == 7));
 	assert(output_size == 2);
 	ccv_nnc_tensor_param_t input_params[8];
 	int i;
@@ -3299,7 +3299,8 @@ ccv_cnnp_model_t* ccv_cnnp_gated_delta(const int log_decay, const int state_chec
 	assert(!(sigmoid_gate && softplus_gate));
 	ccv_cnnp_model_gated_delta_t* const model_gated_delta = (ccv_cnnp_model_gated_delta_t*)cccalloc(1, sizeof(ccv_cnnp_model_gated_delta_t));
 	model_gated_delta->super.isa = &ccv_cnnp_gated_delta_isa;
-	model_gated_delta->super.input_size = (sigmoid_gate || softplus_gate) ? 8 : 6;
+	// Softplus accepts separate decay and beta or a single packed tensor.
+	model_gated_delta->super.input_size = softplus_gate ? 0 : (sigmoid_gate ? 8 : 6);
 	model_gated_delta->super.outputs = model_gated_delta->outputs;
 	model_gated_delta->super.output_size = 2;
 	model_gated_delta->log_decay = log_decay;
@@ -3317,7 +3318,9 @@ ccv_cnnp_model_t* ccv_cnnp_gated_delta(const int log_decay, const int state_chec
 static ccv_cnnp_model_t* _ccv_cnnp_gated_delta_copy(const ccv_cnnp_model_t* const super, void* const context)
 {
 	const ccv_cnnp_model_gated_delta_t* const self = (const ccv_cnnp_model_gated_delta_t*)super;
-	return ccv_cnnp_gated_delta(self->log_decay, self->state_checkpoint_count, self->qk_l2norm, self->q_scale, self->sigmoid_gate, self->gate_lower_bound, self->sigmoid_beta, self->softplus_gate, super->name);
+	ccv_cnnp_model_t* const copy = ccv_cnnp_gated_delta(self->log_decay, self->state_checkpoint_count, self->qk_l2norm, self->q_scale, self->sigmoid_gate, self->gate_lower_bound, self->sigmoid_beta, self->softplus_gate, super->name);
+	copy->input_size = super->input_size;
+	return copy;
 }
 
 // MARK - Cmul Layer
@@ -3913,6 +3916,8 @@ typedef struct {
 	ccv_nnc_tensor_symbol_t output;
 	ccv_nnc_tensor_symbol_t scale;
 	ccv_nnc_cmd_param_t params;
+	int scale_axis[CCV_NNC_MAX_DIM_ALLOC];
+	int scale_axis_count;
 } ccv_cnnp_model_rmsnorm_gated_t;
 
 static void _ccv_cnnp_rmsnorm_gated_build(ccv_cnnp_model_t* const super, ccv_nnc_symbolic_graph_t* const graph, const ccv_nnc_tensor_symbol_t* const inputs, const int input_size, ccv_nnc_tensor_symbol_t* const outputs, const int output_size)
@@ -3928,8 +3933,14 @@ static void _ccv_cnnp_rmsnorm_gated_build(ccv_cnnp_model_t* const super, ccv_nnc
 	int i;
 	for (i = 0; i < nd; i++)
 		scale_params.dim[i] = 1;
-	for (i = 0; i < self->params.rmsnorm_gated.count; i++)
-		scale_params.dim[self->params.rmsnorm_gated.axis[i]] = params.dim[self->params.rmsnorm_gated.axis[i]];
+	for (i = 0; i < self->scale_axis_count; i++)
+	{
+		const int axis = self->scale_axis[i];
+		assert(axis >= 0 && axis < nd);
+		scale_params.dim[axis] = params.dim[axis];
+	}
+	if (self->params.rmsnorm_gated.norm_after_gate)
+		scale_params.datatype = CCV_32F;
 	if (self->params.rmsnorm_gated.elementwise_affine)
 	{
 		if (!self->scale.graph)
@@ -3979,7 +3990,7 @@ static const ccv_cnnp_model_vtab_t ccv_cnnp_rmsnorm_gated_isa = {
 	.copy = _ccv_cnnp_rmsnorm_gated_copy,
 };
 
-ccv_cnnp_model_t* ccv_cnnp_rmsnorm_gated(const float epsilon, const int axis[CCV_NNC_MAX_DIM_ALLOC], const int axis_count, const int elementwise_affine, const int sigmoid_gate, const int is_trainable, const char* const name)
+static ccv_cnnp_model_t* _ccv_cnnp_rmsnorm_gated_new(const float epsilon, const int* const axis, const int axis_count, const int* const scale_axis, const int scale_axis_count, const int sigmoid_gate, const int norm_after_gate, const int is_trainable, const char* const name)
 {
 	ccv_cnnp_model_rmsnorm_gated_t* const model_rmsnorm_gated = (ccv_cnnp_model_rmsnorm_gated_t*)cccalloc(1, sizeof(ccv_cnnp_model_rmsnorm_gated_t));
 	model_rmsnorm_gated->super.isa = &ccv_cnnp_rmsnorm_gated_isa;
@@ -3992,16 +4003,30 @@ ccv_cnnp_model_t* ccv_cnnp_rmsnorm_gated(const float epsilon, const int axis[CCV
 	model_rmsnorm_gated->scale.graph = 0;
 	model_rmsnorm_gated->params.rmsnorm_gated.epsilon = epsilon;
 	model_rmsnorm_gated->params.rmsnorm_gated.count = axis_count;
-	model_rmsnorm_gated->params.rmsnorm_gated.elementwise_affine = elementwise_affine;
+	model_rmsnorm_gated->params.rmsnorm_gated.elementwise_affine = scale_axis_count > 0;
+	model_rmsnorm_gated->params.rmsnorm_gated.norm_after_gate = norm_after_gate;
+	model_rmsnorm_gated->scale_axis_count = scale_axis_count;
+	if (scale_axis_count > 0)
+		memcpy(model_rmsnorm_gated->scale_axis, scale_axis, sizeof(int) * scale_axis_count);
 	model_rmsnorm_gated->params.rmsnorm_gated.sigmoid_gate = sigmoid_gate;
 	memcpy(model_rmsnorm_gated->params.rmsnorm_gated.axis, axis, sizeof(int) * axis_count);
 	return (ccv_cnnp_model_t*)model_rmsnorm_gated;
 }
 
+ccv_cnnp_model_t* ccv_cnnp_rmsnorm_gated(const float epsilon, const int axis[CCV_NNC_MAX_DIM_ALLOC], const int axis_count, const int elementwise_affine, const int sigmoid_gate, const int is_trainable, const char* const name)
+{
+	return _ccv_cnnp_rmsnorm_gated_new(epsilon, axis, axis_count, axis, elementwise_affine ? axis_count : 0, sigmoid_gate, 0, is_trainable, name);
+}
+
+ccv_cnnp_model_t* ccv_cnnp_rmsnorm_after_gate(const float epsilon, const int axis[CCV_NNC_MAX_DIM_ALLOC], const int axis_count, const int scale_axis[CCV_NNC_MAX_DIM_ALLOC], const int scale_axis_count, const int is_trainable, const char* const name)
+{
+	return _ccv_cnnp_rmsnorm_gated_new(epsilon, axis, axis_count, scale_axis, scale_axis_count, 0, 1, is_trainable, name);
+}
+
 static ccv_cnnp_model_t* _ccv_cnnp_rmsnorm_gated_copy(const ccv_cnnp_model_t* const super, void* const context)
 {
 	const ccv_cnnp_model_rmsnorm_gated_t* const self = (const ccv_cnnp_model_rmsnorm_gated_t*)super;
-	return ccv_cnnp_rmsnorm_gated(self->params.rmsnorm_gated.epsilon, self->params.rmsnorm_gated.axis, self->params.rmsnorm_gated.count, self->params.rmsnorm_gated.elementwise_affine, self->params.rmsnorm_gated.sigmoid_gate, self->super.is_trainable, self->super.name);
+	return _ccv_cnnp_rmsnorm_gated_new(self->params.rmsnorm_gated.epsilon, self->params.rmsnorm_gated.axis, self->params.rmsnorm_gated.count, self->scale_axis, self->scale_axis_count, self->params.rmsnorm_gated.sigmoid_gate, self->params.rmsnorm_gated.norm_after_gate, self->super.is_trainable, self->super.name);
 }
 
 // MARK - Batched Matrix Mul Layer

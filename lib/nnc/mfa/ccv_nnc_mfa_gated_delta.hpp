@@ -27,6 +27,8 @@ typedef struct {
   uint8_t sigmoid_gate;
   uint8_t sigmoid_beta;
   uint8_t softplus_gate;
+  // Keys and values per token. Zero denotes an ordinary single update.
+  uint32_t reflections;
 } ccv_nnc_mfa_gated_delta_params_t;
 
 #ifdef __cplusplus

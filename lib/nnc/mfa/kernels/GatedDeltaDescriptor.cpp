@@ -27,6 +27,7 @@ bool GatedDeltaDescriptor::operator==(const GatedDeltaDescriptor& rhs) const {
   gateLowerBound == rhs.gateLowerBound &&
   sigmoidBeta == rhs.sigmoidBeta &&
   softplusGate == rhs.softplusGate &&
+  reflections == rhs.reflections &&
   logDecay == rhs.logDecay &&
   channelDecay == rhs.channelDecay &&
   blocked == rhs.blocked;
@@ -42,6 +43,7 @@ std::size_t std::hash<GatedDeltaDescriptor>::operator()(const GatedDeltaDescript
   seed = combine_64(seed, hash.inputMemoryPrecision.value);
   seed = combine_64(seed, hash.betaMemoryPrecision.value);
   seed = combine_64(seed, hash.decayMemoryPrecision.value);
+  seed = combine_64(seed, hash.reflections);
   seed = combine_64(seed, pack_64(simd::uint2 { hash.qRowStride, hash.kRowStride }));
   seed = combine_64(seed, pack_64(simd::uint2 { hash.vRowStride, hash.decayRowStride }));
   seed = combine_64(seed, hash.betaRowStride);
@@ -70,6 +72,9 @@ std::pair<GatedDeltaKernelDescriptor, PipelineValue<GatedDeltaKernel> *> GatedDe
 
   GatedDeltaKernelDescriptor kernelDesc;
   kernelDesc.blocked = blocked;
+  // Each half SIMD group loads 16 packed_half4 keys and updates two value columns.
+  kernelDesc.pairedColumns = reflections > 1 && softplusGate && !stateCheckpointCount &&
+    keyDim % 64 == 0 && keyDim <= 256 && valueDim % 4 == 0 && inputMemoryPrecision == GEMMOperandPrecision::FP16;
   kernelDesc.stateElementsPerLane = (uint8_t)(blocked ? keyDim / 8 : (keyDim + 31) / 32);
   kernelDesc.stateCheckpointing = stateCheckpointCount > 0;
   kernelDesc.inputMemoryPrecision = inputMemoryPrecision;
@@ -132,6 +137,8 @@ std::pair<GatedDeltaKernelDescriptor, PipelineValue<GatedDeltaKernel> *> GatedDe
     constants->setConstantValue(&gateLowerBound, MTL::DataTypeFloat, NS::UInteger(19));
     constants->setConstantValue(&sigmoidBeta, MTL::DataTypeBool, NS::UInteger(20));
     constants->setConstantValue(&softplusGate, MTL::DataTypeBool, NS::UInteger(21));
+    if (!blocked)
+      constants->setConstantValue(&reflections, MTL::DataTypeUInt, NS::UInteger(22));
 
     NS::String* swiftName = NS::String::string("gated_delta", NS::UTF8StringEncoding);
     NS::Error* error = nil;

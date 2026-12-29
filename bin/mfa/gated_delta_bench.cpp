@@ -154,6 +154,7 @@ GatedDeltaDescriptor create_descriptor(const GatedDeltaCase& bench, const Benchm
   descriptor.sigmoidGate = false;
   descriptor.gateLowerBound = 0;
   descriptor.sigmoidBeta = false;
+  descriptor.softplusGate = false;
   descriptor.logDecay = config.log_decay_input;
   descriptor.channelDecay = config.channel_decay;
   descriptor.loadM = false;

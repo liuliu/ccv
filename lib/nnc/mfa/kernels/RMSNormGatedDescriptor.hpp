@@ -49,6 +49,9 @@ struct RMSNormGatedDescriptor {
 
   uint32_t gateGroupStride;
 
+  uint32_t scaleRows = 1;
+  bool normAfterGate = false;
+
   bool operator==(const RMSNormGatedDescriptor& rhs) const;
 
   std::pair<RMSNormGatedKernelDescriptor, PipelineValue<RMSNormGatedKernel>*> findKernel(MTL::Device* const device, const DeviceProperties& dprops, NS::Array* const binaryArchivesToRead, MTL::BinaryArchive* const binaryArchiveToWrite, const std::string& pathToWrite, std::unordered_map<RMSNormGatedKernelDescriptor, std::unique_ptr<RMSNormGatedKernel>>* const libraryCache) const noexcept;

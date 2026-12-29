@@ -1202,4 +1202,224 @@ TEST_CASE("compare fused gated delta softplus gate with prepared inputs")
 	_gated_delta_fused_case(__case_name__, __case_result__, 261, 2, 4, 128, 128, 1, 2, 1);
 }
 
+// A product of R updates keeps one query and one decay per token. Compare packed
+// projections against R ordinary steps, including the state at each token boundary.
+static void _gated_delta_product_case(char* __case_name__, int* __case_result__, const int B, const int T, const int R, const int Hk, const int Hv, const int Dk, const int Dv, const int history, const int half)
+{
+	const int width = (1 + R) * Hk * Dk + R * Hv * Dv;
+	const int gate_width = (R + 3) * Hv; // Leave unrelated projection outputs before beta.
+	const int state_size = Hv * Dv * Dk;
+	ccv_nnc_tensor_t* const x = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, B, T, 1, width), 0);
+	ccv_nnc_tensor_t* const gates = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, B, T, 1, gate_width), 0);
+	ccv_nnc_tensor_t* const state = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, B, Hv, Dv, Dk), 0);
+	ccv_nnc_tensor_t* const bias = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, Hv), 0);
+	ccv_nnc_tensor_t* const scale = ccv_nnc_tensor_new(0, bias->info, 0);
+	int i, t, r, h, b;
+	for (i = 0; i < B * T * width; i++)
+		x->data.f32[i] = _gated_delta_int_value(i, 13, 43, 1.f / 32);
+	for (i = 0; i < B * T * gate_width; i++)
+		gates->data.f32[i] = _gated_delta_int_value(i, 5, 47, 0.5f);
+	for (i = 0; i < B * state_size; i++)
+		state->data.f32[i] = _gated_delta_int_value(i, 17, 37, 0.007f);
+	for (h = 0; h < Hv; h++)
+	{
+		bias->data.f32[h] = (h - 2) * 0.1f;
+		scale->data.f32[h] = 0.25f + (h % 5) * 0.2f;
+	}
+	ccv_nnc_tensor_t* const q = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, B, T * R, Hk, Dk), 0);
+	ccv_nnc_tensor_t* const k = ccv_nnc_tensor_new(0, q->info, 0);
+	ccv_nnc_tensor_t* const v = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, B, T * R, Hv, Dv), 0);
+	ccv_nnc_tensor_t* const decay = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, B, T * R, Hv), 0);
+	ccv_nnc_tensor_t* const beta = ccv_nnc_tensor_new(0, decay->info, 0);
+	for (t = 0; t < B * T; t++)
+	{
+		const float* const row = x->data.f32 + t * width;
+		const float* const gate = gates->data.f32 + t * gate_width + 2 * Hv;
+		memcpy(k->data.f32 + t * R * Hk * Dk, row + Hk * Dk, sizeof(float) * R * Hk * Dk);
+		memcpy(v->data.f32 + t * R * Hv * Dv, row + (R + 1) * Hk * Dk, sizeof(float) * R * Hv * Dv);
+		for (r = 0; r < R; r++)
+		{
+			const int step = t * R + r;
+			memcpy(q->data.f32 + step * Hk * Dk, row, sizeof(float) * Hk * Dk);
+			for (h = 0; h < Hv; h++)
+			{
+				decay->data.f32[step * Hv + h] = r == 0 ? -scale->data.f32[h] * _gated_delta_test_softplus(gate[R * Hv + h] + bias->data.f32[h]) : 0;
+				beta->data.f32[step * Hv + h] = _gated_delta_test_sigmoid(gate[r * Hv + h]);
+			}
+		}
+	}
+	ccv_nnc_cmd_t plain = CMD_GATED_DELTA_FORWARD(1, history * R);
+	plain.info.gated_delta.qk_l2norm = 1;
+	plain.info.gated_delta.q_scale = 1 / sqrtf((float)Dk);
+	ccv_nnc_tensor_t* const expected = ccv_nnc_tensor_new(0, v->info, 0);
+	ccv_nnc_tensor_t* const expected_state = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, B, (history * R + 1) * Hv, Dv, Dk), 0);
+	REQUIRE_EQ(ccv_nnc_cmd_exec(plain, ccv_nnc_no_hint, 0, TENSOR_LIST(q, k, v, decay, beta, state), TENSOR_LIST(expected, expected_state), 0), CCV_NNC_EXEC_SUCCESS, "expanded reference should run");
+	ccv_nnc_cmd_t product = plain;
+	product.info.gated_delta.state_checkpoint_count = history;
+	product.info.gated_delta.softplus_gate = 1;
+	product.info.gated_delta.sigmoid_beta = 1;
+	REQUIRE_EQ(ccv_nnc_cmd_allow_inplace(product, 4, 7, 1, 2), !history, "only the final state can overwrite the input state");
+	REQUIRE_EQ(ccv_nnc_cmd_allow_inplace(product, 5, 7, 1, 2), 0, "the bias must never alias the output state");
+	ccv_nnc_tensor_t* const sources[] = {x, gates, state, bias, scale};
+	const int has_mps = ccv_nnc_cmd_ok(CCV_NNC_GATED_DELTA_FORWARD, CCV_NNC_BACKEND_MPS);
+	int gpu;
+	for (gpu = 0; gpu <= has_mps; gpu++)
+	{
+		ccv_nnc_tensor_t* data[5];
+		for (i = 0; i < 5; i++)
+		{
+			data[i] = sources[i];
+			if (gpu)
+			{
+				ccv_nnc_tensor_param_t params = sources[i]->info;
+				params.type = CCV_TENSOR_GPU_MEMORY;
+				if (half && i < 2)
+					params.datatype = CCV_16F;
+				data[i] = ccv_nnc_tensor_new(0, params, 0);
+				ccv_nnc_tensor_t* transfer = sources[i];
+				if (half && i < 2)
+				{
+					params.type = CCV_TENSOR_CPU_MEMORY;
+					transfer = ccv_nnc_tensor_new(0, params, 0);
+					ccv_float_to_half_precision(sources[i]->data.f32, (uint16_t*)transfer->data.f16, ccv_nnc_tensor_count(params));
+				}
+				ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(transfer), TENSOR_LIST(data[i]), 0);
+				if (transfer != sources[i])
+					ccv_nnc_tensor_free(transfer);
+			}
+		}
+		const int stride[CCV_NNC_MAX_DIM_ALLOC] = { T * width, width, Dk, 1 };
+		const int v_stride[CCV_NNC_MAX_DIM_ALLOC] = { T * width, width, Dv, 1 };
+		const int g_stride[CCV_NNC_MAX_DIM_ALLOC] = { T * gate_width, gate_width, Hv, 1 };
+		ccv_nnc_tensor_param_t qp = data[0]->info;
+		qp.dim[2] = Hk;
+		qp.dim[3] = Dk;
+		ccv_nnc_tensor_param_t kp = qp, vp = qp, gp = qp;
+		kp.dim[2] = R * Hk;
+		vp.dim[2] = R * Hv;
+		vp.dim[3] = Dv;
+		gp.dim[2] = R + 1;
+		gp.dim[3] = Hv;
+		ccv_nnc_tensor_view_t qv = ccv_nnc_tensor_view(data[0], qp, DIM_ALLOC(0, 0, 0, 0), stride);
+		ccv_nnc_tensor_view_t kv = ccv_nnc_tensor_view(data[0], kp, DIM_ALLOC(0, 0, 0, Hk * Dk), stride);
+		ccv_nnc_tensor_view_t vv = ccv_nnc_tensor_view(data[0], vp, DIM_ALLOC(0, 0, 0, (R + 1) * Hk * Dk), v_stride);
+		ccv_nnc_tensor_view_t gv = ccv_nnc_tensor_view(data[1], gp, DIM_ALLOC(0, 0, 0, 2 * Hv), g_stride);
+		ccv_nnc_tensor_param_t outputs[2];
+		ccv_nnc_hint_tensor_auto(product, TENSOR_PARAM_LIST(qp, kp, vp, gp, data[2]->info, data[3]->info, data[4]->info), ccv_nnc_no_hint, outputs, 2);
+		REQUIRE_EQ(outputs[0].dim[2], Hv, "one readout per head");
+		REQUIRE_EQ(outputs[1].dim[1], (history + 1) * Hv, "one checkpoint per token");
+		ccv_nnc_tensor_t* const y = ccv_nnc_tensor_new(0, outputs[0], 0);
+		ccv_nnc_tensor_t* const next = ccv_nnc_tensor_new(0, outputs[1], 0);
+		REQUIRE_EQ(ccv_nnc_cmd_exec(product, ccv_nnc_no_hint, 0, TENSOR_LIST((ccv_nnc_tensor_t*)&qv, (ccv_nnc_tensor_t*)&kv, (ccv_nnc_tensor_t*)&vv, (ccv_nnc_tensor_t*)&gv, data[2], data[3], data[4]), TENSOR_LIST(y, next), 0), CCV_NNC_EXEC_SUCCESS, "product should run");
+		ccv_nnc_tensor_t* const hy = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, B, T, Hv, Dv), 0);
+		ccv_nnc_tensor_t* const hn = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, B, (history + 1) * Hv, Dv, Dk), 0);
+		ccv_nnc_tensor_t* const transfer = half && gpu ? ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(16F, B, T, Hv, Dv), 0) : hy;
+		ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(y, next), TENSOR_LIST(transfer, hn), 0);
+		if (transfer != hy)
+		{
+			ccv_half_precision_to_float((const uint16_t*)transfer->data.f16, hy->data.f32, ccv_nnc_tensor_count(hy->info));
+			ccv_nnc_tensor_free(transfer);
+		}
+		for (t = 0; t < B * T; t++)
+			REQUIRE_ARRAY_EQ_WITH_TOLERANCE(float, expected->data.f32 + ((t + 1) * R - 1) * Hv * Dv, hy->data.f32 + t * Hv * Dv, Hv * Dv, half && gpu ? 1e-4 : 1e-5, "packed readout at token %d (R %d, gpu %d)", t, R, gpu);
+		for (b = 0; b < B; b++)
+			for (i = 0; i <= history; i++)
+				REQUIRE_ARRAY_EQ_WITH_TOLERANCE(float, expected_state->data.f32 + (b * (history * R + 1) + i * R) * state_size, hn->data.f32 + (b * (history + 1) + i) * state_size, state_size, 1e-5, "packed state history %d (R %d, gpu %d)", i, R, gpu);
+		// Also gate the readout before normalizing over each head. Reuse a
+		// strided slice of V as a gate, and give each channel its own scale.
+		ccv_nnc_tensor_param_t zp = vp;
+		zp.dim[2] = Hv;
+		ccv_nnc_tensor_view_t zv = ccv_nnc_tensor_view(data[0], zp, DIM_ALLOC(0, 0, 0, (R + 1) * Hk * Dk), v_stride);
+		ccv_nnc_tensor_t* const gamma = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, 1, 1, Hv, Dv), 0);
+		for (i = 0; i < Hv * Dv; i++)
+			gamma->data.f32[i] = 1.f + _gated_delta_int_value(i, 7, 37, 1.f / 64);
+		ccv_nnc_tensor_t* const gs = gpu ? ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32F, 1, 1, Hv, Dv), 0) : gamma;
+		if (gpu)
+			ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(gamma), TENSOR_LIST(gs), 0);
+		ccv_nnc_cmd_t norm = CMD_RMSNORM_GATED_FORWARD(1e-5f, 1, 3);
+		norm.info.rmsnorm_gated.norm_after_gate = 1;
+		REQUIRE_EQ(ccv_nnc_cmd_exec(norm, ccv_nnc_no_hint, 0, TENSOR_LIST(y, (ccv_nnc_tensor_t*)&zv, gs), TENSOR_LIST(y), 0), CCV_NNC_EXEC_SUCCESS, "normalize the gated readout in place");
+		ccv_nnc_tensor_t* const result = ccv_nnc_tensor_new(0, hy->info, 0);
+		ccv_nnc_tensor_t* const gated_transfer = half && gpu ? ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(16F, B, T, Hv, Dv), 0) : result;
+		ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(y), TENSOR_LIST(gated_transfer), 0);
+		if (gated_transfer != result)
+		{
+			ccv_half_precision_to_float((const uint16_t*)gated_transfer->data.f16, result->data.f32, ccv_nnc_tensor_count(result->info));
+			ccv_nnc_tensor_free(gated_transfer);
+		}
+		for (t = 0; t < B * T; t++)
+			for (h = 0; h < Hv; h++)
+			{
+				const float* const z = x->data.f32 + t * width + (R + 1) * Hk * Dk + h * Dv;
+				float* const row = hy->data.f32 + (t * Hv + h) * Dv;
+				float squares = 0;
+				for (i = 0; i < Dv; i++)
+				{
+					row[i] *= z[i] * _gated_delta_test_sigmoid(z[i]);
+					squares += row[i] * row[i];
+				}
+				for (i = 0; i < Dv; i++)
+					row[i] = row[i] / sqrtf(squares / Dv + 1e-5f) * gamma->data.f32[h * Dv + i];
+			}
+		REQUIRE_ARRAY_EQ_WITH_TOLERANCE(float, hy->data.f32, result->data.f32, B * T * Hv * Dv, half && gpu ? 0.003f : 1e-5f, "per-head gated output (R %d, gpu %d)", R, gpu);
+		if (gpu)
+			ccv_nnc_tensor_free(gs);
+		ccv_nnc_tensor_free(gamma);
+		ccv_nnc_tensor_free(result);
+		ccv_nnc_tensor_free(y);
+		ccv_nnc_tensor_free(next);
+		ccv_nnc_tensor_free(hy);
+		ccv_nnc_tensor_free(hn);
+		for (i = 0; gpu && i < 5; i++)
+			ccv_nnc_tensor_free(data[i]);
+	}
+	for (i = 0; i < 5; i++)
+		ccv_nnc_tensor_free(sources[i]);
+	ccv_nnc_tensor_free(q);
+	ccv_nnc_tensor_free(k);
+	ccv_nnc_tensor_free(v);
+	ccv_nnc_tensor_free(decay);
+	ccv_nnc_tensor_free(beta);
+	ccv_nnc_tensor_free(expected);
+	ccv_nnc_tensor_free(expected_state);
+}
+
+TEST_CASE("compare gated delta product with expanded time steps")
+{
+	_gated_delta_product_case(__case_name__, __case_result__, 1, 1, 3, 24, 24, 128, 64, 0, 1);
+	_gated_delta_product_case(__case_name__, __case_result__, 2, 35, 3, 2, 4, 128, 64, 0, 1);
+	_gated_delta_product_case(__case_name__, __case_result__, 2, 5, 3, 2, 4, 64, 32, 3, 1);
+	_gated_delta_product_case(__case_name__, __case_result__, 2, 11, 1, 2, 4, 32, 16, 2, 0);
+	_gated_delta_product_case(__case_name__, __case_result__, 2, 7, 2, 1, 2, 47, 35, 1, 0);
+	_gated_delta_product_case(__case_name__, __case_result__, 1, 257, 1, 2, 4, 64, 32, 1, 1);
+	_gated_delta_product_case(__case_name__, __case_result__, 1, 261, 3, 2, 2, 128, 16, 1, 0);
+	const uint64_t flags = ccv_nnc_flags();
+	ccv_nnc_enable_flag(CCV_NNC_DISABLE_MFA_GEMM_SPECIALIZING_M);
+	_gated_delta_product_case(__case_name__, __case_result__, 1, 17, 2, 2, 4, 64, 32, 0, 1);
+	_gated_delta_product_case(__case_name__, __case_result__, 1, 19, 4, 2, 4, 256, 16, 0, 1);
+	if (!(flags & CCV_NNC_DISABLE_MFA_GEMM_SPECIALIZING_M))
+		ccv_nnc_disable_flag(CCV_NNC_DISABLE_MFA_GEMM_SPECIALIZING_M);
+}
+
+TEST_CASE("gated delta accepts seven packed inputs across recompilation")
+{
+	ccv_cnnp_model_t* const model = ccv_cnnp_gated_delta(1, 1, 1, 0.125f, 0, 0, 1, 1, 0);
+	int t;
+	for (t = 3; t <= 5; t += 2)
+	{
+		const ccv_nnc_tensor_param_t inputs[] = {
+			CPU_TENSOR_NHWC(32F, 1, t, 2, 64), CPU_TENSOR_NHWC(32F, 1, t, 6, 64), CPU_TENSOR_NHWC(32F, 1, t, 12, 32),
+			CPU_TENSOR_NHWC(32F, 1, t, 4, 4), CPU_TENSOR_NHWC(32F, 1, 4, 32, 64),
+			CPU_TENSOR_NHWC(32F, 4), CPU_TENSOR_NHWC(32F, 4)
+		};
+		ccv_cnnp_model_compile(model, inputs, 7, CMD_NOOP(), CMD_NOOP());
+		ccv_nnc_tensor_param_t outputs[2];
+		ccv_cnnp_model_tensor_auto(model, outputs, 2);
+		REQUIRE_EQ(outputs[0].dim[1], t, "sequence length should follow the current input");
+		REQUIRE_EQ(outputs[0].dim[2], 4, "one readout per value head");
+		REQUIRE_EQ(outputs[1].dim[1], 8, "final state and one checkpoint per value head");
+	}
+	ccv_cnnp_model_free(model);
+}
+
 #include "case_main.h"

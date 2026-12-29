@@ -11,8 +11,17 @@
 #endif
 #include <string.h>
 
+static inline float _ccv_nnc_rmsnorm_gate(const float z, const int sigmoid_gate)
+{
+	const float ez = expf(-fabsf(z));
+	const float sigmoid = z >= 0 ? 1.f / (1.f + ez) : ez / (1.f + ez);
+	return sigmoid_gate ? sigmoid : z * sigmoid;
+}
+
 static int _ccv_nnc_rmsnorm_gated_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint, const int flags, ccv_nnc_tensor_t* const* const inputs, const int input_size, ccv_nnc_tensor_t* const* const outputs, const int output_size, ccv_nnc_stream_context_t* const stream_context)
 {
+	const int norm_after_gate = cmd.info.rmsnorm_gated.norm_after_gate;
+	const int sigmoid_gate = cmd.info.rmsnorm_gated.sigmoid_gate;
 	const int elementwise_affine = cmd.info.rmsnorm_gated.elementwise_affine;
 	assert(input_size == (elementwise_affine ? 3 : 2));
 	assert(output_size == 1);
@@ -91,7 +100,18 @@ static int _ccv_nnc_rmsnorm_gated_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hi
 			{
 				const float* const ap2 = ap1 + idx[2] * astride[2];
 				float* const varp2 = rdim[2] == 1 ? varp1 : varp1 + idx[2] * rstride[2];
-				if (rdim[3] == 1)
+				if (norm_after_gate)
+				{
+					// Keep the gated value in the destination for the normalization pass.
+					const float* const gatep2 = gatep + idx[0] * gate_stride[0] + idx[1] * gate_stride[1] + idx[2] * gate_stride[2];
+					float* const bp2 = bp + idx[0] * bstride[0] + idx[1] * bstride[1] + idx[2] * bstride[2];
+					for (x = 0; x < adim[3]; x++)
+					{
+						const float v = ap2[x * astride[3]] * _ccv_nnc_rmsnorm_gate(gatep2[x * gate_stride[3]], sigmoid_gate);
+						bp2[x * bstride[3]] = v;
+						varp2[rdim[3] == 1 ? 0 : x * rstride[3]] += v * v;
+					}
+				} else if (rdim[3] == 1)
 					for (x = 0; x < adim[3]; x++)
 					{
 						const float v = ap2[x * astride[3]];
@@ -107,7 +127,6 @@ static int _ccv_nnc_rmsnorm_gated_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hi
 		}
 	}
 	const float epsilon = cmd.info.rmsnorm_gated.epsilon;
-	const int sigmoid_gate = cmd.info.rmsnorm_gated.sigmoid_gate;
 	for (i = 0; i < rcount; i++)
 		varp[i] = 1. / sqrtf(varp[i] * inv_n + epsilon);
 	for (idx[0] = 0; idx[0] < adim[0]; idx[0]++)
@@ -133,12 +152,12 @@ static int _ccv_nnc_rmsnorm_gated_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hi
 				const float* const scalep2 = scale ? (sdim[2] == 1 ? scalep1 : scalep1 + idx[2] * scale_stride[2]) : 0;
 				for (x = 0; x < adim[3]; x++)
 				{
-					const float z = gatep2[x * gate_stride[3]];
-					const float ez = expf(-fabsf(z));
-					const float sigmoid = z >= 0 ? 1.f / (1.f + ez) : ez / (1.f + ez);
 					const float inv_std = rdim[3] == 1 ? varp2[0] : varp2[x * rstride[3]];
 					const float scale_v = scale ? scalep2[sdim[3] == 1 ? 0 : x * scale_stride[3]] : 1;
-					bp2[x * bstride[3]] = ap2[x * astride[3]] * inv_std * scale_v * (sigmoid_gate ? sigmoid : z * sigmoid);
+					if (norm_after_gate)
+						bp2[x * bstride[3]] *= inv_std * scale_v;
+					else
+						bp2[x * bstride[3]] = ap2[x * astride[3]] * inv_std * scale_v * _ccv_nnc_rmsnorm_gate(gatep2[x * gate_stride[3]], sigmoid_gate);
 				}
 			}
 		}

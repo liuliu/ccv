@@ -43,6 +43,8 @@ void ccv_nnc_mfa_encode_rmsnorm_gated(ccv_nnc_mfa_context_t* context, ccv_nnc_mf
   descriptor.sigmoidGate = params.sigmoid_gate != 0;
   descriptor.gateGroupRows = params.gate_group_rows;
   descriptor.gateGroupStride = params.gate_group_stride;
+  descriptor.scaleRows = params.scale_rows ? params.scale_rows : 1;
+  descriptor.normAfterGate = params.norm_after_gate != 0;
 
   auto pool = NS::AutoreleasePool::alloc()->init();
   auto& shaderCache = context->kernel_cache;
@@ -75,7 +77,7 @@ void ccv_nnc_mfa_encode_rmsnorm_gated(ccv_nnc_mfa_context_t* context, ccv_nnc_mf
 
   MTL::Size gridSize = MTL::Size(params.row_count, 1, 1);
   CCV_NNC_MFA_PRECONDITION(gridSize.width > 0);
-  encoder->dispatchThreadgroups(gridSize, kernel->groupSize);
+  encoder->dispatchThreadgroups(gridSize, params.norm_after_gate ? MTL::Size(32, 1, 1) : kernel->groupSize);
 
   command_batch->finishCommand(encoder);
 }

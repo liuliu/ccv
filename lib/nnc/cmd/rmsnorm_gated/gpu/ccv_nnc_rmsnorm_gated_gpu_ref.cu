@@ -10,6 +10,7 @@ extern "C" {
 #ifdef HAVE_CUDA
 
 struct ccv_nnc_rmsnorm_gated_info_t {
+	int norm_after_gate;
 	int rdim[CCV_NNC_MAX_DIM_ALLOC];
 	int ndim[CCV_NNC_MAX_DIM_ALLOC];
 	int astride[CCV_NNC_MAX_DIM_ALLOC];
@@ -25,6 +26,13 @@ static __device__ float _ccv_nnc_rmsnorm_gated_load(const void* const data, cons
 	if (datatype == CCV_16BF)
 		return (float)((const __nv_bfloat16*)data)[index];
 	return ((const float*)data)[index];
+}
+
+static __device__ float _ccv_nnc_rmsnorm_gate(const float z, const int sigmoid_gate)
+{
+	const float ez = expf(-fabsf(z));
+	const float sigmoid = z >= 0 ? 1.f / (1.f + ez) : ez / (1.f + ez);
+	return sigmoid_gate ? sigmoid : z * sigmoid;
 }
 
 static __device__ int _ccv_nnc_rmsnorm_gated_offset(int index, const int dim[4], const int stride[4])
@@ -45,10 +53,16 @@ static __global__ void _ccv_nnc_rmsnorm_gated_forw_kernel(const int groups, cons
 	for (int group = blockIdx.x; group < groups; group += gridDim.x)
 	{
 		const int a_base = _ccv_nnc_rmsnorm_gated_offset(group, info.rdim, info.astride);
+		const int gate_base = _ccv_nnc_rmsnorm_gated_offset(group, info.rdim, info.gstride);
 		float sum = 0;
 		for (int i = threadIdx.x; i < n; i += blockDim.x)
 		{
-			const float value = (float)a[a_base + _ccv_nnc_rmsnorm_gated_offset(i, info.ndim, info.astride)];
+			float value = (float)a[a_base + _ccv_nnc_rmsnorm_gated_offset(i, info.ndim, info.astride)];
+			if (info.norm_after_gate)
+			{
+				const float z = _ccv_nnc_rmsnorm_gated_load(gate, gate_datatype, gate_base + _ccv_nnc_rmsnorm_gated_offset(i, info.ndim, info.gstride));
+				value *= _ccv_nnc_rmsnorm_gate(z, sigmoid_gate);
+			}
 			sum += value * value;
 		}
 		sums[threadIdx.x] = sum;
@@ -60,17 +74,14 @@ static __global__ void _ccv_nnc_rmsnorm_gated_forw_kernel(const int groups, cons
 			__syncthreads();
 		}
 		const float inv_std = rsqrtf(sums[0] / n + epsilon);
-		const int gate_base = _ccv_nnc_rmsnorm_gated_offset(group, info.rdim, info.gstride);
 		const int scale_base = _ccv_nnc_rmsnorm_gated_offset(group, info.rdim, info.sstride);
 		const int b_base = _ccv_nnc_rmsnorm_gated_offset(group, info.rdim, info.bstride);
 		for (int i = threadIdx.x; i < n; i += blockDim.x)
 		{
 			const float z = _ccv_nnc_rmsnorm_gated_load(gate, gate_datatype, gate_base + _ccv_nnc_rmsnorm_gated_offset(i, info.ndim, info.gstride));
-			const float ez = expf(-fabsf(z));
-			const float sigmoid = z >= 0 ? 1.f / (1.f + ez) : ez / (1.f + ez);
 			const float gamma = scale ? _ccv_nnc_rmsnorm_gated_load(scale, scale_datatype, scale_base + _ccv_nnc_rmsnorm_gated_offset(i, info.ndim, info.sstride)) : 1;
 			const float value = (float)a[a_base + _ccv_nnc_rmsnorm_gated_offset(i, info.ndim, info.astride)];
-			b[b_base + _ccv_nnc_rmsnorm_gated_offset(i, info.ndim, info.bstride)] = (NUM)(value * inv_std * gamma * (sigmoid_gate ? sigmoid : z * sigmoid));
+			b[b_base + _ccv_nnc_rmsnorm_gated_offset(i, info.ndim, info.bstride)] = (NUM)(value * inv_std * gamma * _ccv_nnc_rmsnorm_gate(z, sigmoid_gate));
 		}
 		__syncthreads();
 	}
@@ -105,10 +116,8 @@ static __global__ void _ccv_nnc_rmsnorm_gated_contiguous_forw_kernel(const int g
 			if (i < n)
 			{
 				const float z = _ccv_nnc_rmsnorm_gated_load(gate, gate_datatype, base + i);
-				const float ez = expf(-fabsf(z));
-				const float sigmoid = z >= 0 ? 1.f / (1.f + ez) : ez / (1.f + ez);
 				const float gamma = scale ? _ccv_nnc_rmsnorm_gated_load(scale, scale_datatype, i) : 1;
-				b[base + i] = (NUM)(values[j] * inv_std * gamma * (sigmoid_gate ? sigmoid : z * sigmoid));
+				b[base + i] = (NUM)(values[j] * inv_std * gamma * _ccv_nnc_rmsnorm_gate(z, sigmoid_gate));
 			}
 		}
 	}
@@ -153,6 +162,7 @@ static int _ccv_nnc_rmsnorm_gated_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hi
 	assert(ccv_nnc_tensor_view_check_dim(gate, adim));
 	assert(ccv_nnc_tensor_view_check_dim(b, adim));
 	ccv_nnc_rmsnorm_gated_info_t info = {};
+	info.norm_after_gate = cmd.info.rmsnorm_gated.norm_after_gate;
 	ccv_nnc_tensor_view_get_stride(a, info.astride);
 	ccv_nnc_tensor_view_get_stride(gate, info.gstride);
 	ccv_nnc_tensor_view_get_stride(b, info.bstride);
@@ -191,7 +201,7 @@ static int _ccv_nnc_rmsnorm_gated_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hi
 	const int scale_datatype = scale ? scale->info.datatype : CCV_32F;
 	// The contiguous kernel indexes linearly, which needs the normalized axes to be the trailing ones, and the
 	// scale to span exactly those axes.
-	int contiguous = n <= 1024 && CCV_IS_TENSOR_CONTIGUOUS(a) && CCV_IS_TENSOR_CONTIGUOUS(gate) && CCV_IS_TENSOR_CONTIGUOUS(b) && (!scale || CCV_IS_TENSOR_CONTIGUOUS(scale));
+	int contiguous = !info.norm_after_gate && n <= 1024 && CCV_IS_TENSOR_CONTIGUOUS(a) && CCV_IS_TENSOR_CONTIGUOUS(gate) && CCV_IS_TENSOR_CONTIGUOUS(b) && (!scale || CCV_IS_TENSOR_CONTIGUOUS(scale));
 	for (int i = 0; contiguous && i < 4; i++)
 	{
 		if (scale && sdim[i] != info.ndim[i])

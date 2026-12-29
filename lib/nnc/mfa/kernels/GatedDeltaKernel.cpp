@@ -16,10 +16,10 @@ GatedDeltaKernel::GatedDeltaKernel(GatedDeltaKernelDescriptor descriptor, MTL::D
   prefetch = descriptor.prefetch;
   columnsPerThreadgroup = blocked ? 4 * simdGroups : 4;
 
-  source = blocked ? createBlockedSource() : createSource();
+  source = blocked ? createBlockedSource() : createSource(descriptor.pairedColumns);
 
   threadgroupMemoryAllocation = createThreadgroupMemoryAllocation();
-  threadgroupSize = blocked ? MTL::Size(32, simdGroups, 1) : MTL::Size(32, 4, 1);
+  threadgroupSize = blocked ? MTL::Size(32, simdGroups, 1) : MTL::Size(32, descriptor.pairedColumns ? 1 : 4, 1);
 
   {
     auto string = NS::String::string(source.c_str(), NS::UTF8StringEncoding);
@@ -33,7 +33,7 @@ unsigned short GatedDeltaKernel::createThreadgroupMemoryAllocation() const noexc
   return 0;
 }
 
-std::string GatedDeltaKernel::createSource() const noexcept {
+std::string GatedDeltaKernel::createSource(bool pairedColumns) const noexcept {
   const std::string sequenceLengthConstant = loadM ? "" : R"(constant uint T [[function_constant(1)]];
 )";
   const std::string loadMArgument = loadM ? R"(  const device uint* loadM [[buffer(8)]],
@@ -105,6 +105,7 @@ constant bool sigmoid_gate [[function_constant(18)]];
 constant float gate_lower_bound [[function_constant(19)]];
 constant bool sigmoid_beta [[function_constant(20)]];
 constant bool softplus_gate [[function_constant(21)]];
+constant uint reflections [[function_constant(22)]];
 
 inline float gated_delta_sigmoid(float x) {
   return precise::divide(1.0f, 1.0f + precise::exp(-x));
@@ -136,7 +137,83 @@ kernel void gated_delta(
   uint3 tid [[thread_position_in_threadgroup]],
   ushort lane_id [[thread_index_in_simdgroup]]
 ) {
-)" + loadMValue + R"(  const uint dv = group.y * dv_per_threadgroup + tid.y;
+)" + loadMValue;
+  if (pairedColumns)
+    return shader + R"(
+  // One SIMD group owns four value columns. Each half works on a pair,
+  // reusing the query, keys and their norms across both columns.
+  const uint hv = group.z % Hv;
+  const uint b = group.z / Hv;
+  const uint hk = hv / hv_per_hk;
+  const uint dv = group.y * 4 + (lane_id / 16) * 2;
+  const uint lane = lane_id % 16;
+  const uint state_offset = (group.z * Dv + dv) * Dk;
+  constexpr uint chunks = )" + std::to_string(stateElementsPerLane / 2) + R"(;
+  float4 state[2 * chunks];
+  for (uint n = 0; n < 2; ++n)
+    for (uint c = 0; c < chunks; ++c)
+      state[n * chunks + c] = float4(((device const packed_float4*)(state_in + state_offset + n * Dk))[c * 16 + lane]);
+  q += b * T * q_row_stride + hk * Dk;
+  k += b * T * k_row_stride + hk * Dk;
+  v += b * T * v_row_stride + hv * Dv + dv;
+  log_decay += b * T * decay_row_stride + hv;
+  beta += b * T * beta_row_stride + hv;
+  y += (b * T * Hv + hv) * Dv + dv;
+  const float scale = -gate_scale[hv];
+  const float bias = gate_bias[hv];
+  for (uint t = 0; t < T; ++t) {
+    const float decay = precise::exp(scale * gated_delta_softplus(float(log_decay[t * decay_row_stride]) + bias));
+    for (uint i = 0; i < 2 * chunks; ++i)
+      state[i] *= decay;
+    // Allow independent key and value loads to overlap across updates.
+    #pragma clang loop unroll_count(4)
+    for (uint r = 0; r < reflections; ++r) {
+      const float beta_in = float(beta[t * beta_row_stride + r * Hv]);
+      const float gain = sigmoid_beta ? gated_delta_sigmoid(beta_in) : beta_in;
+      float4 keys[chunks];
+      float key_squares = 0;
+      float2 memory = 0;
+      for (uint c = 0; c < chunks; ++c) {
+        keys[c] = float4(((device const packed_half4*)(k + t * k_row_stride + r * Hk * Dk))[c * 16 + lane]);
+        key_squares += dot(keys[c], keys[c]);
+        for (uint n = 0; n < 2; ++n)
+          memory[n] += dot(state[n * chunks + c], keys[c]);
+      }
+      for (ushort mask = 1; mask < 16; mask *= 2) {
+        key_squares += simd_shuffle_xor(key_squares, mask);
+        memory += simd_shuffle_xor(memory, mask);
+      }
+      const float norm = qk_l2norm ? rsqrt(key_squares + l2norm_epsilon) : 1.0f;
+      for (uint n = 0; n < 2; ++n) {
+        const float delta = (float(v[t * v_row_stride + r * Hv * Dv + n]) - memory[n] * norm) * gain * norm;
+        for (uint c = 0; c < chunks; ++c)
+          state[n * chunks + c] += delta * keys[c];
+      }
+    }
+    float query_squares = 0;
+    float2 out = 0;
+    for (uint c = 0; c < chunks; ++c) {
+      const float4 query = float4(((device const packed_half4*)(q + t * q_row_stride))[c * 16 + lane]);
+      query_squares += dot(query, query);
+      for (uint n = 0; n < 2; ++n)
+        out[n] += dot(state[n * chunks + c], query);
+    }
+    for (ushort mask = 1; mask < 16; mask *= 2) {
+      query_squares += simd_shuffle_xor(query_squares, mask);
+      out += simd_shuffle_xor(out, mask);
+    }
+    if (qk_l2norm)
+      out *= rsqrt(query_squares + l2norm_epsilon) * q_scale;
+    if (lane == 0)
+      for (uint n = 0; n < 2; ++n)
+        y[t * Hv * Dv + n] = input_t(out[n]);
+  }
+  for (uint n = 0; n < 2; ++n)
+    for (uint c = 0; c < chunks; ++c)
+      ((device packed_float4*)(state_out + state_offset + n * Dk))[c * 16 + lane] = packed_float4(state[n * chunks + c]);
+}
+)";
+  shader += R"(  const uint dv = group.y * dv_per_threadgroup + tid.y;
   if (!value_dim_multiple_of_4 && dv >= Dv) {
     return;
   }
@@ -167,54 +244,47 @@ kernel void gated_delta(
   }
 
   for (uint t = 0; t < T; t++) {
-    float keys[state_elements_per_lane];
-    float queries[state_elements_per_lane];
-    for (uint i = 0; i < state_elements_per_lane; i++) {
-      const uint dk = state_elements_per_lane * lane_id + i;
-      const bool valid = key_dim_multiple_of_32 || dk < Dk;
-      keys[i] = valid ? static_cast<float>(k_ptr[dk]) : 0.0f;
-      queries[i] = valid ? static_cast<float>(q_ptr[dk]) : 0.0f;
-    }
-    float key_norm = 1.0f;
-    float query_norm = 1.0f;
-    if (qk_l2norm) {
-      float key_squares = 0.0f;
-      float query_squares = 0.0f;
-      for (uint i = 0; i < state_elements_per_lane; i++) {
-        key_squares += keys[i] * keys[i];
-        query_squares += queries[i] * queries[i];
-      }
-      key_norm = rsqrt(simd_sum(key_squares) + l2norm_epsilon);
-      query_norm = rsqrt(simd_sum(query_squares) + l2norm_epsilon) * q_scale;
-    }
     const float head_gate = softplus_gate ? -gate_scale[hv] * gated_delta_softplus(static_cast<float>(decay_ptr[0]) + gate_bias[hv]) : static_cast<float>(decay_ptr[0]);
     const float head_decay = channel_decay ? 0.0f : (log_decay_input ? simd_broadcast_first((lane_id == 0) ? precise::exp(head_gate) : 0.0f) : head_gate);
-    float memory = 0.0f;
-    for (uint i = 0; i < state_elements_per_lane; i++) {
-      const uint dk = state_elements_per_lane * lane_id + i;
-      if (key_dim_multiple_of_32 || dk < Dk) {
-        // Per key channel decay (KDA) gives each lane its own gates for the state slice it owns.
-        float gate = channel_decay ? static_cast<float>(decay_ptr[dk]) : 0.0f;
-        if (sigmoid_gate) {
-          gate = gate_lower_bound * gated_delta_sigmoid(head_gate_scale * (gate + gate_bias_lane[i]));
+    // Decay once per token, then apply all rank-one updates before the readout.
+    for (uint r = 0; r < reflections; ++r) {
+      float keys[state_elements_per_lane];
+      float key_squares = 0.0f;
+      float memory = 0.0f;
+      for (uint i = 0; i < state_elements_per_lane; i++) {
+        const uint dk = state_elements_per_lane * lane_id + i;
+        const bool valid = key_dim_multiple_of_32 || dk < Dk;
+        keys[i] = valid ? static_cast<float>(k_ptr[r * Hk * Dk + dk]) : 0.0f;
+        if (valid) {
+          if (r == 0) {
+            float gate = channel_decay ? static_cast<float>(decay_ptr[dk]) : 0.0f;
+            if (sigmoid_gate)
+              gate = gate_lower_bound * gated_delta_sigmoid(head_gate_scale * (gate + gate_bias_lane[i]));
+            state[i] *= channel_decay ? (log_decay_input ? precise::exp(gate) : gate) : head_decay;
+          }
+          key_squares += keys[i] * keys[i];
+          memory += state[i] * keys[i];
         }
-        state[i] *= channel_decay ? (log_decay_input ? precise::exp(gate) : gate) : head_decay;
-        memory += state[i] * keys[i];
       }
+      const float key_norm = qk_l2norm ? rsqrt(simd_sum(key_squares) + l2norm_epsilon) : 1.0f;
+      memory = simd_sum(memory) * key_norm;
+      const float beta_in = static_cast<float>(beta_ptr[r * Hv]);
+      const float beta_value = sigmoid_beta ? gated_delta_sigmoid(beta_in) : beta_in;
+      const float delta = (static_cast<float>(v_ptr[r * Hv * Dv]) - memory) * beta_value * key_norm;
+      for (uint i = 0; i < state_elements_per_lane; i++)
+        state[i] += delta * keys[i];
     }
-    // The normalized key is key_norm * keys, so the reductions take the norm once.
-    memory = simd_sum(memory) * key_norm;
-
-    const float beta_value = sigmoid_beta ? gated_delta_sigmoid(static_cast<float>(beta_ptr[0])) : static_cast<float>(beta_ptr[0]);
-    const float delta = (static_cast<float>(v_ptr[0]) - memory) * beta_value * key_norm;
     float out = 0.0f;
+    float query_squares = 0.0f;
     for (uint i = 0; i < state_elements_per_lane; i++) {
       const uint dk = state_elements_per_lane * lane_id + i;
       if (key_dim_multiple_of_32 || dk < Dk) {
-        state[i] += delta * keys[i];
-        out += state[i] * queries[i];
+        const float query = static_cast<float>(q_ptr[dk]);
+        query_squares += query * query;
+        out += state[i] * query;
       }
     }
+    const float query_norm = qk_l2norm ? rsqrt(simd_sum(query_squares) + l2norm_epsilon) * q_scale : 1.0f;
     out = simd_sum(out) * query_norm;
     if (lane_id == 0) {
       y_ptr[0] = static_cast<input_t>(out);

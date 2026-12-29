@@ -22,13 +22,15 @@ struct GatedDeltaKernelDescriptor {
   uint8_t simdGroups;
   // The blocked kernel loads the next timestep block into registers while the current one runs.
   bool prefetch;
-  constexpr bool operator==(const GatedDeltaKernelDescriptor& rhs) const { return stateElementsPerLane == rhs.stateElementsPerLane && stateCheckpointing == rhs.stateCheckpointing && inputMemoryPrecision == rhs.inputMemoryPrecision && betaMemoryPrecision == rhs.betaMemoryPrecision && decayMemoryPrecision == rhs.decayMemoryPrecision && loadM == rhs.loadM && blocked == rhs.blocked && channelDecay == rhs.channelDecay && timeBlock == rhs.timeBlock && simdGroups == rhs.simdGroups && prefetch == rhs.prefetch; }
+  // For multiple updates, a 16-lane group keeps a pair of value columns in registers.
+  bool pairedColumns;
+  constexpr bool operator==(const GatedDeltaKernelDescriptor& rhs) const { return stateElementsPerLane == rhs.stateElementsPerLane && stateCheckpointing == rhs.stateCheckpointing && inputMemoryPrecision == rhs.inputMemoryPrecision && betaMemoryPrecision == rhs.betaMemoryPrecision && decayMemoryPrecision == rhs.decayMemoryPrecision && loadM == rhs.loadM && blocked == rhs.blocked && channelDecay == rhs.channelDecay && timeBlock == rhs.timeBlock && simdGroups == rhs.simdGroups && prefetch == rhs.prefetch && pairedColumns == rhs.pairedColumns; }
 };
 
 template<>
 struct std::hash<GatedDeltaKernelDescriptor>
 {
-  std::size_t operator()(const GatedDeltaKernelDescriptor& hash) const noexcept { return (size_t)hash.stateElementsPerLane | ((size_t)hash.inputMemoryPrecision.value << 8) | ((size_t)hash.betaMemoryPrecision.value << 16) | ((size_t)hash.stateCheckpointing << 24) | ((size_t)hash.loadM << 25) | ((size_t)hash.blocked << 26) | ((size_t)hash.channelDecay << 27) | ((size_t)hash.timeBlock << 32) | ((size_t)hash.simdGroups << 40) | ((size_t)hash.decayMemoryPrecision.value << 48) | ((size_t)hash.prefetch << 56); }
+  std::size_t operator()(const GatedDeltaKernelDescriptor& hash) const noexcept { return (size_t)hash.stateElementsPerLane | ((size_t)hash.inputMemoryPrecision.value << 8) | ((size_t)hash.betaMemoryPrecision.value << 16) | ((size_t)hash.stateCheckpointing << 24) | ((size_t)hash.loadM << 25) | ((size_t)hash.blocked << 26) | ((size_t)hash.channelDecay << 27) | ((size_t)hash.timeBlock << 32) | ((size_t)hash.simdGroups << 40) | ((size_t)hash.decayMemoryPrecision.value << 48) | ((size_t)hash.prefetch << 56) | ((size_t)hash.pairedColumns << 57); }
 };
 
 struct GatedDeltaKernel;
@@ -79,6 +81,7 @@ struct GatedDeltaDescriptor {
 
   // Per head log decay -scale[head] * softplus(gate + bias[head]) from a raw gate (Qwen3-Next).
   bool softplusGate;
+  uint32_t reflections = 1;
 
   bool logDecay;
 

@@ -24,6 +24,7 @@ static int _ccv_nnc_rmsnorm_gated_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hi
 	const int elementwise_affine = cmd.info.rmsnorm_gated.elementwise_affine;
 	assert(input_size == (elementwise_affine ? 3 : 2));
 	assert(output_size == 1);
+	const int norm_after_gate = cmd.info.rmsnorm_gated.norm_after_gate;
 	const float epsilon = cmd.info.rmsnorm_gated.epsilon;
 	const ccv_nnc_tensor_view_t* const a = (const ccv_nnc_tensor_view_t*)inputs[0];
 	const ccv_nnc_tensor_view_t* const gate = (const ccv_nnc_tensor_view_t*)inputs[1];
@@ -55,11 +56,29 @@ static int _ccv_nnc_rmsnorm_gated_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hi
 		if (use_mfa && (a_data_type < 0 || gate_data_type < 0 || scale_data_type < 0))
 			use_mfa = false;
 
-		if (use_mfa && (!elementwise_affine || cmd.info.rmsnorm_gated.count != 1 || cmd.info.rmsnorm_gated.axis[0] != a_nd - 1 || ccv_nnc_tensor_count(scale->info) != column_count))
+		if (use_mfa && (!elementwise_affine || cmd.info.rmsnorm_gated.count != 1 || cmd.info.rmsnorm_gated.axis[0] != a_nd - 1))
 			use_mfa = false;
 
 		if (use_mfa && (!CCV_IS_TENSOR_CONTIGUOUS(a) || !CCV_IS_TENSOR_CONTIGUOUS(scale) || !CCV_IS_TENSOR_CONTIGUOUS(b)))
 			use_mfa = false;
+		// A scale covering a contiguous suffix repeats independently of the gate's row stride.
+		uint32_t scale_rows = 1;
+		if (use_mfa)
+		{
+			const int scale_nd = ccv_nnc_tensor_nd(scale->info.dim);
+			const int scale_count = ccv_nnc_tensor_count(scale->info);
+			int suffix = 1;
+			for (i = 1; i <= scale_nd && i <= a_nd && suffix < scale_count; i++)
+			{
+				if (scale->info.dim[scale_nd - i] != a->info.dim[a_nd - i])
+					break;
+				suffix *= a->info.dim[a_nd - i];
+			}
+			if (suffix != scale_count || scale_count < column_count)
+				use_mfa = false;
+			else
+				scale_rows = scale_count / column_count;
+		}
 		// The gate may be rows of a wider tensor: groups of packed rows, evenly apart, as the
 		// [tokens, heads, head dim] view of each token's projection. A packed gate is groups of one
 		// row, so the kernel does not depend on the row count.
@@ -105,6 +124,8 @@ static int _ccv_nnc_rmsnorm_gated_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hi
 				.row_count = (uint32_t)row_count,
 				.column_count = (uint32_t)column_count,
 				.sigmoid_gate = (uint8_t)(cmd.info.rmsnorm_gated.sigmoid_gate != 0),
+				.norm_after_gate = norm_after_gate != 0,
+				.scale_rows = scale_rows,
 				.gate_group_rows = gate_group_rows,
 				.gate_group_stride = gate_group_stride,
 			};
@@ -153,6 +174,14 @@ static int _ccv_nnc_rmsnorm_gated_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hi
 
 				MPSGraphTensor* mps_a_f32 = a->info.datatype == CCV_32F ? mps_a : [graph castTensor:mps_a toType:MPSDataTypeFloat32 name:@"mps_a_float"];
 				MPSGraphTensor* mps_gate_f32 = gate->info.datatype == CCV_32F ? mps_gate : [graph castTensor:mps_gate toType:MPSDataTypeFloat32 name:@"mps_gate_float"];
+				MPSGraphTensor* mps_neg = [graph negativeWithTensor:mps_gate_f32 name:nil];
+				MPSGraphTensor* mps_exp = [graph exponentWithTensor:mps_neg name:nil];
+				MPSGraphTensor* mps_one = [graph constantWithScalar:1.0 dataType:MPSDataTypeFloat32];
+				MPSGraphTensor* mps_denom = [graph additionWithPrimaryTensor:mps_exp secondaryTensor:mps_one name:nil];
+				MPSGraphTensor* mps_sigmoid = [graph divisionWithPrimaryTensor:mps_one secondaryTensor:mps_denom name:nil];
+				MPSGraphTensor* mps_gated = cmd.info.rmsnorm_gated.sigmoid_gate ? mps_sigmoid : [graph multiplicationWithPrimaryTensor:mps_gate_f32 secondaryTensor:mps_sigmoid name:nil];
+				if (norm_after_gate)
+					mps_a_f32 = [graph multiplicationWithPrimaryTensor:mps_a_f32 secondaryTensor:mps_gated name:nil];
 				MPSGraphTensor* mps_square = [graph squareWithTensor:mps_a_f32 name:nil];
 				NSMutableArray<NSNumber*>* axes = [NSMutableArray new];
 				int i;
@@ -168,13 +197,7 @@ static int _ccv_nnc_rmsnorm_gated_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hi
 					MPSGraphTensor* mps_scale_f32 = scale->info.datatype == CCV_32F ? mps_scale : [graph castTensor:mps_scale toType:MPSDataTypeFloat32 name:@"mps_scale_float"];
 					mps_norm = [graph multiplicationWithPrimaryTensor:mps_norm secondaryTensor:mps_scale_f32 name:nil];
 				}
-				MPSGraphTensor* mps_neg = [graph negativeWithTensor:mps_gate_f32 name:nil];
-				MPSGraphTensor* mps_exp = [graph exponentWithTensor:mps_neg name:nil];
-				MPSGraphTensor* mps_one = [graph constantWithScalar:1.0 dataType:MPSDataTypeFloat32];
-				MPSGraphTensor* mps_denom = [graph additionWithPrimaryTensor:mps_exp secondaryTensor:mps_one name:nil];
-				MPSGraphTensor* mps_sigmoid = [graph divisionWithPrimaryTensor:mps_one secondaryTensor:mps_denom name:nil];
-				MPSGraphTensor* mps_gated = cmd.info.rmsnorm_gated.sigmoid_gate ? mps_sigmoid : [graph multiplicationWithPrimaryTensor:mps_gate_f32 secondaryTensor:mps_sigmoid name:nil];
-				MPSGraphTensor* mps_b = [graph multiplicationWithPrimaryTensor:mps_norm secondaryTensor:mps_gated name:nil];
+				MPSGraphTensor* mps_b = norm_after_gate ? mps_norm : [graph multiplicationWithPrimaryTensor:mps_norm secondaryTensor:mps_gated name:nil];
 				if (b->info.datatype != CCV_32F)
 					mps_b = [graph castTensor:mps_b toType:ccv_nnc_mps_datatype(b->info.datatype) name:@"mps_b"];
 				[resultTensors addObject:mps_b];

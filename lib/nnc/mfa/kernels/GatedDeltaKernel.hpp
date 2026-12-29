@@ -43,7 +43,7 @@ struct GatedDeltaKernel {
 
 private:
   unsigned short createThreadgroupMemoryAllocation() const noexcept;
-  std::string createSource() const noexcept;
+  std::string createSource(bool pairedColumns) const noexcept;
   std::string createBlockedSource() const noexcept;
 };
 

@@ -1,16 +1,20 @@
 #include "ccv.h"
 #include "nnc/ccv_nnc.h"
 #include "nnc/ccv_nnc_internal.h"
+#include "ccv_nnc_gated_delta_internal.h"
 
 static int _ccv_nnc_gated_delta_forw_bitmask(const ccv_nnc_cmd_param_t cmd, const int input_size, const int output_size, const uint64_t* const input_bitmasks, const int input_bitmask_size, const uint64_t* const output_bitmasks, const int output_bitmask_size)
 {
 	// Inputs: q, k, v, decay / log_decay ([B, T, Hv] per head or [B, T, Hv, Dk] per key channel), beta, state_in,
 	// then with a sigmoid or softplus gate its bias and per head scale. Outputs: y, state_out.
-	const int expected_input_size = (cmd.gated_delta.sigmoid_gate || cmd.gated_delta.softplus_gate) ? 8 : 6;
-	const uint64_t input_mask = (1u << expected_input_size) - 1;
-	if (input_size == expected_input_size && output_size == 2 && (input_bitmasks[0] & input_mask) == input_mask && (output_bitmasks[0] & 3u) == 3u)
-		return 1;
-	return 0;
+	// In the Gated DeltaProduct form a token has R successive key/value updates.
+	// Keys and values are [B,T,R*heads,dim] in reflection-major order. The fourth
+	// input packs beta and the raw decay gate as [B,T,R+1,Hv], followed by
+	// state_in, gate bias and gate scale. Decay and readout occur once per token.
+	if (!_ccv_nnc_gated_delta_arity_is_valid(cmd, input_size, output_size))
+		return 0;
+	const uint64_t input_mask = (1u << input_size) - 1;
+	return (input_bitmasks[0] & input_mask) == input_mask && (output_bitmasks[0] & 3u) == 3u;
 }
 
 static int _ccv_nnc_gated_delta_back_bitmask(const ccv_nnc_cmd_param_t cmd, const int input_size, const int output_size, const uint64_t* const input_bitmasks, const int input_bitmask_size, const uint64_t* const output_bitmasks, const int output_bitmask_size)
@@ -20,51 +24,24 @@ static int _ccv_nnc_gated_delta_back_bitmask(const ccv_nnc_cmd_param_t cmd, cons
 
 static int _ccv_nnc_gated_delta_allow_inplace(const ccv_nnc_cmd_param_t cmd, const int input_idx, const int input_size, const int output_idx, const int output_size)
 {
-	if (cmd.gated_delta.state_checkpoint_count == 0 && input_idx == 5 && output_idx == 1)
-		return 1;
-	return 0;
+	return cmd.gated_delta.state_checkpoint_count == 0 && input_idx == _ccv_nnc_gated_delta_state_index(input_size) && output_idx == 1;
 }
 
 static void _ccv_nnc_gated_delta_tensor_auto_forw(const ccv_nnc_cmd_param_t cmd, const ccv_nnc_tensor_param_t* const inputs, const int input_size, const ccv_nnc_hint_t hint, ccv_nnc_tensor_param_t* const outputs, const int output_size)
 {
-	assert(input_size == ((cmd.gated_delta.sigmoid_gate || cmd.gated_delta.softplus_gate) ? 8 : 6));
-	assert(output_size == 2);
-	const int q_nd = ccv_nnc_tensor_nd(inputs[0].dim);
-	const int k_nd = ccv_nnc_tensor_nd(inputs[1].dim);
-	const int v_nd = ccv_nnc_tensor_nd(inputs[2].dim);
-	const int log_decay_nd = ccv_nnc_tensor_nd(inputs[3].dim);
-	const int beta_nd = ccv_nnc_tensor_nd(inputs[4].dim);
-	const int state_nd = ccv_nnc_tensor_nd(inputs[5].dim);
-	const int state_checkpoint_count = cmd.gated_delta.state_checkpoint_count;
-	assert(q_nd == 4);
-	assert(k_nd == 4);
-	assert(v_nd == 4);
-	assert(log_decay_nd == 3 || log_decay_nd == 4);
-	assert(beta_nd == 3);
-	assert(state_nd == 4);
-	assert(state_checkpoint_count >= 0);
-	assert(state_checkpoint_count < inputs[0].dim[1]);
-	assert(inputs[0].dim[0] == inputs[1].dim[0]);
-	assert(inputs[0].dim[0] == inputs[2].dim[0]);
-	assert(inputs[0].dim[1] == inputs[1].dim[1]);
-	assert(inputs[0].dim[1] == inputs[2].dim[1]);
-	assert(inputs[0].dim[2] == inputs[1].dim[2]);
-	assert(inputs[0].dim[3] == inputs[1].dim[3]);
-	assert(inputs[2].dim[2] % inputs[0].dim[2] == 0);
-	assert(inputs[3].dim[0] == inputs[0].dim[0]);
-	assert(inputs[3].dim[1] == inputs[0].dim[1]);
-	assert(inputs[3].dim[2] == inputs[2].dim[2]);
-	assert(log_decay_nd == 3 || inputs[3].dim[3] == inputs[0].dim[3]);
-	assert(inputs[4].dim[0] == inputs[3].dim[0]);
-	assert(inputs[4].dim[1] == inputs[3].dim[1]);
-	assert(inputs[4].dim[2] == inputs[3].dim[2]);
-	assert(inputs[5].dim[0] == inputs[0].dim[0]);
-	assert(inputs[5].dim[1] == inputs[2].dim[2]);
-	assert(inputs[5].dim[2] == inputs[2].dim[3]);
-	assert(inputs[5].dim[3] == inputs[0].dim[3]);
+	assert(_ccv_nnc_gated_delta_arity_is_valid(cmd, input_size, output_size));
+#ifndef NDEBUG
+	const ccv_nnc_tensor_param_t* params[8];
+	int i;
+	for (i = 0; i < input_size; i++)
+		params[i] = &inputs[i];
+	assert(_ccv_nnc_gated_delta_shapes_are_valid(cmd, params, input_size));
+#endif
+	const int state_idx = _ccv_nnc_gated_delta_state_index(input_size);
 	outputs[0] = inputs[2];
-	outputs[1] = inputs[5];
-	outputs[1].dim[1] = inputs[5].dim[1] * (state_checkpoint_count + 1);
+	outputs[0].dim[2] = inputs[state_idx].dim[1];
+	outputs[1] = inputs[state_idx];
+	outputs[1].dim[1] *= cmd.gated_delta.state_checkpoint_count + 1;
 }
 
 REGISTER_COMMAND(CCV_NNC_GATED_DELTA_FORWARD)(ccv_nnc_cmd_registry_t* const registry)

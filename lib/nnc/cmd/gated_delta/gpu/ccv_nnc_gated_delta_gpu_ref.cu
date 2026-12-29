@@ -123,7 +123,9 @@ static void _ccv_nnc_gated_delta_forw_launch(cudaStream_t stream, const int rows
 
 static int _ccv_nnc_gated_delta_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint, const int flags, ccv_nnc_tensor_t* const* const inputs, const int input_size, ccv_nnc_tensor_t* const* const outputs, const int output_size, ccv_nnc_stream_context_t* const stream_context)
 {
-	assert(input_size == 6);
+	// The CUDA reference implements only the six-input recurrence.
+	if (input_size != 6)
+		return CCV_NNC_EXEC_INVALID;
 	assert(output_size == 2);
 	if (outputs[0]->info.dim[0] == 0)
 		return CCV_NNC_EXEC_SUCCESS;

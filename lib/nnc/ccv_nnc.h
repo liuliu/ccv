@@ -209,9 +209,10 @@ typedef struct {
 		struct {
 			int axis[CCV_NNC_MAX_DIM_ALLOC]; /**< [rmsnorm_gated.axis[]] The axis selected to compute mean / variance. */
 			int count; /**< [rmsnorm_gated.count] The number of axis selected. */
-			float epsilon; /**< [rmsnorm_gated.epsilon] The epsilon for RMS normalization before gated swish multiply. */
+			float epsilon; /**< [rmsnorm_gated.epsilon] The epsilon for RMS normalization. */
 			int elementwise_affine; /**< [rmsnorm_gated.elementwise_affine] Whether it supports scale. */
 			int sigmoid_gate; /**< [rmsnorm_gated.sigmoid_gate] Whether to multiply by sigmoid(gate) instead of swish(gate). */
+			int norm_after_gate; /**< [rmsnorm_gated.norm_after_gate] If set, normalize the gated product instead of gating the normalized input. */
 		} rmsnorm_gated;
 		struct {
 			int axis[CCV_NNC_MAX_DIM_ALLOC]; /**< [rmsnorm_cmul.axis[]] The axis selected to compute the root mean square. */
@@ -307,8 +308,8 @@ typedef struct {
 			float q_scale; /**< [gated_delta.q_scale] Scale of the L2-normalized q. */
 			int sigmoid_gate; /**< [gated_delta.sigmoid_gate] If 1, input 3 is a raw per key channel gate, inputs 6 and 7 are an FP32 bias [Hv * Dk] and an FP32 per head scale [Hv], and the log decay is gate_lower_bound * sigmoid(scale * (input 3 + bias)). Needs log_decay. */
 			float gate_lower_bound; /**< [gated_delta.gate_lower_bound] Lower bound of the sigmoid gate's log decay. */
-			int sigmoid_beta; /**< [gated_delta.sigmoid_beta] If 1, beta is sigmoid(input 4). */
-			int softplus_gate; /**< [gated_delta.softplus_gate] If 1, input 3 is a raw per head gate, inputs 6 and 7 are an FP32 bias [Hv] and an FP32 per head scale [Hv], and the log decay is -scale * softplus(input 3 + bias), as in Qwen3-Next. Needs log_decay. */
+			int sigmoid_beta; /**< [gated_delta.sigmoid_beta] If 1, apply sigmoid to beta. */
+			int softplus_gate; /**< [gated_delta.softplus_gate] If 1, log decay is -scale * softplus(gate + bias) with FP32 bias and scale [Hv] following the state. Input 3 contains the raw per-head gate, optionally packed after the beta vectors. Needs log_decay. */
 		} gated_delta;
 		struct {
 			int silu; /**< [causal_convolution.silu] If 1, the output is SiLU of the convolution. */
@@ -5050,6 +5051,17 @@ CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_rmsnorm_cmul(const float epsilon, co
  */
 CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_rmsnorm_gated(const float epsilon, const int axis[CCV_NNC_MAX_DIM_ALLOC], const int axis_count, const int elementwise_affine, const int sigmoid_gate, const int is_trainable, const char* const name);
 /**
+ * Compute RMSNorm(x * swish(gate)). The two inputs have the same shape.
+ * @param epsilon The epsilon for RMS normalization.
+ * @param axis The axes to normalize.
+ * @param axis_count Number of normalization axes.
+ * @param scale_axis The axes spanned by the learned FP32 scale. For [B,T,H,D], normalize on [3] and scale on [2,3] for separate head weights.
+ * @param scale_axis_count Number of scale axes, or zero to omit the scale.
+ * @param is_trainable Whether the scale can be trained.
+ * @param name The unique name of the model.
+ */
+CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_rmsnorm_after_gate(const float epsilon, const int axis[CCV_NNC_MAX_DIM_ALLOC], const int axis_count, const int scale_axis[CCV_NNC_MAX_DIM_ALLOC], const int scale_axis_count, const int is_trainable, const char* const name);
+/**
  * Add two input tensors together. Different from sum because this support broadcasting.
  * @param p The weight for the first input.
  * @param q The weight for the second input.
@@ -5237,16 +5249,20 @@ CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_attention_residual(const int queries
  * q, k, v, the decay and beta may be views whose token rows are strided, such as slices of one projection.
  * With sigmoid_gate, two more inputs follow: the FP32 gate bias [Hv * Dk] and the FP32 per head gate scale [Hv].
  * With softplus_gate, two more inputs follow: the FP32 gate bias [Hv] and the FP32 per head gate scale [Hv].
+ * With softplus_gate and log_decay, the seven-input DeltaProduct form takes (q, k, v, gates, state_in, gate_bias, gate_scale).
+ * For R updates per token, k and v have R groups of heads (reflection first) and gates
+ * [B, T, R + 1, Hv] holds R beta vectors and one raw decay gate. It applies decay once
+ * and returns one readout and at most one state checkpoint per token.
  * @param log_decay If 1, the fourth input is log-decay and should be exponentiated. If 0, the fourth input is precomputed decay.
  * @param state_checkpoint_count Number of pre-final states to append after the final recurrent state.
  * @param qk_l2norm If 1, q and k are L2-normalized per head, and q is then scaled by q_scale.
  * @param q_scale Scale of the L2-normalized q.
  * @param sigmoid_gate If 1, the fourth input is a raw per key channel gate, and the log decay is gate_lower_bound * sigmoid(scale * (gate + bias)).
  * @param gate_lower_bound Lower bound of the sigmoid gate's log decay.
- * @param sigmoid_beta If 1, beta is sigmoid of the fifth input.
+ * @param sigmoid_beta If 1, apply sigmoid to beta.
  * @param softplus_gate If 1, the fourth input is a raw per head gate, and the log decay is -scale * softplus(gate + bias).
  * @param name The unique name of the model.
- * @return A model that can be applied with six (eight with sigmoid_gate or softplus_gate) inputs and generates output plus updated recurrent state.
+ * @return A model that generates the readout and updated recurrent state.
  */
 CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_gated_delta(const int log_decay, const int state_checkpoint_count, const int qk_l2norm, const float q_scale, const int sigmoid_gate, const float gate_lower_bound, const int sigmoid_beta, const int softplus_gate, const char* const name);
 /**

@@ -20,7 +20,7 @@ bool RMSNormGatedKernelDescriptor::operator==(const RMSNormGatedKernelDescriptor
 }
 
 bool RMSNormGatedDescriptor::operator==(const RMSNormGatedDescriptor& rhs) const {
-  return _rmsnorm_gated_descriptor_equals(epsilon, aPrecision, gatePrecision, scalePrecision, columnCount, sigmoidGate, gateGroupRows, gateGroupStride, rhs.epsilon, rhs.aPrecision, rhs.gatePrecision, rhs.scalePrecision, rhs.columnCount, rhs.sigmoidGate, rhs.gateGroupRows, rhs.gateGroupStride);
+  return scaleRows == rhs.scaleRows && normAfterGate == rhs.normAfterGate && _rmsnorm_gated_descriptor_equals(epsilon, aPrecision, gatePrecision, scalePrecision, columnCount, sigmoidGate, gateGroupRows, gateGroupStride, rhs.epsilon, rhs.aPrecision, rhs.gatePrecision, rhs.scalePrecision, rhs.columnCount, rhs.sigmoidGate, rhs.gateGroupRows, rhs.gateGroupStride);
 }
 
 static std::size_t _rmsnorm_gated_descriptor_hash(const float epsilon, const GEMMOperandPrecision a_precision, const GEMMOperandPrecision gate_precision, const GEMMOperandPrecision scale_precision, const uint32_t column_count, const bool sigmoid_gate, const uint32_t gate_group_rows, const uint32_t gate_group_stride) noexcept {
@@ -39,7 +39,9 @@ std::size_t std::hash<RMSNormGatedKernelDescriptor>::operator()(const RMSNormGat
 }
 
 std::size_t std::hash<RMSNormGatedDescriptor>::operator()(const RMSNormGatedDescriptor& hash) const noexcept {
-  return _rmsnorm_gated_descriptor_hash(hash.epsilon, hash.aPrecision, hash.gatePrecision, hash.scalePrecision, hash.columnCount, hash.sigmoidGate, hash.gateGroupRows, hash.gateGroupStride);
+  using namespace ccv::nnc::mfa::hash;
+  const auto seed = _rmsnorm_gated_descriptor_hash(hash.epsilon, hash.aPrecision, hash.gatePrecision, hash.scalePrecision, hash.columnCount, hash.sigmoidGate, hash.gateGroupRows, hash.gateGroupStride);
+  return combine_32(combine_32(seed, hash.scaleRows), hash.normAfterGate);
 }
 
 std::pair<RMSNormGatedKernelDescriptor, PipelineValue<RMSNormGatedKernel>*> RMSNormGatedDescriptor::findKernel(MTL::Device* const device, const DeviceProperties& dprops, NS::Array* const binaryArchivesToRead, MTL::BinaryArchive* const binaryArchiveToWrite, const std::string& pathToWrite, std::unordered_map<RMSNormGatedKernelDescriptor, std::unique_ptr<RMSNormGatedKernel>>* const libraryCache) const noexcept {
@@ -75,6 +77,8 @@ std::pair<RMSNormGatedKernelDescriptor, PipelineValue<RMSNormGatedKernel>*> RMSN
   [=](MTL::Library* library) -> MTL::ComputePipelineState* {
     NS::String* swiftName = NS::String::string("rmsnorm_gated", NS::UTF8StringEncoding);
     auto constants = NS::TransferPtr(MTL::FunctionConstantValues::alloc()->init());
+    constants->setConstantValue(&normAfterGate, MTL::DataTypeBool, NS::UInteger(0));
+    constants->setConstantValue(&scaleRows, MTL::DataTypeUInt, NS::UInteger(1));
     NS::Error* error = nil;
     auto function = NS::TransferPtr(library->newFunction(swiftName, constants.get(), &error));
     CCV_NNC_MFA_CHECK_ERROR(error);

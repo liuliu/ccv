@@ -1,7 +1,7 @@
 #include <ccv.h>
 #include <ccv_internal.h>
 #include <nnc/ccv_nnc.h>
-#include <nnc/ccv_nnc_easy.h>
+#include "../ccv_nnc_gated_delta_internal.h"
 #include <nnc/ccv_nnc_internal.h>
 #include <nnc/mps/ccv_nnc_mps.h>
 
@@ -11,104 +11,32 @@ enum {
 	CCV_NNC_MFA_MTL_DATA_TYPE_BFLOAT = 121,
 };
 
-// Elements between consecutive tokens (dimension 1).
-static uint32_t _ccv_nnc_gated_delta_row_stride(const ccv_nnc_tensor_view_t* const tensor)
-{
-	const int nd = ccv_nnc_tensor_nd(tensor->info.dim);
-	if (CCV_IS_TENSOR_VIEW(tensor))
-		return (uint32_t)tensor->stride[1];
-	uint32_t stride = 1;
-	int i;
-	for (i = 2; i < nd; i++)
-		stride *= tensor->info.dim[i];
-	return stride;
-}
-
-// The kernels stride token rows only: everything below a row is packed, and batches follow
-// each other row by row.
-static int _ccv_nnc_gated_delta_rows_are_packed(const ccv_nnc_tensor_view_t* const tensor)
-{
-	if (!CCV_IS_TENSOR_VIEW(tensor) || CCV_IS_TENSOR_CONTIGUOUS(tensor))
-		return 1;
-	const int nd = ccv_nnc_tensor_nd(tensor->info.dim);
-	int i;
-	int stride = 1;
-	for (i = nd - 1; i >= 2; i--)
-	{
-		if (tensor->stride[i] != stride)
-			return 0;
-		stride *= tensor->info.dim[i];
-	}
-	return tensor->stride[1] >= stride && (tensor->info.dim[0] == 1 || tensor->stride[0] == tensor->stride[1] * tensor->info.dim[1]);
-}
-
 static int _ccv_nnc_gated_delta_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint, const int flags, ccv_nnc_tensor_t* const* const inputs, const int input_size, ccv_nnc_tensor_t* const* const outputs, const int output_size, ccv_nnc_stream_context_t* const stream_context)
 {
+	if (!_ccv_nnc_gated_delta_tensors_are_valid(cmd.info, inputs, input_size, outputs, output_size))
+		return CCV_NNC_EXEC_INVALID;
 	const int sigmoid_gate = cmd.info.gated_delta.sigmoid_gate;
 	const int softplus_gate = cmd.info.gated_delta.softplus_gate;
 	const int gated = sigmoid_gate || softplus_gate;
-	assert(input_size == (gated ? 8 : 6));
-	assert(output_size == 2);
-	const ccv_nnc_tensor_view_t* const q = (const ccv_nnc_tensor_view_t*)inputs[0];
-	const ccv_nnc_tensor_view_t* const k = (const ccv_nnc_tensor_view_t*)inputs[1];
-	const ccv_nnc_tensor_view_t* const v = (const ccv_nnc_tensor_view_t*)inputs[2];
-	const ccv_nnc_tensor_view_t* const log_decay = (const ccv_nnc_tensor_view_t*)inputs[3];
-	const ccv_nnc_tensor_view_t* const beta = (const ccv_nnc_tensor_view_t*)inputs[4];
-	const ccv_nnc_tensor_view_t* const state_in = (const ccv_nnc_tensor_view_t*)inputs[5];
-	const ccv_nnc_tensor_view_t* const y = (const ccv_nnc_tensor_view_t*)outputs[0];
-	const ccv_nnc_tensor_view_t* const state_out = (const ccv_nnc_tensor_view_t*)outputs[1];
-	const int q_nd = ccv_nnc_tensor_nd(q->info.dim);
-	const int k_nd = ccv_nnc_tensor_nd(k->info.dim);
-	const int v_nd = ccv_nnc_tensor_nd(v->info.dim);
-	const int log_decay_nd = ccv_nnc_tensor_nd(log_decay->info.dim);
-	const int beta_nd = ccv_nnc_tensor_nd(beta->info.dim);
-	const int state_in_nd = ccv_nnc_tensor_nd(state_in->info.dim);
-	const int y_nd = ccv_nnc_tensor_nd(y->info.dim);
-	const int state_out_nd = ccv_nnc_tensor_nd(state_out->info.dim);
-	assert(q_nd == 4);
-	assert(k_nd == 4);
-	assert(v_nd == 4);
-	assert(log_decay_nd == 3 || log_decay_nd == 4);
-	assert(beta_nd == 3);
-	assert(state_in_nd == 4);
-	assert(y_nd == 4);
-	assert(state_out_nd == 4);
+	const int state_idx = _ccv_nnc_gated_delta_state_index(input_size);
+	const int product = state_idx == 4;
+	const ccv_nnc_tensor_t* const q = inputs[0];
+	const ccv_nnc_tensor_t* const k = inputs[1];
+	const ccv_nnc_tensor_t* const v = inputs[2];
+	const ccv_nnc_tensor_t* const log_decay = inputs[3];
+	const ccv_nnc_tensor_t* const beta = inputs[state_idx - 1];
+	const ccv_nnc_tensor_t* const state_in = inputs[state_idx];
+	ccv_nnc_tensor_t* const y = outputs[0];
+	ccv_nnc_tensor_t* const state_out = outputs[1];
 	const int B = q->info.dim[0];
 	const int T = q->info.dim[1];
 	const int Hk = q->info.dim[2];
 	const int Dk = q->info.dim[3];
-	const int Hv = v->info.dim[2];
+	const int Hv = state_in->info.dim[1];
 	const int Dv = v->info.dim[3];
+	const int reflections = product ? beta->info.dim[2] - 1 : 1;
+	const int channel_decay = !product && ccv_nnc_tensor_nd(log_decay->info.dim) == 4;
 	const int state_checkpoint_count = cmd.info.gated_delta.state_checkpoint_count;
-	const int state_history_count = state_checkpoint_count + 1;
-	assert(state_checkpoint_count >= 0);
-	assert(state_checkpoint_count < T);
-	assert(k->info.dim[0] == B);
-	assert(k->info.dim[1] == T);
-	assert(k->info.dim[2] == Hk);
-	assert(k->info.dim[3] == Dk);
-	assert(v->info.dim[0] == B);
-	assert(v->info.dim[1] == T);
-	assert(log_decay->info.dim[0] == B);
-	assert(log_decay->info.dim[1] == T);
-	assert(log_decay->info.dim[2] == Hv);
-	assert(log_decay_nd == 3 || log_decay->info.dim[3] == Dk);
-	assert(beta->info.dim[0] == B);
-	assert(beta->info.dim[1] == T);
-	assert(beta->info.dim[2] == Hv);
-	assert(state_in->info.dim[0] == B);
-	assert(state_in->info.dim[1] == Hv);
-	assert(state_in->info.dim[2] == Dv);
-	assert(state_in->info.dim[3] == Dk);
-	assert(y->info.dim[0] == B);
-	assert(y->info.dim[1] == T);
-	assert(y->info.dim[2] == Hv);
-	assert(y->info.dim[3] == Dv);
-	assert(state_out->info.dim[0] == B);
-	assert(state_out->info.dim[1] == Hv * state_history_count);
-	assert(state_out->info.dim[2] == Dv);
-	assert(state_out->info.dim[3] == Dk);
-	assert(Hv % Hk == 0);
 	@autoreleasepool {
 		ccv_nnc_mfa_context_t* context = ccv_nnc_default_mfa_context();
 		if (!ccv_nnc_mfa_context_supported(context) || (ccv_nnc_flags() & CCV_NNC_DISABLE_MFA))
@@ -120,31 +48,10 @@ static int _ccv_nnc_gated_delta_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint
 			(log_decay->info.datatype != CCV_32F && !(gated && log_decay->info.datatype == input_datatype)) || (beta->info.datatype != CCV_32F && beta->info.datatype != input_datatype) ||
 			state_in->info.datatype != CCV_32F || y->info.datatype != input_datatype || state_out->info.datatype != CCV_32F)
 			return CCV_NNC_EXEC_INVALID;
-		if (!_ccv_nnc_gated_delta_rows_are_packed(q) || !_ccv_nnc_gated_delta_rows_are_packed(k) || !_ccv_nnc_gated_delta_rows_are_packed(v) ||
-			!_ccv_nnc_gated_delta_rows_are_packed(log_decay) || !_ccv_nnc_gated_delta_rows_are_packed(beta) ||
-			!CCV_IS_TENSOR_CONTIGUOUS(state_in) || !CCV_IS_TENSOR_CONTIGUOUS(y) || !CCV_IS_TENSOR_CONTIGUOUS(state_out))
-			return CCV_NNC_EXEC_INVALID;
-		if (sigmoid_gate)
-		{
-			const ccv_nnc_tensor_view_t* const gate_bias = (const ccv_nnc_tensor_view_t*)inputs[6];
-			const ccv_nnc_tensor_view_t* const gate_scale = (const ccv_nnc_tensor_view_t*)inputs[7];
-			if (!cmd.info.gated_delta.log_decay || log_decay_nd != 4 ||
-				gate_bias->info.datatype != CCV_32F || !CCV_IS_TENSOR_CONTIGUOUS(gate_bias) || ccv_nnc_tensor_count(gate_bias->info) != Hv * Dk ||
-				gate_scale->info.datatype != CCV_32F || !CCV_IS_TENSOR_CONTIGUOUS(gate_scale) || ccv_nnc_tensor_count(gate_scale->info) != Hv)
-				return CCV_NNC_EXEC_INVALID;
-		}
-		if (softplus_gate)
-		{
-			const ccv_nnc_tensor_view_t* const gate_bias = (const ccv_nnc_tensor_view_t*)inputs[6];
-			const ccv_nnc_tensor_view_t* const gate_scale = (const ccv_nnc_tensor_view_t*)inputs[7];
-			if (sigmoid_gate || !cmd.info.gated_delta.log_decay || log_decay_nd != 3 ||
-				gate_bias->info.datatype != CCV_32F || !CCV_IS_TENSOR_CONTIGUOUS(gate_bias) || ccv_nnc_tensor_count(gate_bias->info) != Hv ||
-				gate_scale->info.datatype != CCV_32F || !CCV_IS_TENSOR_CONTIGUOUS(gate_scale) || ccv_nnc_tensor_count(gate_scale->info) != Hv)
-				return CCV_NNC_EXEC_INVALID;
-		}
 		ccv_nnc_mfa_gated_delta_params_t params = {
 			.batch_size = (uint32_t)B,
 			.sequence_length = (uint32_t)T,
+			.reflections = (uint32_t)reflections,
 			.key_head_count = (uint32_t)Hk,
 			.value_head_count = (uint32_t)Hv,
 			.key_dim = (uint32_t)Dk,
@@ -161,7 +68,7 @@ static int _ccv_nnc_gated_delta_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint
 			.q_scale = cmd.info.gated_delta.q_scale,
 			.gate_lower_bound = cmd.info.gated_delta.gate_lower_bound,
 			.log_decay = cmd.info.gated_delta.log_decay != 0,
-			.channel_decay = log_decay_nd == 4,
+			.channel_decay = channel_decay,
 			.loadM = !!(ccv_nnc_flags() & CCV_NNC_DISABLE_MFA_GEMM_SPECIALIZING_M),
 			.qk_l2norm = cmd.info.gated_delta.qk_l2norm != 0,
 			.sigmoid_gate = sigmoid_gate != 0,
@@ -176,26 +83,26 @@ static int _ccv_nnc_gated_delta_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint
 			mpgetbuffer(inputs[1]),
 			mpgetbuffer(inputs[2]),
 			mpgetbuffer(inputs[3]),
-			mpgetbuffer(inputs[4]),
-			mpgetbuffer(inputs[5]),
+			mpgetbuffer(inputs[state_idx - 1]),
+			mpgetbuffer(inputs[state_idx]),
 			mpgetbuffer(outputs[0]),
 			mpgetbuffer(outputs[1]),
 			NULL,
-			mpgetbuffer(inputs[gated ? 6 : 3]),
-			mpgetbuffer(inputs[gated ? 7 : 3]),
+			mpgetbuffer(inputs[gated ? state_idx + 1 : 3]),
+			mpgetbuffer(inputs[gated ? state_idx + 2 : 3]),
 		};
 		size_t tensor_offsets[11] = {
 			q->dataof,
 			k->dataof,
 			v->dataof,
-			log_decay->dataof,
+			log_decay->dataof + (product ? (size_t)reflections * Hv * CCV_GET_DATA_TYPE_SIZE(log_decay->info.datatype) : 0),
 			beta->dataof,
 			state_in->dataof,
 			y->dataof,
 			state_out->dataof,
 			0,
-			gated ? ((const ccv_nnc_tensor_view_t*)inputs[6])->dataof : log_decay->dataof,
-			gated ? ((const ccv_nnc_tensor_view_t*)inputs[7])->dataof : log_decay->dataof,
+			gated ? inputs[state_idx + 1]->dataof : log_decay->dataof,
+			gated ? inputs[state_idx + 2]->dataof : log_decay->dataof,
 		};
 		ccv_nnc_mfa_encode_gated_delta(context, params, command_batch, tensors, tensor_offsets);
 		ccv_nnc_stream_context_finish_command_batch(stream_context, command_batch);
