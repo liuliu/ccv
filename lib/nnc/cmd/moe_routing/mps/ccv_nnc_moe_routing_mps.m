@@ -123,7 +123,9 @@ static int _ccv_nnc_moe_routing_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint
 	// One token, a few as a speculative verify routes, and many as a prefill routes take MFA
 	// kernels. Many tokens' pairs must fit the sort's counts, and their logits and gathered rows
 	// 32-bit indices.
-	if (((token_count == 1 && kth <= 32) || (token_count > 1 && kth <= 8 && pair_count <= (1 << 24) && (uint64_t)token_count * logits_stride <= UINT32_MAX && (uint64_t)pair_count * hidden <= UINT32_MAX)) && expert_count <= 512)
+	if (expert_count <= 512 && ((token_count == 1 && kth <= 32) ||
+		(token_count > 1 && kth <= CCV_NNC_MFA_MOE_ROUTING_MULTI_TOKEN_MAX_K && pair_count <= (1 << 24) &&
+			(uint64_t)token_count * logits_stride <= UINT32_MAX && (uint64_t)pair_count * hidden <= UINT32_MAX)))
 	{
 		@autoreleasepool {
 			ccv_nnc_mfa_context_t* const context = ccv_nnc_default_mfa_context();

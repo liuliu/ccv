@@ -820,7 +820,6 @@ TEST_CASE("few-token moe routing MFA kernel matches CPU")
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_MOE_ROUTING_FORWARD, CCV_NNC_BACKEND_MPS));
 	// A speculative verify routes a handful of tokens; they take the MFA kernel, not MPSGraph.
-	// 16 tokens at top-8 fill the kernel's 128 (expert, token, slot) pairs.
 	const int token_counts[] = {2, 3, 6, 16};
 	const int kths[] = {6, 8};
 	int i, j, preselected;
@@ -833,6 +832,26 @@ TEST_CASE("few-token moe routing MFA kernel matches CPU")
 				REQUIRE(result.metadata_match, "few-token MFA grouping should match CPU for tokens=%d kth=%d preselected=%d", token_counts[i], kths[j], preselected);
 				REQUIRE(result.gathered_match, "few-token MFA gathered rows should match CPU exactly");
 				REQUIRE(result.max_weight_difference <= 5e-4f, "few-token MFA weights should match CPU");
+			}
+}
+
+TEST_CASE("multi-token moe routing supports top-10 and top-16 across the MFA prefill boundary")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_MOE_ROUTING_FORWARD, CCV_NNC_BACKEND_MPS));
+	// 16 tokens at top-16 fill all 256 pairs in the one-threadgroup sort.
+	// With 17 tokens the prefill kernel selects, sorts and gathers separately.
+	const int token_counts[] = {2, 16, 17, 256};
+	const int kths[] = {10, 16};
+	int i, j, preselected;
+	for (i = 0; i < sizeof(token_counts) / sizeof(token_counts[0]); i++)
+		for (j = 0; j < sizeof(kths) / sizeof(kths[0]); j++)
+			for (preselected = 0; preselected < 2; preselected++)
+			{
+				const moe_routing_mps_result_t result = _moe_routing_mps_case(token_counts[i], 512, kths[j], 768, preselected, 0, CCV_32F, CCV_32F, CCV_NNC_MOE_ROUTING_SIGMOID, 1e-20f, 0);
+				REQUIRE_EQ(result.status, CCV_NNC_EXEC_SUCCESS, "top-%d routing should execute for %d tokens", kths[j], token_counts[i]);
+				REQUIRE(result.metadata_match, "grouping should match CPU for tokens=%d kth=%d preselected=%d", token_counts[i], kths[j], preselected);
+				REQUIRE(result.gathered_match, "gathered rows should match CPU exactly");
+				REQUIRE(result.max_weight_difference <= 2e-6f, "route weights should match CPU, max difference %g", result.max_weight_difference);
 			}
 }
 
@@ -930,10 +949,9 @@ TEST_CASE("moe routing MPSGraph additive epsilon matches CPU across fallback con
 				for (magnitude = 0; magnitude < sizeof(shifts) / sizeof(shifts[0]); magnitude++)
 					for (step = 0; step < sizeof(epsilons) / sizeof(epsilons[0]); step++)
 					{
-						// Force the graph, or reach it through several tokens' top-k (past the MFA kernels' 8) /
-						// expert-count / top-k limits.
+						// Force the graph or exceed the multi-token top-k, expert count or single-token top-k limit.
 						const moe_routing_mps_result_t result = _moe_routing_mps_case(mode == 1 ? 17 : 1, mode == 2 ? 513 : 384,
-							mode == 3 ? 33 : (mode == 1 ? 9 : 6), 1024, preselected, mode == 0, dtype ? CCV_16F : CCV_32F,
+							mode == 3 ? 33 : (mode == 1 ? 17 : 6), 1024, preselected, mode == 0, dtype ? CCV_16F : CCV_32F,
 							activation_datatypes[magnitude], CCV_NNC_MOE_ROUTING_SINGLE_INPUT_TOKEN, epsilons[step], shifts[magnitude]);
 						REQUIRE_EQ(result.status, CCV_NNC_EXEC_SUCCESS, "MPSGraph additive normalization should execute");
 						REQUIRE(result.metadata_match, "selected IDs and grouping metadata should match CPU");

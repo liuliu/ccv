@@ -3,6 +3,8 @@
 
 // Up to this many tokens route in one threadgroup; more select, sort and gather in three dispatches.
 #define CCV_NNC_MFA_MOE_ROUTING_FEW_TOKENS (16)
+// Both multi-token kernels select up to this many experts per token.
+#define CCV_NNC_MFA_MOE_ROUTING_MULTI_TOKEN_MAX_K (16)
 
 typedef struct {
 	uint32_t activation_data_type;

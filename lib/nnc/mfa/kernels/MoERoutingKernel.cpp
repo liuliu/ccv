@@ -28,6 +28,8 @@ MoERoutingKernel::MoERoutingKernel(MoERoutingKernelDescriptor descriptor, MTL::D
 	source.SetValue("ROUTING_TYPE", routing_type);
 	source.SetValue("BIAS_TYPE", bias_type);
 	source.SetValue("SIMD_GROUPS", std::to_string(descriptor.executionSIMDGroups));
+	source.SetValue("MAX_K", std::to_string(CCV_NNC_MFA_MOE_ROUTING_MULTI_TOKEN_MAX_K));
+	source.SetValue("MAX_PAIRS", std::to_string(CCV_NNC_MFA_MOE_ROUTING_FEW_TOKENS * CCV_NNC_MFA_MOE_ROUTING_MULTI_TOKEN_MAX_K));
 	source += R"(
 #include <metal_stdlib>
 using namespace metal;
@@ -333,7 +335,6 @@ kernel void moe_routing_t1(
 // and their weights; every lane gets them.
 inline void select_experts(device const routing_t* logits, device const char* route, const uint token, const uint lane, thread uint* selected_experts, thread float* selected_weights)
 {
-	float selected_probabilities[8];
 	float probabilities[16];
 	float scores[16];
 	uint taken = 0;
@@ -395,18 +396,17 @@ inline void select_experts(device const routing_t* logits, device const char* ro
 		}
 		const float probability = simd_shuffle(probabilities[selected / 32], (ushort)(selected % 32));
 		selected_experts[slot] = selected;
-		selected_probabilities[slot] = probability;
+		selected_weights[slot] = probability;
 		selected_sum += probability;
 	}
 	const float denominator = NormalizationEpsilon > 0 ? selected_sum + NormalizationEpsilon : max(selected_sum, 6.103515625e-5f);
 	const float selected_scale = WeightScale / denominator;
 	for (uint slot = 0; slot < Kth; slot++)
-		selected_weights[slot] = selected_probabilities[slot] * selected_scale;
+		selected_weights[slot] *= selected_scale;
 }
 
-// Up to 16 tokens of up to 8 experts each, as a speculative verify routes: SIMD group t selects
-// token t's experts as moe_routing_t1's single SIMD group does, then the pairs sort by (expert,
-// token, slot) and group by expert, as the CPU reference orders them.
+// For a few tokens, SIMD group t selects token t's experts. The pairs sort by
+// (expert, token, slot) and group by expert, as the CPU reference orders them.
 kernel void moe_routing_tn(
 	device const routing_t* logits [[buffer(0)]],
 	device const char* route [[buffer(1)]],
@@ -421,16 +421,16 @@ kernel void moe_routing_tn(
 	uint simd_group [[simdgroup_index_in_threadgroup]],
 	uint ntg [[threads_per_threadgroup]])
 {
-	threadgroup uint pair_keys[128];
-	threadgroup float pair_weights[128];
-	threadgroup uint sorted_keys[128];
-	threadgroup float sorted_weights[128];
+	threadgroup uint pair_keys[{{MAX_PAIRS}}];
+	threadgroup float pair_weights[{{MAX_PAIRS}}];
+	threadgroup uint sorted_keys[{{MAX_PAIRS}}];
+	threadgroup float sorted_weights[{{MAX_PAIRS}}];
 	const uint pair_count = TokenCount * Kth;
 	if (simd_group < TokenCount)
 	{
 		const uint token = simd_group;
-		uint selected_experts[8];
-		float selected_weights[8];
+		uint selected_experts[{{MAX_K}}];
+		float selected_weights[{{MAX_K}}];
 		select_experts(logits, route, token, lane, selected_experts, selected_weights);
 		if (lane == 0)
 			for (uint slot = 0; slot < Kth; slot++)
@@ -505,8 +505,8 @@ kernel void moe_routing_select(
 	const uint token = threadgroup_index * 8 + simd_group;
 	if (token >= tokens)
 		return;
-	uint selected_experts[8];
-	float selected_weights[8];
+	uint selected_experts[{{MAX_K}}];
+	float selected_weights[{{MAX_K}}];
 	select_experts(logits, route, token, lane, selected_experts, selected_weights);
 	if (lane == 0)
 		for (uint slot = 0; slot < Kth; slot++)

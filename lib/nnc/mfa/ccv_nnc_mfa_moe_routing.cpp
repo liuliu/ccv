@@ -30,7 +30,7 @@ void ccv_nnc_mfa_encode_moe_routing(ccv_nnc_mfa_context_t* context, ccv_nnc_mfa_
 {
 	CCV_NNC_MFA_PRECONDITION(params.expert_count > 0 && params.expert_count <= 512);
 	CCV_NNC_MFA_PRECONDITION(params.kth > 0 && params.kth <= 32 && params.kth <= params.expert_count);
-	CCV_NNC_MFA_PRECONDITION(params.token_count == 1 || (params.token_count > 1 && params.kth <= 8));
+	CCV_NNC_MFA_PRECONDITION(params.token_count == 1 || (params.token_count > 1 && params.kth <= CCV_NNC_MFA_MOE_ROUTING_MULTI_TOKEN_MAX_K));
 	CCV_NNC_MFA_PRECONDITION(params.hidden > 0);
 	int num_tensors = 0;
 	while (tensors[num_tensors] != nullptr)
