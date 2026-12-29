@@ -5,15 +5,13 @@
 static int _ccv_nnc_sparse_indexed_attention_forw_bitmask(const ccv_nnc_cmd_param_t cmd, const int input_size, const int output_size, const uint64_t* const input_bitmasks, const int input_bitmask_size, const uint64_t* const output_bitmasks, const int output_bitmask_size)
 {
 	// Inputs: q, dense_k, dense_v, sparse_k, sparse_v, indices, optional sinks. Output: heads.
-	const uint64_t required = 63u;
-	if (output_size == 1 && (output_bitmasks[0] & 1u) == 1u)
-	{
-		if (!cmd.sparse_indexed_attention.attention_sinks && input_size == 6 && (input_bitmasks[0] & required) == required)
-			return 1;
-		if (cmd.sparse_indexed_attention.attention_sinks && input_size == 7 && (input_bitmasks[0] & (required | 64u)) == (required | 64u))
-			return 1;
-	}
-	return 0;
+	// Omit both dense tensors for attention over just the selected rows.
+	if (input_size != (cmd.sparse_indexed_attention.attention_sinks ? 7 : 6) || output_size != 1 || !(output_bitmasks[0] & 1u))
+		return 0;
+	const uint64_t all = (1u << input_size) - 1;
+	const uint64_t dense_kv = (1u << 1) | (1u << 2);
+	const uint64_t present = input_bitmasks[0] & all;
+	return present == all || present == (all & ~dense_kv);
 }
 
 static int _ccv_nnc_sparse_indexed_attention_back_bitmask(const ccv_nnc_cmd_param_t cmd, const int input_size, const int output_size, const uint64_t* const input_bitmasks, const int input_bitmask_size, const uint64_t* const output_bitmasks, const int output_bitmask_size)
@@ -33,13 +31,16 @@ static void _ccv_nnc_sparse_indexed_attention_tensor_auto_forw(const ccv_nnc_cmd
 	}
 	// Match SDPA: Q / output are [N, R, Hq, D], and K / V are [N, C, Hk, D].
 	assert(ccv_nnc_tensor_nd(inputs[0].dim) == 4);
-	assert(ccv_nnc_tensor_nd(inputs[1].dim) == 4);
-	assert(ccv_nnc_tensor_nd(inputs[2].dim) == 4);
+	const int sparse_only = inputs[1].dim[0] == 0;
+	assert(sparse_only == (inputs[2].dim[0] == 0));
+	assert(!sparse_only || (inputs[3].dim[0] != 0 && inputs[4].dim[0] != 0));
+	assert(sparse_only || ccv_nnc_tensor_nd(inputs[1].dim) == 4);
+	assert(sparse_only || ccv_nnc_tensor_nd(inputs[2].dim) == 4);
 	assert(inputs[3].dim[0] == 0 || ccv_nnc_tensor_nd(inputs[3].dim) == 4);
 	assert(inputs[4].dim[0] == 0 || ccv_nnc_tensor_nd(inputs[4].dim) == 4);
 	// The output has the values' width.
 	outputs[0] = inputs[0];
-	outputs[0].dim[3] = inputs[2].dim[3];
+	outputs[0].dim[3] = inputs[sparse_only ? 4 : 2].dim[3];
 }
 
 static void _ccv_nnc_sparse_indexed_attention_tensor_auto_back(const ccv_nnc_cmd_param_t cmd, const ccv_nnc_tensor_param_t* const inputs, const int input_size, const ccv_nnc_hint_t hint, ccv_nnc_tensor_param_t* const outputs, const int output_size)

@@ -70,10 +70,17 @@ static int _ccv_nnc_sparse_indexed_attention_forw(const ccv_nnc_cmd_t cmd, const
 	if (cmd.info.sparse_indexed_attention.block_size < 0 || (block_size > 1 && (!is_causal || sliding_window > 0)))
 		return CCV_NNC_EXEC_INVALID;
 	const ccv_nnc_tensor_view_t* const q = (const ccv_nnc_tensor_view_t*)inputs[0];
-	const ccv_nnc_tensor_view_t* const dense_k = (const ccv_nnc_tensor_view_t*)inputs[1];
-	const ccv_nnc_tensor_view_t* const dense_v = (const ccv_nnc_tensor_view_t*)inputs[2];
+	// When the dense pair is absent or empty, use the sparse layout with zero dense rows.
+	const int sparse_only = !inputs[1] || inputs[1]->info.dim[0] == 0;
+	if (sparse_only != (!inputs[2] || inputs[2]->info.dim[0] == 0) || !inputs[3] || !inputs[4])
+		return CCV_NNC_EXEC_INVALID;
 	const ccv_nnc_tensor_view_t* const sparse_k = (const ccv_nnc_tensor_view_t*)inputs[3];
 	const ccv_nnc_tensor_view_t* const sparse_v = (const ccv_nnc_tensor_view_t*)inputs[4];
+	const int dense_only = sparse_k->info.dim[0] == 0;
+	if (dense_only != (sparse_v->info.dim[0] == 0) || (dense_only && (sparse_only || block_size > 1)))
+		return CCV_NNC_EXEC_INVALID;
+	const ccv_nnc_tensor_view_t* const dense_k = sparse_only ? sparse_k : (const ccv_nnc_tensor_view_t*)inputs[1];
+	const ccv_nnc_tensor_view_t* const dense_v = sparse_only ? sparse_v : (const ccv_nnc_tensor_view_t*)inputs[2];
 	const ccv_nnc_tensor_view_t* const indices = (const ccv_nnc_tensor_view_t*)inputs[5];
 	const ccv_nnc_tensor_view_t* const sinks = attention_sinks ? (const ccv_nnc_tensor_view_t*)inputs[6] : 0;
 	ccv_nnc_tensor_view_t* const out = (ccv_nnc_tensor_view_t*)outputs[0];
@@ -105,7 +112,7 @@ static int _ccv_nnc_sparse_indexed_attention_forw(const ccv_nnc_cmd_t cmd, const
 	const int T = q->info.dim[1];
 	const int H = q->info.dim[2];
 	const int D = q->info.dim[3];
-	const int dense_rows = dense_k->info.dim[1];
+	const int dense_rows = sparse_only ? 0 : dense_k->info.dim[1];
 	const int K = (indices_nd == 1) ? 0 : indices->info.dim[1];
 	// Key-value heads; query head h reads head h / (H / kv_heads). Keys and values may be views
 	// with any row and head strides, and values may be narrower or wider than keys.
@@ -116,21 +123,14 @@ static int _ccv_nnc_sparse_indexed_attention_forw(const ccv_nnc_cmd_t cmd, const
 	assert(kv_heads > 0 && H % kv_heads == 0);
 	assert(dense_k->info.dim[3] == D);
 	assert(dense_v->info.dim[0] == batch_size);
-	assert(dense_v->info.dim[1] == dense_rows);
+	assert(dense_v->info.dim[1] == dense_k->info.dim[1]);
 	assert(dense_v->info.dim[2] == kv_heads);
 	assert(indices->info.dim[0] == T);
 	assert(out->info.dim[0] == batch_size);
 	assert(out->info.dim[1] == T);
 	assert(out->info.dim[2] == H);
 	assert(out->info.dim[3] == value_dim);
-	const int sparse_k_is_empty = sparse_k->info.dim[0] == 0;
-	const int sparse_v_is_empty = sparse_v->info.dim[0] == 0;
-	if (sparse_k_is_empty != sparse_v_is_empty)
-		return CCV_NNC_EXEC_INVALID;
-	// The dense-only fallback has no blocked window; blocked callers pass sparse rows.
-	if (sparse_k_is_empty && block_size > 1)
-		return CCV_NNC_EXEC_INVALID;
-	if (sparse_k_is_empty)
+	if (dense_only)
 	{
 		if (!CCV_IS_TENSOR_CONTIGUOUS(dense_k) || !CCV_IS_TENSOR_CONTIGUOUS(dense_v) || kv_heads != 1 || value_dim != D)
 			return CCV_NNC_EXEC_INVALID;

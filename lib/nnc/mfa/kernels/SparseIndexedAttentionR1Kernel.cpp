@@ -260,7 +260,7 @@ inline device const real* row_pointer(device const real* dense, device const rea
     source += R"(  const uint query = QueryCount == 1 ? 0 : tgid.y;
   device const real* query_q = Q + query * H * D;
   device const int* query_indices = Indices + query * K;
-  const uint query_dense_rows = DenseRows - (QueryCount - 1 - query);
+  const uint query_dense_rows = DenseRows == 0 ? 0 : DenseRows - (QueryCount - 1 - query);
 )";
     if (partial) {
       // SIMDGroups heads per workgroup walk the same rows, so their key/value loads

@@ -1373,11 +1373,11 @@ kernel void sparse_indexed_attention_values(
   return source.ToString();
 }
 
-// Grouped heads of 256-wide keys and values, causal, in blocks of 4 rows. A threadgroup takes
+// Grouped heads of 256-wide keys and values, in blocks of 4 or individual rows. A threadgroup takes
 // one token and one key-value head: the head's query heads (up to 16) are the rows of 16x16
 // fragments, and each of its two SIMD groups multiplies half of the 256 dimensions, adding
-// the other's partial scores through threadgroup memory. A step takes 8 blocks (32 keys)
-// of the token's selection, then its causal tail of 0 to 3 dense rows, so it multiplies only
+// the other's partial scores through threadgroup memory. A step takes 32 keys
+// of the token's selection, then any causal tail of 0 to 3 dense rows, so it multiplies only
 // the token's own keys. Keys, values and queries are read from device memory straight into
 // the operands. The design follows oMLX's Qwen4 QSA kernel (qsa_nax.py); the fragment
 // layout is MLX Steel's gemm_nax.h (Apple Inc., MIT), as NAInt8MatMul uses it.
@@ -1405,6 +1405,7 @@ constant uint SparseRows [[function_constant(2)]];\)";
   source += R"(
 constant uint H [[function_constant(3)]];
 {{K_FUNCTION_CONSTANT}}constant float Scale [[function_constant(7)]];
+constant uint block_size [[function_constant(9)]];
 constant uint ValueOffset [[function_constant(10)]];
 constant uint RowStride [[function_constant(11)]];
 constant uint KVGroup [[function_constant(12)]];
@@ -1463,14 +1464,15 @@ kernel void sparse_indexed_attention(
 
   // The causal tail: the dense rows after the token's last whole block.
   const uint dense_end = uint(clamp(int(DenseRows) - int(T) + int(t) + 1, 0, int(DenseRows)));
-  const uint dense_start = dense_end / 4 * 4;
+  const uint dense_start = dense_end / block_size * block_size;
   const uint tail = dense_end - dense_start;
   // The selection ends where the generic kernel stops: at a negative block, one that starts
   // past the rows, or after one that runs past them.
   uint selected = K;
   for (uint u = lane; u < K; u += 32) {
     const int base = row_indices[u];
-    if (base < 0 || base >= int((SparseRows + 3) / 4) || (u > 0 && row_indices[u - 1] >= int(SparseRows / 4))) {
+    if (base < 0 || base >= int((SparseRows + block_size - 1) / block_size) ||
+        (block_size > 1 && u > 0 && row_indices[u - 1] >= int(SparseRows / block_size))) {
       selected = u;
       break;
     }
@@ -1478,7 +1480,7 @@ kernel void sparse_indexed_attention(
   selected = simd_min(selected);
   const uint blocks = selected + (tail > 0 ? 1 : 0);
   // Slots past the list read the first block's rows, which are masked.
-  device const real* const first_row = selected > 0 ? sparse_keys + uint(row_indices[0]) * 4 * RowStride : dense_keys + dense_start * RowStride;
+  device const real* const first_row = selected > 0 ? sparse_keys + uint(row_indices[0]) * block_size * RowStride : dense_keys + dense_start * RowStride;
 
   constexpr auto qk_descriptor = matmul2d_descriptor(16, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<qk_descriptor, execution_simdgroup> qk_op;
@@ -1504,23 +1506,27 @@ kernel void sparse_indexed_attention(
   float row_sum[2] = { 0, 0 };
   threadgroup float* exchange = (threadgroup float*)scratch;
 
-  for (uint u0 = 0, step = 0; u0 < blocks; u0 += 8, ++step) {
-    // Key r of this lane is key 16 (r / 2) + fm + 8 (r % 2) of the step: token fm % 4 of slot
-    // 4 (r / 2) + fm / 4 + 2 (r % 2).
+  for (uint u0 = 0, step = 0; u0 < blocks; u0 += 32 / block_size, ++step) {
+    // Key r of this lane is column 16 (r / 2) + fm + 8 (r % 2) of the step.
+    // An individual index supplies one column; a block index supplies four.
     device const real* rows[4];
     #pragma clang loop unroll(full)
     for (ushort r = 0; r < 4; ++r) {
-      const uint u = u0 + 4 * (r >> 1) + (fm >> 2) + 2 * (r & 1);
-      const uint token = fm & 3;
-      rows[r] = u < selected ? sparse_keys + min(uint(row_indices[u]) * 4 + token, SparseRows - 1) * RowStride :
+      const uint column = 16 * (r >> 1) + fm + 8 * (r & 1);
+      const uint u = u0 + column / block_size;
+      const uint token = column % block_size;
+      rows[r] = u < selected ? sparse_keys + min(uint(row_indices[u]) * block_size + token, SparseRows - 1) * RowStride :
         u == selected && tail > 0 ? dense_keys + (dense_start + min(token, tail - 1)) * RowStride : first_row;
     }
-    // Columns fn to fn + 3 of score fragment f are the 4 tokens of slot 4 f + fn / 4.
+    // Mask the partial set of up to four tokens in this lane of score fragment f.
     uint visible[2];
     #pragma clang loop unroll(full)
     for (ushort f = 0; f < 2; ++f) {
-      const uint u = u0 + 4 * f + (fn >> 2);
-      visible[f] = u < selected ? min(SparseRows - uint(row_indices[u]) * 4, 4u) : (u == selected ? tail : 0);
+      const uint u = u0 + (16 * f + fn) / block_size;
+      if (block_size == 1)
+        visible[f] = u < selected ? min(selected - u, 4u) : 0;
+      else
+        visible[f] = u < selected ? min(SparseRows - uint(row_indices[u]) * block_size, 4u) : (u == selected ? tail : 0);
     }
 
     // Scores over this SIMD group's half of the dimensions, 32 at a time.

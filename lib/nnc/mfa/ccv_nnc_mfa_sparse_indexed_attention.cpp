@@ -59,16 +59,18 @@ void ccv_nnc_mfa_prepare_sparse_indexed_attention(mfa::context*, ccv_nnc_mfa_spa
 void ccv_nnc_mfa_encode_sparse_indexed_attention(ccv_nnc_mfa_context_t* context, ccv_nnc_mfa_sparse_indexed_attention_params_t params, MTL::CommandBatch* command_batch, MTL::Buffer** tensors, size_t* tensor_offsets)
 {
   if (params.use_r1) {
-    // A few causal queries, each on its own grid row, with at least T - 1 dense rows.
-    CCV_NNC_MFA_PRECONDITION(params.T == 1 || (params.T <= 8 && params.is_causal && params.dense_rows + 1 >= params.T));
+    // Each grid row handles a separate query, with or without a dense window.
+    CCV_NNC_MFA_PRECONDITION(params.T == 1 || (params.T <= 8 &&
+        (params.dense_rows == 0 || (params.is_causal && params.dense_rows + 1 >= params.T))));
     CCV_NNC_MFA_PRECONDITION(params.H > 0);
     CCV_NNC_MFA_PRECONDITION(params.D > 0);
     CCV_NNC_MFA_PRECONDITION(params.D <= SparseIndexedAttentionR1Kernel::maxHeadDimension);
     CCV_NNC_MFA_PRECONDITION(params.value_dim > 0 && params.value_dim <= SparseIndexedAttentionR1Kernel::maxHeadDimension);
   } else if (params.use_neural_accelerators && params.variant == static_cast<uint32_t>(NASparseIndexedAttentionVariant::GroupedD256)) {
-    // Grouped heads of 256-wide keys and values, causal in blocks of 4, read as 16-byte vectors.
+    // Grouped heads of 256-wide keys and values, read as 16-byte vectors.
     CCV_NNC_MFA_PRECONDITION(params.D == NASparseIndexedAttentionKernel::groupedD256HeadDimension && params.value_dim == NASparseIndexedAttentionKernel::groupedD256HeadDimension);
-    CCV_NNC_MFA_PRECONDITION(params.K > 0 && params.is_causal && params.block_size == 4 && !params.attention_sinks);
+    CCV_NNC_MFA_PRECONDITION(params.K > 0 && !params.attention_sinks &&
+      ((params.dense_rows == 0 && params.block_size == 1) || (params.is_causal && params.block_size == 4)));
     CCV_NNC_MFA_PRECONDITION(params.kv_group > 0 && params.kv_group <= 16 && params.H % params.kv_group == 0);
     CCV_NNC_MFA_PRECONDITION(params.data_type != MTL::DataTypeFloat);
     CCV_NNC_MFA_PRECONDITION(tensor_offsets[0] % 16 == 0 && tensor_offsets[1] % 16 == 0 && tensor_offsets[3] % 16 == 0 && tensor_offsets[7] % 16 == 0);
