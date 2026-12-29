@@ -8,7 +8,7 @@ using namespace metal;
 
 typedef )" + std::string(descriptor.blockFP16 ? "half" : "float") + R"( input0_t;
 
-constant uint row_count [[function_constant(0)]];
+constant bool shared_diagonal [[function_constant(0)]];
 constant uint hc [[function_constant(1)]];
 constant uint hidden [[function_constant(2)]];
 constant uint sinkhorn_iterations [[function_constant(3)]];
@@ -25,7 +25,7 @@ kernel void hyper_connection(
 	device const float* input2 [[buffer(2)]],
 	device const float* input3 [[buffer(3)]],
 	device float* output0 [[buffer(4)]],
-	device float* output1 [[buffer(5)]],
+	device input0_t* output1 [[buffer(5)]],
 	device float* output2 [[buffer(6)]],
 	device float* output3 [[buffer(7)]],
 	uint2 tgid [[threadgroup_position_in_grid]],
@@ -34,23 +34,26 @@ kernel void hyper_connection(
 {
 	const uint row = tgid.x;
 	const uint ntg = ntg2.x;
-	if (row >= row_count || hc == 0 || hc > 16)
+	if (hc == 0 || hc > 16)
 		return;
 	if (operation == 2)
 	{
-		// Decode needs several threadgroups; prefill already has independent rows.
-		const uint block_size = row_count == 1 ? 256 : hc * hidden;
-		for (uint index = tgid.y * block_size + tid; index < min((tgid.y + 1) * block_size, hc * hidden); index += ntg)
-		{
-			const uint i = index / hidden;
-			const uint d = index - i * hidden;
-			// The addend comes in the second output's slot.
-			const float block = expand_addend ? (float)input0[row * hidden + d] + output1[row * hidden + d] : (float)input0[row * hidden + d];
-			float value = block * input2[row * hc + i];
+		const uint index = tgid.y * ntg + tid;
+		if (index >= hc * hidden)
+			return;
+		const uint i = index / hidden;
+		const uint d = index - i * hidden;
+		// The addend comes in the second output's slot.
+		const ulong offset = (ulong)row * hidden + d;
+		const float block = (float)input0[offset] + (expand_addend ? float(output1[offset]) : 0.f);
+		const ulong expanded = (ulong)row * hc * hidden + index;
+		float value = block * input2[(shared_diagonal ? 0 : row * hc) + i];
+		if (shared_diagonal)
+			value += input3[i] * input1[expanded];
+		else
 			for (uint j = 0; j < hc; j++)
-				value += input3[(row * hc + j) * hc + i] * input1[(row * hc + j) * hidden + d];
-			output0[(row * hc + i) * hidden + d] = value;
-		}
+				value += input3[(row * hc + j) * hc + i] * input1[((ulong)row * hc + j) * hidden + d];
+		output0[expanded] = value;
 		return;
 	}
 	device const input0_t* mix = input0;
@@ -58,7 +61,7 @@ kernel void hyper_connection(
 	device const float* base = input2;
 	device const float* residual = input3;
 	device float* pre_out = output0;
-	device float* post_out = output1;
+	device input0_t* post_out = output1;
 	device float* comb_out = output2;
 	device float* weighted = output3;
 	const bool has_residual = operation == 1;
@@ -358,12 +361,14 @@ kernel void hyper_connection_mix_finish(
 // the residual's squares for the split. Rows hold at most 16 * 1024 hidden columns.
 constant uint ROW_THREADS = 1024;
 
-[[kernel, max_total_threads_per_threadgroup(1024)]] void hyper_connection_collapse_norm_rows(
+// A standalone normalized read uses shared weights and needs no projection statistics.
+constant bool save_residual_squares = operation == 6;
+[[kernel, max_total_threads_per_threadgroup(1024)]] void hyper_connection_read_normed_rows(
 	device const float* residual [[buffer(0)]],
 	device const float* incoming_pre [[buffer(1)]],
 	device const float* norm_scale [[buffer(2)]],
-	device float* output [[buffer(3)]],
-	device float* squares [[buffer(4)]],
+	device input0_t* output [[buffer(3)]],
+	device float* squares [[buffer(4), function_constant(save_residual_squares)]],
 	uint row [[threadgroup_position_in_grid]],
 	uint tid [[thread_index_in_threadgroup]],
 	ushort sgid [[simdgroup_index_in_threadgroup]],
@@ -384,7 +389,7 @@ constant uint ROW_THREADS = 1024;
 			for (uint i = 0; i < hc; i++)
 			{
 				const float r = x[i * hidden + d];
-				value += r * incoming_pre[row * hc + i];
+				value += r * incoming_pre[(save_residual_squares ? row * hc : 0) + i];
 				square += r * r;
 			}
 			values[t] = value;
@@ -395,28 +400,25 @@ constant uint ROW_THREADS = 1024;
 	collapsed_square = simd_sum(collapsed_square);
 	if (lane == 0)
 	{
-		sums[0][sgid] = square;
+		if (save_residual_squares)
+			sums[0][sgid] = square;
 		sums[1][sgid] = collapsed_square;
 	}
 	threadgroup_barrier(mem_flags::mem_threadgroup);
-	if (sgid == 0)
+	if (save_residual_squares && sgid == 0)
 	{
 		square = simd_sum(sums[0][lane]);
-		collapsed_square = simd_sum(sums[1][lane]);
 		if (lane == 0)
-		{
 			squares[row] = square;
-			sums[1][0] = precise::rsqrt(precise::divide(collapsed_square, float(hidden)) + norm_epsilon);
-		}
 	}
-	threadgroup_barrier(mem_flags::mem_threadgroup);
-	const float rstd = sums[1][0];
+	collapsed_square = simd_sum(sums[1][lane]);
+	const float rstd = precise::rsqrt(precise::divide(collapsed_square, float(hidden)) + norm_epsilon);
 	#pragma clang loop unroll(full)
 	for (uint t = 0; t < 16; t++)
 	{
 		const uint d = t * ROW_THREADS + tid;
 		if (d < hidden)
-			output[(ulong)row * hidden + d] = values[t] * rstd * norm_scale[d];
+			output[(ulong)row * hidden + d] = input0_t(values[t] * rstd * norm_scale[d]);
 	}
 }
 
@@ -655,19 +657,6 @@ kernel void hyper_connection_mix_finish_gram(
 	}
 }
 )";
-	if (descriptor.loadM)
-	{
-		const std::string rowCountConstant = "constant uint row_count [[function_constant(0)]];\n";
-		const std::string::size_type rowCountConstantPosition = source.find(rowCountConstant);
-		CCV_NNC_MFA_PRECONDITION(rowCountConstantPosition != std::string::npos);
-		source.erase(rowCountConstantPosition, rowCountConstant.size());
-		const std::string::size_type argumentPosition = source.find("\tuint2 tgid [[threadgroup_position_in_grid]],");
-		CCV_NNC_MFA_PRECONDITION(argumentPosition != std::string::npos);
-		source.insert(argumentPosition, "\tdevice const uint* loadM [[buffer(8)]],\n");
-		const std::string::size_type rowCountPosition = source.find("\tif (row >= row_count || hc == 0 || hc > 16)");
-		CCV_NNC_MFA_PRECONDITION(rowCountPosition != std::string::npos);
-		source.insert(rowCountPosition, "\tconst uniform<uint> row_count = make_uniform(loadM[0]);\n");
-	}
 	NS::Error* error = nil;
 	library = NS::TransferPtr(device->newLibrary(NS::String::string(source.c_str(), NS::UTF8StringEncoding), nil, &error));
 	CCV_NNC_MFA_CHECK_ERROR(error);

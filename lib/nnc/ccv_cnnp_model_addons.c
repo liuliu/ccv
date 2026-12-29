@@ -3746,6 +3746,69 @@ static ccv_cnnp_model_t* _ccv_cnnp_rmsnorm_copy(const ccv_cnnp_model_t* const su
 	return ccv_cnnp_rmsnorm(self->params.rmsnorm.epsilon, self->params.rmsnorm.axis, self->params.rmsnorm.count, self->params.rmsnorm.elementwise_affine, self->params.rmsnorm.scale, self->params.rmsnorm.clip, self->super.is_trainable, self->super.name);
 }
 
+// MARK - Hyper Connection Normalized Read Layer
+
+// The normalized read owns a single RMSNorm scale initialized to one.
+static void _ccv_cnnp_hyper_connection_read_normed_build(ccv_cnnp_model_t* const super, ccv_nnc_symbolic_graph_t* const graph, const ccv_nnc_tensor_symbol_t* const inputs, const int input_size, ccv_nnc_tensor_symbol_t* const outputs, const int output_size)
+{
+	PRINT(CCV_CLI_VERBOSE, "[cnnp_hyper_connection_read_normed_build] -\n");
+	assert(input_size == 2);
+	assert(output_size == 1);
+	ccv_cnnp_model_rmsnorm_t* const self = (ccv_cnnp_model_rmsnorm_t*)super;
+	const ccv_nnc_tensor_param_t residual = ccv_nnc_tensor_symbol_params(graph, inputs[0]);
+	const ccv_nnc_tensor_param_t pre = ccv_nnc_tensor_symbol_params(graph, inputs[1]);
+	const int nd = ccv_nnc_tensor_nd(residual.dim);
+	assert(nd >= 2);
+	assert(residual.datatype == CCV_32F && pre.datatype == CCV_32F);
+	if (!self->scale.graph)
+	{
+		ccv_nnc_tensor_param_t scale_params = residual;
+		int i;
+		for (i = 0; i < nd - 2; i++)
+			scale_params.dim[i] = 1;
+		scale_params.dim[nd - 2] = residual.dim[nd - 1];
+		scale_params.dim[nd - 1] = 0;
+		self->scale = ccv_nnc_tensor_symbol_new(graph, scale_params, "scale");
+	}
+	const ccv_nnc_tensor_symbol_t scale = ccv_cnnp_model_get_symbol(super, self->scale);
+	ccv_nnc_cmd_param_t params = self->params;
+	params.hyper_connection.count = residual.dim[nd - 2];
+	const ccv_nnc_cmd_t cmd = ccv_nnc_cmd(CCV_NNC_HYPER_CONNECTION_FORWARD, 0, params, 0);
+	ccv_nnc_tensor_param_t output_params;
+	ccv_nnc_hint_tensor_auto(cmd, TENSOR_PARAM_LIST(residual, pre, ccv_nnc_tensor_symbol_params(scale.graph, scale)), ccv_nnc_no_hint, &output_params, 1);
+	outputs[0] = ccv_nnc_tensor_symbol_new(graph, output_params, 0);
+	ccv_nnc_graph_exec_symbol_new(graph, cmd, TENSOR_SYMBOL_LIST(inputs[0], inputs[1], scale), outputs, 1, "hyper_connection_read_normed");
+}
+
+static ccv_cnnp_model_t* _ccv_cnnp_hyper_connection_read_normed_copy(const ccv_cnnp_model_t* const super, void* const context)
+{
+	const ccv_cnnp_model_rmsnorm_t* const self = (const ccv_cnnp_model_rmsnorm_t*)super;
+	return ccv_cnnp_hyper_connection_read_normed(self->params.hyper_connection.norm_epsilon, self->params.hyper_connection.output_datatype, self->super.name);
+}
+
+static const ccv_cnnp_model_vtab_t ccv_cnnp_hyper_connection_read_normed_isa = {
+	.build = _ccv_cnnp_hyper_connection_read_normed_build,
+	.init_states = _ccv_cnnp_rmsnorm_init_states,
+	.add_to_parameter = _ccv_cnnp_rmsnorm_add_to_parameter,
+	.copy = _ccv_cnnp_hyper_connection_read_normed_copy,
+};
+
+ccv_cnnp_model_t* ccv_cnnp_hyper_connection_read_normed(const float norm_epsilon, const int output_datatype, const char* const name)
+{
+	assert(norm_epsilon > 0);
+	assert(output_datatype == CCV_32F || output_datatype == CCV_16F);
+	ccv_cnnp_model_rmsnorm_t* const model = (ccv_cnnp_model_rmsnorm_t*)cccalloc(1, sizeof(ccv_cnnp_model_rmsnorm_t));
+	model->super.isa = &ccv_cnnp_hyper_connection_read_normed_isa;
+	model->super.input_size = 2;
+	model->super.outputs = &model->output;
+	model->super.output_size = 1;
+	ccv_cnnp_model_copy_name(&model->super, name);
+	model->scale.d = CCV_NNC_NO_TENSOR_SYMBOL;
+	model->params.hyper_connection.norm_epsilon = norm_epsilon;
+	model->params.hyper_connection.output_datatype = output_datatype;
+	return (ccv_cnnp_model_t*)model;
+}
+
 // MARK - RMSNorm CMul Layer
 
 typedef struct {

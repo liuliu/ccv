@@ -107,8 +107,9 @@ double run_once(MTL::CommandQueue* const command_queue, PipelineValue<HyperConne
   encoder->setComputePipelineState(pipeline_value->pipeline.get());
   for (uint32_t i = 0; i < 8; ++i)
     encoder->setBuffer(buffers.values[i].get(), 0, i);
-  const MTL::Size grid_size(bench.row_count, 1, 1);
   const MTL::Size group_size(bench.operation == 0 ? 32 : 256, 1, 1);
+  const auto groups = bench.operation == 2 ? (bench.count * bench.hidden + group_size.width - 1) / group_size.width : 1;
+  const MTL::Size grid_size(bench.row_count, groups, 1);
   for (int i = 0; i < config.duplicated_dispatches; ++i)
     encoder->dispatchThreadgroups(grid_size, group_size);
   encoder->endEncoding();
@@ -133,8 +134,8 @@ int main()
     { "weighted_256", 256, 4, 4096, 1 },
     { "split_hc3_256", 256, 3, 0, 0 },
   };
-  const HyperConnectionDescriptor hash_a { 1, 4, 0, 20, 1e-6f, 0 };
-  const HyperConnectionDescriptor hash_b { 256, 4, 4096, 20, 1e-6f, 1 };
+  const HyperConnectionDescriptor hash_a { 4, 0, 20, 1e-6f, 0, false };
+  const HyperConnectionDescriptor hash_b { 4, 4096, 20, 1e-6f, 1, false };
   if (std::hash<HyperConnectionDescriptor> {}(hash_a) == std::hash<HyperConnectionDescriptor> {}(hash_b))
   {
     std::cerr << "HyperConnection descriptor hash smoke check failed.\n";
@@ -158,7 +159,7 @@ int main()
   {
     std::cout << "prepare=" << bench.label << '\n';
     const HyperConnectionDescriptor descriptor {
-      bench.row_count, bench.count, bench.hidden, 20, 1e-6f, bench.operation
+      bench.count, bench.hidden, 20, 1e-6f, bench.operation, false
     };
     auto pipeline_value = shader_cache.findKernel<HyperConnectionKernel, HyperConnectionDescriptor, HyperConnectionKernelDescriptor>(descriptor, device.get(), dprops);
     const Buffers buffers = create_buffers(device.get(), bench);

@@ -215,13 +215,44 @@ static int _ccv_nnc_hyper_connection_mix_forw(const ccv_nnc_cmd_t cmd, ccv_nnc_t
 
 static int _ccv_nnc_hyper_connection_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc_hint_t hint, const int flags, ccv_nnc_tensor_t* const* const inputs, const int input_size, ccv_nnc_tensor_t* const* const outputs, const int output_size, ccv_nnc_stream_context_t* const stream_context)
 {
-	if (!((input_size == 3 && output_size == 3) || (input_size == 4 && (output_size == 1 || output_size == 3)) || (input_size == 5 && (output_size == 1 || output_size == 4)) || (input_size == 6 && output_size == 4)))
+	if (!_ccv_nnc_hyper_connection_arity_is_valid(cmd.info, input_size, output_size))
 		return CCV_NNC_EXEC_INVALID;
 	if (outputs[0]->info.dim[0] == 0)
 		return CCV_NNC_EXEC_SUCCESS;
 	const int hc = cmd.info.hyper_connection.count;
 	if (hc <= 0 || hc > 16)
 		return CCV_NNC_EXEC_INVALID;
+	if (input_size == 3 && output_size == 1)
+	{
+		if (!_ccv_nnc_hyper_connection_read_normed_is_valid(cmd.info, inputs, outputs[0]))
+			return CCV_NNC_EXEC_INVALID;
+		const float norm_epsilon = cmd.info.hyper_connection.norm_epsilon;
+		const int datatype = outputs[0]->info.datatype;
+		const int nd = ccv_nnc_tensor_nd(inputs[0]->info.dim);
+		const int hidden = inputs[0]->info.dim[nd - 1];
+		const size_t rows = ccv_nnc_tensor_count(outputs[0]->info) / hidden;
+		if (hidden > 16 * CCV_NNC_MFA_HYPER_CONNECTION_ROW_THREADS || rows > UINT32_MAX)
+			return CCV_NNC_EXEC_INVALID;
+		@autoreleasepool {
+			ccv_nnc_mfa_context_t* const context = ccv_nnc_default_mfa_context();
+			if (!ccv_nnc_mfa_context_supported(context) || (ccv_nnc_flags() & CCV_NNC_DISABLE_MFA))
+				return CCV_NNC_EXEC_INVALID;
+			const ccv_nnc_mfa_hyper_connection_params_t params = {
+				.row_count = (uint32_t)rows,
+				.count = (uint32_t)hc,
+				.hidden = (uint32_t)hidden,
+				.operation = 11,
+				.block_fp16 = datatype == CCV_16F,
+				.norm_epsilon = norm_epsilon,
+			};
+			mtl_buffer_t* tensors[] = { mpgetbuffer(inputs[0]), mpgetbuffer(inputs[1]), mpgetbuffer(inputs[2]), mpgetbuffer(outputs[0]), NULL };
+			size_t offsets[] = { inputs[0]->dataof, inputs[1]->dataof, inputs[2]->dataof, outputs[0]->dataof };
+			mtl_command_batch_t* const command_batch = ccv_nnc_stream_context_start_command_batch(stream_context);
+			ccv_nnc_mfa_encode_hyper_connection(context, params, command_batch, tensors, offsets);
+			ccv_nnc_stream_context_finish_command_batch(stream_context, command_batch);
+		}
+		return CCV_NNC_EXEC_SUCCESS;
+	}
 	if (output_size == 4)
 		return _ccv_nnc_hyper_connection_mix_forw(cmd, inputs, input_size, outputs, stream_context);
 	if (output_size == 1)
@@ -234,7 +265,7 @@ static int _ccv_nnc_hyper_connection_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc
 		ccv_nnc_tensor_view_t* const expanded = (ccv_nnc_tensor_view_t*)outputs[0];
 		if ((block->info.datatype != CCV_16F && block->info.datatype != CCV_32F) || residual->info.datatype != CCV_32F || post->info.datatype != CCV_32F || comb->info.datatype != CCV_32F || expanded->info.datatype != CCV_32F)
 			return CCV_NNC_EXEC_INVALID;
-		if (addend && (block->info.datatype != CCV_32F || !_ccv_nnc_hyper_connection_addend_shape_is_valid(block->info, addend->info) || !CCV_IS_TENSOR_CONTIGUOUS(addend)))
+		if (addend && (!_ccv_nnc_hyper_connection_addend_shape_is_valid(block->info, addend->info) || !CCV_IS_TENSOR_CONTIGUOUS(addend)))
 			return CCV_NNC_EXEC_INVALID;
 		if (!CCV_IS_TENSOR_CONTIGUOUS(block) || !CCV_IS_TENSOR_CONTIGUOUS(residual) || !CCV_IS_TENSOR_CONTIGUOUS(post) || !CCV_IS_TENSOR_CONTIGUOUS(comb) || !CCV_IS_TENSOR_CONTIGUOUS(expanded))
 			return CCV_NNC_EXEC_INVALID;
@@ -257,8 +288,8 @@ static int _ccv_nnc_hyper_connection_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc
 				.hidden = hidden,
 				.operation = 2,
 				.block_fp16 = block->info.datatype == CCV_16F,
-				.loadM = !!(ccv_nnc_flags() & CCV_NNC_DISABLE_MFA_GEMM_SPECIALIZING_M),
 				.expand_addend = addend != 0,
+				.shared_diagonal = _ccv_nnc_hyper_connection_shared_diagonal(hc, post->info, comb->info),
 			};
 			ccv_nnc_mfa_prepare_hyper_connection(context, params);
 			mtl_command_batch_t* const command_batch = ccv_nnc_stream_context_start_command_batch(stream_context);
@@ -320,7 +351,6 @@ static int _ccv_nnc_hyper_connection_forw(const ccv_nnc_cmd_t cmd, const ccv_nnc
 			.sinkhorn_iterations = (uint32_t)iterations,
 			.epsilon = cmd.info.hyper_connection.epsilon,
 			.operation = input_size == 4,
-			.loadM = !!(ccv_nnc_flags() & CCV_NNC_DISABLE_MFA_GEMM_SPECIALIZING_M),
 		};
 		ccv_nnc_mfa_prepare_hyper_connection(context, params);
 		mtl_command_batch_t* const command_batch = ccv_nnc_stream_context_start_command_batch(stream_context);

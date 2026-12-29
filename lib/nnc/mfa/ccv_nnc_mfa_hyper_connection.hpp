@@ -9,13 +9,14 @@ typedef struct {
 	float epsilon;
 	uint32_t operation;
 	uint8_t block_fp16;
-	uint8_t loadM;
-	// Expansion adds an FP32 addend, bound as the second output, to the block.
+	// Expansion binds the optional addend in the second output slot. It has the block's type.
 	uint8_t expand_addend;
+	uint8_t shared_diagonal;
 	// Mix stages: 3 decode partials, 4 split, 5 decode split and collapse normalization, 6 collapse
 	// and normalization per row, 7 split, collapse with that pre and normalization per row, 8 the
 	// residual's squares per row, 9 decode partials over hidden columns with the streams' Gram
-	// matrix, 10 decode split, collapse with that pre and normalization from the Gram matrix.
+	// matrix, 10 decode split, collapse with that pre and normalization from the Gram matrix,
+	// 11 normalized read with a shared pre-mix.
 	float norm_epsilon;
 	uint32_t dot_splits;
 	uint32_t collapse_splits;

@@ -738,4 +738,178 @@ TEST_CASE("hyper connection expand-sum matches add then expand")
 	_hyper_connection_expand_sum_case(CCV_NNC_BACKEND_MPS, 7, 1000, __case_result__);
 }
 
+TEST_CASE("hyper connection read_normed model copy uses the supplied scale and requested output type")
+{
+	const int hc = 4, hidden = 257, rows = 2 * 5;
+	const ccv_nnc_tensor_param_t params[] = {
+		CPU_TENSOR_NHWC(32F, 2, 5, hc, hidden),
+		CPU_TENSOR_NHWC(32F, hc),
+	};
+	ccv_cnnp_model_t* const original = ccv_cnnp_hyper_connection_read_normed(1e-4f, CCV_16F, "read_normed");
+	ccv_cnnp_model_t* const model = ccv_cnnp_model_copy(original, 0);
+	ccv_cnnp_model_free(original);
+	ccv_cnnp_model_compile(model, params, 2, CMD_NOOP(), CMD_NOOP());
+	REQUIRE_EQ(ccv_cnnp_model_parameter_count(model), 1, "the model owns the RMSNorm scale");
+	ccv_nnc_tensor_param_t output_params;
+	ccv_cnnp_model_tensor_auto(model, &output_params, 1);
+	REQUIRE_EQ(output_params.datatype, CCV_16F, "the copy preserves the requested output type");
+	REQUIRE(output_params.dim[0] == 2 && output_params.dim[1] == 5 && output_params.dim[2] == hidden && !output_params.dim[3], "the normalized read removes only the stream axis");
+	ccv_nnc_tensor_t* const x = ccv_nnc_tensor_new(0, params[0], 0);
+	ccv_nnc_tensor_t* const pre = ccv_nnc_tensor_new(0, params[1], 0);
+	ccv_nnc_tensor_t* const scale = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, 1, 1, hidden), 0);
+	ccv_nnc_tensor_t* const y = ccv_nnc_tensor_new(0, output_params, 0);
+	ccv_nnc_tensor_t* const expected = ccv_nnc_tensor_new(0, output_params, 0);
+	dsfmt_t dsfmt;
+	dsfmt_init_gen_rand(&dsfmt, 9);
+	int i;
+	for (i = 0; i < rows * hc * hidden; i++)
+		x->data.f32[i] = (dsfmt_genrand_open_close(&dsfmt) - 0.5) * 0.1;
+	_hyper_connection_fill(pre->data.f32, hc, 1);
+	_hyper_connection_fill(scale->data.f32, hidden, 2);
+	ccv_cnnp_model_set_parameter(model, ccv_cnnp_model_parameters(model, ALL_PARAMETERS, 0), scale);
+	ccv_cnnp_model_evaluate(model, (ccv_cnnp_evaluate_param_t){.is_test = 1}, TENSOR_LIST(x, pre), TENSOR_LIST(y), 0, 0);
+	ccv_nnc_cmd_t cmd = CMD_HYPER_CONNECTION_FORWARD(hc, 0, 0);
+	cmd.info.hyper_connection.norm_epsilon = 1e-4f;
+	cmd.info.hyper_connection.output_datatype = CCV_16F;
+	REQUIRE_EQ(ccv_nnc_cmd_exec(cmd, ccv_nnc_no_hint, 0, TENSOR_LIST(x, pre, scale), TENSOR_LIST(expected), 0), CCV_NNC_EXEC_SUCCESS, "read_normed should run");
+	REQUIRE_ARRAY_EQ(uint16_t, (uint16_t*)expected->data.f16, (uint16_t*)y->data.f16, rows * hidden, "the model applies the supplied scale before rounding");
+	ccv_cnnp_model_free(model);
+	ccv_nnc_tensor_free(x);
+	ccv_nnc_tensor_free(pre);
+	ccv_nnc_tensor_free(scale);
+	ccv_nnc_tensor_free(y);
+	ccv_nnc_tensor_free(expected);
+}
+
+TEST_CASE("hyper connection read_normed and diagonal expansion with shared weights match independent rows")
+{
+	const int has_mps = ccv_nnc_cmd_ok(CCV_NNC_HYPER_CONNECTION_FORWARD, CCV_NNC_BACKEND_MPS);
+	const struct {
+		int rows, hc, hidden, block_datatype;
+	} cases[] = {
+		{1, 3, 3072, CCV_16F},
+		{5, 3, 3072, CCV_16F},
+		{5, 3, 127, CCV_32F},
+		{2, 16, 1025, CCV_16F},
+	};
+	int test;
+	for (test = 0; test < sizeof(cases) / sizeof(cases[0]); test++)
+	{
+		const int rows = cases[test].rows;
+		const int hc = cases[test].hc;
+		const int hidden = cases[test].hidden;
+		ccv_nnc_cmd_t cmd = CMD_HYPER_CONNECTION_FORWARD(hc, 0, 0);
+		cmd.info.hyper_connection.norm_epsilon = 1e-5f;
+		ccv_nnc_tensor_t* const x = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, rows, hc, hidden), 0);
+		ccv_nnc_tensor_t* const pre = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, hc), 0);
+		ccv_nnc_tensor_t* const scale = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, hidden), 0);
+		ccv_nnc_tensor_t* const diagonal = ccv_nnc_tensor_new(0, pre->info, 0);
+		ccv_nnc_tensor_param_t params;
+		ccv_nnc_hint_tensor_auto(cmd, TENSOR_PARAM_LIST(x->info, pre->info, scale->info), ccv_nnc_no_hint, &params, 1);
+		REQUIRE_EQ(params.dim[0], rows, "the normalized read keeps every row");
+		REQUIRE_EQ(params.dim[1], hidden, "the normalized read removes the stream dimension");
+		ccv_nnc_tensor_t* const block = ccv_nnc_tensor_new(0, params, 0);
+		ccv_nnc_tensor_t* const addend = ccv_nnc_tensor_new(0, params, 0);
+		ccv_nnc_tensor_t* const sources[] = { x, pre, scale, diagonal, block, addend };
+		int i, j, r, k;
+		for (i = 0; i < 6; i++)
+			_hyper_connection_fill(sources[i]->data.f32, ccv_nnc_tensor_count(sources[i]->info), i);
+		ccv_nnc_tensor_t* const expected = ccv_nnc_tensor_new(0, params, 0);
+		ccv_nnc_tensor_t* const expanded = ccv_nnc_tensor_new(0, x->info, 0);
+		ccv_nnc_tensor_t* const result = ccv_nnc_tensor_new(0, params, 0);
+		ccv_nnc_tensor_t* const update = ccv_nnc_tensor_new(0, x->info, 0);
+		for (r = 0; r < rows; r++)
+		{
+			double squares = 0;
+			for (j = 0; j < hidden; j++)
+			{
+				float v = 0;
+				for (k = 0; k < hc; k++)
+					v += x->data.f32[(r * hc + k) * hidden + j] * pre->data.f32[k];
+				expected->data.f32[r * hidden + j] = v;
+				squares += (double)v * v;
+			}
+			for (j = 0; j < hidden; j++)
+				expected->data.f32[r * hidden + j] *= scale->data.f32[j] / sqrtf((float)(squares / hidden) + 1e-5f);
+		}
+		// The fill values are exact multiples of 1/32, also representable in FP16.
+		ccv_nnc_tensor_t* host[6] = { x, pre, scale, diagonal, block, addend };
+		if (cases[test].block_datatype == CCV_16F)
+			for (i = 4; i < 6; i++)
+			{
+				host[i] = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(16F, rows, hidden), 0);
+				ccv_float_to_half_precision(sources[i]->data.f32, (uint16_t*)host[i]->data.f16, rows * hidden);
+			}
+		int gpu;
+		for (gpu = 0; gpu <= has_mps; gpu++)
+		{
+			ccv_nnc_tensor_t* inputs[6];
+			for (i = 0; i < 6; i++)
+			{
+				inputs[i] = host[i];
+				if (!gpu)
+					continue;
+				ccv_nnc_tensor_param_t info = host[i]->info;
+				info.type = CCV_TENSOR_GPU_MEMORY;
+				inputs[i] = ccv_nnc_tensor_new(0, info, 0);
+				ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(host[i]), TENSOR_LIST(inputs[i]), 0);
+			}
+			ccv_nnc_tensor_t* const y = gpu ? ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32F, rows, hidden), 0) : result;
+			ccv_nnc_tensor_t* const out = gpu ? ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32F, rows, hc, hidden), 0) : update;
+			REQUIRE_EQ(ccv_nnc_cmd_exec(cmd, ccv_nnc_no_hint, 0, TENSOR_LIST(inputs[0], inputs[1], inputs[2]), TENSOR_LIST(y), 0), CCV_NNC_EXEC_SUCCESS, "the normalized read should execute");
+			if (gpu)
+				ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(y), TENSOR_LIST(result), 0);
+			REQUIRE_ARRAY_EQ_WITH_TOLERANCE(float, expected->data.f32, result->data.f32, rows * hidden, 2e-5, "read_normed normalizes rows independently");
+			ccv_nnc_cmd_t read_normed = cmd;
+			read_normed.info.hyper_connection.output_datatype = CCV_16F;
+			ccv_nnc_tensor_param_t shape;
+			ccv_nnc_hint_tensor_auto(read_normed, TENSOR_PARAM_LIST(inputs[0]->info, inputs[1]->info, inputs[2]->info), ccv_nnc_no_hint, &shape, 1);
+			REQUIRE_EQ(shape.datatype, CCV_16F, "the normalized block can be emitted in half precision");
+			ccv_nnc_tensor_t* const y16 = ccv_nnc_tensor_new(0, shape, 0);
+			REQUIRE_EQ(ccv_nnc_cmd_exec(read_normed, ccv_nnc_no_hint, 0, TENSOR_LIST(inputs[0], inputs[1], inputs[2]), TENSOR_LIST(y16), 0), CCV_NNC_EXEC_SUCCESS, "half output should run");
+			ccv_nnc_tensor_t* const cpu16 = gpu ? ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(16F, rows, hidden), 0) : y16;
+			if (gpu)
+				ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(y16), TENSOR_LIST(cpu16), 0);
+			ccv_half_precision_to_float((uint16_t*)cpu16->data.f16, result->data.f32, rows * hidden);
+			REQUIRE_ARRAY_EQ_WITH_TOLERANCE(float, expected->data.f32, result->data.f32, rows * hidden, 0.002f, "the normalized FP32 result is rounded once");
+			ccv_nnc_tensor_free(y16);
+			if (gpu)
+				ccv_nnc_tensor_free(cpu16);
+			int sum;
+			for (sum = 0; sum <= 1; sum++)
+			{
+				for (r = 0; r < rows; r++)
+					for (k = 0; k < hc; k++)
+						for (j = 0; j < hidden; j++)
+						{
+							const int offset = (r * hc + k) * hidden + j;
+							expanded->data.f32[offset] = diagonal->data.f32[k] * x->data.f32[offset] + pre->data.f32[k] * (block->data.f32[r * hidden + j] + sum * addend->data.f32[r * hidden + j]);
+						}
+				ccv_nnc_tensor_t* const args[] = { inputs[4], inputs[0], inputs[1], inputs[3], inputs[5] };
+				REQUIRE_EQ(ccv_nnc_cmd_exec(cmd, ccv_nnc_no_hint, 0, args, 4 + sum, TENSOR_LIST(out), 0), CCV_NNC_EXEC_SUCCESS, "diagonal expansion should execute");
+				if (gpu)
+					ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(out), TENSOR_LIST(update), 0);
+				REQUIRE_ARRAY_EQ_WITH_TOLERANCE(float, expanded->data.f32, update->data.f32, rows * hc * hidden, 1e-6, "diagonal expansion reuses one set of weights");
+			}
+			if (gpu)
+			{
+				ccv_nnc_tensor_free(y);
+				ccv_nnc_tensor_free(out);
+				for (i = 0; i < 6; i++)
+					ccv_nnc_tensor_free(inputs[i]);
+			}
+		}
+		for (i = 0; i < 6; i++)
+		{
+			if (host[i] != sources[i])
+				ccv_nnc_tensor_free(host[i]);
+			ccv_nnc_tensor_free(sources[i]);
+		}
+		ccv_nnc_tensor_free(expected);
+		ccv_nnc_tensor_free(expanded);
+		ccv_nnc_tensor_free(result);
+		ccv_nnc_tensor_free(update);
+	}
+}
+
 #include "case_main.h"

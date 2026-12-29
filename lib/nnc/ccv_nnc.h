@@ -436,7 +436,8 @@ typedef struct {
 			int count; /**< [hyper_connection.count] Number of hyper-connection streams. */
 			int sinkhorn_iterations; /**< [hyper_connection.sinkhorn_iterations] Number of alternating Sinkhorn column normalizations. */
 			float epsilon; /**< [hyper_connection.epsilon] Numerical epsilon used by the gates and Sinkhorn normalization. */
-			float norm_epsilon; /**< [hyper_connection.norm_epsilon] RMSNorm epsilon of the fused mix, which normalizes both the flattened residual before the mixing projection and the collapsed residual. */
+			float norm_epsilon; /**< [hyper_connection.norm_epsilon] RMSNorm epsilon for the fused mix or the standalone normalized read. */
+			int output_datatype; /**< [hyper_connection.output_datatype] Optional datatype of the normalized read. Zero preserves the input datatype. */
 		} hyper_connection;
 		struct {
 			int kth; /**< [moe_routing.kth] Number of experts selected for each token. */
@@ -5129,7 +5130,9 @@ CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_walsh_hadamard_transform(const float
  * Hyper-connection split, fused pre-weighted residual reduction, expansion, or fused mix.
  * Split produces pre weights, post weights and combination weights. Split-weighted-sum produces post weights,
  * combination weights and the pre-weighted residual. Expand computes post * block + transpose(combination) * residual.
- * Expand-sum takes an FP32 addend of the block's shape after the expansion inputs, and expands block + addend.
+ * Expand-sum takes an addend with the block's shape and dtype after the expansion inputs, and expands block + addend.
+ * With two vectors [count] for post and combination, both expansion modes reuse the weights at every position
+ * and interpret combination as a diagonal matrix.
  * Mix takes the residual, the incoming pre-mix, the mixing projection, scale, base and an RMSNorm
  * scale. It RMS-normalizes the flattened residual before the projection, splits the result, and
  * returns pre, post and combination weights with the residual collapsed by the incoming pre-mix
@@ -5143,6 +5146,15 @@ CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_walsh_hadamard_transform(const float
  * @return A model that accepts three, four, five or six inputs and generates one, three or four outputs.
  */
 CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_hyper_connection(const int count, const int sinkhorn_iterations, const float epsilon, const float norm_epsilon, const int operation, const char* const name);
+/**
+ * Read a weighted sum of FP32 residual streams [..., count, hidden] using shared FP32 weights [count].
+ * Apply RMSNorm over hidden with a per-feature scale owned by this model.
+ * @param norm_epsilon Positive epsilon for RMSNorm.
+ * @param output_datatype CCV_32F or CCV_16F. The reduction and normalization use FP32.
+ * @param name The unique name of the model.
+ * @return An inference-only model with two inputs and one output [..., hidden].
+ */
+CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_hyper_connection_read_normed(const float norm_epsilon, const int output_datatype, const char* const name);
 /**
  * Rotate the last dimension of the input tensor by half.
  * @param name The unique name of the model.

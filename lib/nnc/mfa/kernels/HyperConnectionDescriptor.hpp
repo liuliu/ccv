@@ -7,33 +7,30 @@
 #include "DeviceProperties.hpp"
 
 struct HyperConnectionKernelDescriptor {
-	uint8_t value;
-	uint8_t blockFP16;
-	uint8_t loadM;
-	constexpr bool operator==(const HyperConnectionKernelDescriptor& rhs) const { return value == rhs.value && blockFP16 == rhs.blockFP16 && loadM == rhs.loadM; }
+	bool blockFP16;
+	constexpr bool operator==(const HyperConnectionKernelDescriptor& rhs) const { return blockFP16 == rhs.blockFP16; }
 };
 
 template<>
 struct std::hash<HyperConnectionKernelDescriptor>
 {
-	std::size_t operator()(const HyperConnectionKernelDescriptor& hash) const noexcept { return (size_t)hash.value | ((size_t)hash.blockFP16 << 8) | ((size_t)hash.loadM << 9); }
+	std::size_t operator()(const HyperConnectionKernelDescriptor& hash) const noexcept { return hash.blockFP16; }
 };
 
 struct HyperConnectionKernel;
 
 struct HyperConnectionDescriptor {
-	uint32_t rowCount;
 	uint32_t count;
 	uint32_t hidden;
 	uint32_t sinkhornIterations;
 	float epsilon;
 	uint32_t operation;
 	bool blockFP16;
-	bool loadM;
-	// The mix stages (operations 3...6) also use these.
+	// Mix and normalized read.
 	float normEpsilon = 0;
-	// Expansion only: add an FP32 addend to the block.
+	// Expansion only: an addend of the same type as the block and/or shared diagonal weights.
 	bool expandAddend = false;
+	bool sharedDiagonal = false;
 	uint32_t dotSplits = 0;
 	uint32_t collapseSplits = 0;
 

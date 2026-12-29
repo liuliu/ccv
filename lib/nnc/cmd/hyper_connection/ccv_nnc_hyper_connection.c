@@ -5,21 +5,11 @@
 
 static int _ccv_nnc_hyper_connection_forw_bitmask(const ccv_nnc_cmd_param_t cmd, const int input_size, const int output_size, const uint64_t* const input_bitmasks, const int input_bitmask_size, const uint64_t* const output_bitmasks, const int output_bitmask_size)
 {
-	if (input_size == 3 && output_size == 3 && (input_bitmasks[0] & 7u) == 7u && (output_bitmasks[0] & 7u) == 7u)
-		return 1;
-	if (input_size == 4 && output_size == 3 && (input_bitmasks[0] & 15u) == 15u && (output_bitmasks[0] & 7u) == 7u)
-		return 1;
-	if (input_size == 4 && output_size == 1 && (input_bitmasks[0] & 15u) == 15u && (output_bitmasks[0] & 1u) == 1u)
-		return 1;
-	// Expansion of the block plus an addend of the same shape.
-	if (input_size == 5 && output_size == 1 && (input_bitmasks[0] & 31u) == 31u && (output_bitmasks[0] & 1u) == 1u)
-		return 1;
-	// Mix, with or without an incoming pre-mix.
-	if (input_size == 6 && output_size == 4 && (input_bitmasks[0] & 63u) == 63u && (output_bitmasks[0] & 15u) == 15u)
-		return 1;
-	if (input_size == 5 && output_size == 4 && (input_bitmasks[0] & 31u) == 31u && (output_bitmasks[0] & 15u) == 15u)
-		return 1;
-	return 0;
+	if (!_ccv_nnc_hyper_connection_arity_is_valid(cmd, input_size, output_size) || !input_bitmask_size || !output_bitmask_size)
+		return 0;
+	const uint64_t required_inputs = (1u << input_size) - 1;
+	const uint64_t required_outputs = (1u << output_size) - 1;
+	return (input_bitmasks[0] & required_inputs) == required_inputs && (output_bitmasks[0] & required_outputs) == required_outputs;
 }
 
 static int _ccv_nnc_hyper_connection_back_bitmask(const ccv_nnc_cmd_param_t cmd, const int input_size, const int output_size, const uint64_t* const input_bitmasks, const int input_bitmask_size, const uint64_t* const output_bitmasks, const int output_bitmask_size)
@@ -29,12 +19,30 @@ static int _ccv_nnc_hyper_connection_back_bitmask(const ccv_nnc_cmd_param_t cmd,
 
 static void _ccv_nnc_hyper_connection_tensor_auto_forw(const ccv_nnc_cmd_param_t cmd, const ccv_nnc_tensor_param_t* const inputs, const int input_size, const ccv_nnc_hint_t hint, ccv_nnc_tensor_param_t* const outputs, const int output_size)
 {
-	if (!((input_size == 3 && output_size == 3) || (input_size == 4 && (output_size == 1 || output_size == 3)) || (input_size == 5 && (output_size == 1 || output_size == 4)) || (input_size == 6 && output_size == 4)))
+	if (!_ccv_nnc_hyper_connection_arity_is_valid(cmd, input_size, output_size))
 	{
 		assert(0 && "invalid hyper connection input / output arity");
 		return;
 	}
 	const int hc = cmd.hyper_connection.count;
+	if (input_size == 3 && output_size == 1)
+	{
+		outputs[0] = inputs[0];
+		if (cmd.hyper_connection.output_datatype)
+			outputs[0].datatype = cmd.hyper_connection.output_datatype;
+		if (inputs[0].dim[0] == 0)
+			return;
+		const int nd = ccv_nnc_tensor_nd(inputs[0].dim);
+		if (nd < 2)
+		{
+			assert(0 && "read_normed requires residuals ending in [count, hidden]");
+			return;
+		}
+		outputs[0].dim[nd - 2] = inputs[0].dim[nd - 1];
+		outputs[0].dim[nd - 1] = 0;
+		assert(_ccv_nnc_hyper_connection_read_normed_shapes_are_valid(hc, inputs[0], inputs[1], inputs[2], outputs[0]));
+		return;
+	}
 	if (output_size == 4)
 	{
 		// Mix: pre / post [..., count], combination [..., count * count], collapsed [..., hidden].
