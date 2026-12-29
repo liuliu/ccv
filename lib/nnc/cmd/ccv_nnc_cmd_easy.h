@@ -420,6 +420,10 @@
 #define CMD_TANH_FORWARD(_soft_cap) ccv_nnc_cmd(CCV_NNC_TANH_FORWARD, 0, ((ccv_nnc_cmd_param_t){.size={.dim={1,1,1}},.tanh={.soft_cap=_soft_cap}}), 0)
 // CCV_NNC_TANH_BACKWARD
 #define CMD_TANH_BACKWARD(_soft_cap) ccv_nnc_cmd(CCV_NNC_TANH_BACKWARD, 0, ((ccv_nnc_cmd_param_t){.size={.dim={1,1,1}},.tanh={.soft_cap=_soft_cap}}), 0)
+// CCV_NNC_TANH_SQUARED_RELU_FORWARD
+#define CMD_TANH_SQUARED_RELU_FORWARD(_soft_cap) ccv_nnc_cmd(CCV_NNC_TANH_SQUARED_RELU_FORWARD, 0, ((ccv_nnc_cmd_param_t){.size={.dim={1,1,1}},.tanh_squared_relu={.soft_cap=(_soft_cap)}}), 0)
+// CCV_NNC_TANH_SQUARED_RELU_BACKWARD
+#define CMD_TANH_SQUARED_RELU_BACKWARD(_soft_cap) ccv_nnc_cmd(CCV_NNC_TANH_SQUARED_RELU_BACKWARD, 0, ((ccv_nnc_cmd_param_t){.size={.dim={1,1,1}},.tanh_squared_relu={.soft_cap=(_soft_cap)}}), 0)
 // CCV_NNC_UNIQUE_CONSECUTIVE_FORWARD
 #define CMD_UNIQUE_CONSECUTIVE_FORWARD(_bincount) ccv_nnc_cmd(CCV_NNC_UNIQUE_CONSECUTIVE_FORWARD, 0, ((ccv_nnc_cmd_param_t){.size={.dim={1,1,1}},.unique_consecutive={.bincount=_bincount}}), 0)
 // CCV_NNC_UNIQUE_CONSECUTIVE_BACKWARD

@@ -363,6 +363,9 @@ typedef struct {
 			float soft_cap; /**< [tanh.soft_cap] The soft cap in soft_cap * tanh(x / soft_cap). 0 or 1 is the plain tanh. */
 		} tanh;
 		struct {
+			float soft_cap; /**< [tanh_squared_relu.soft_cap] Soft cap before rectifying and squaring. 0 or 1 uses plain tanh. */
+		} tanh_squared_relu;
+		struct {
 			float minimum_magnitude; /**< [signed_sqrt.minimum_magnitude] Finite positive floor for abs(x) before the sign-preserving square root. Backward uses the active derivative at the floor and zero inside it (including zero). */
 		} signed_sqrt;
 		struct {
@@ -4865,6 +4868,13 @@ CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_sigmoid(const char* const name);
  * @return A tanh activation layer model.
  */
 CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_tanh(const float soft_cap, const char* const name);
+/**
+ * Rectify and square a soft-capped tanh, computing max(0, c * tanh(x / c))^2.
+ * @param soft_cap The cap c. A nonpositive value uses c = 1.
+ * @param name The unique name of the model.
+ * @return A tanh squared ReLU activation layer model.
+ */
+CCV_WARN_UNUSED(ccv_cnnp_model_t*) ccv_cnnp_tanh_squared_relu(const float soft_cap, const char* const name);
 /**
  * An exp activation layer model.
  * @param name The unique name of the model.

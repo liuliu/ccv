@@ -11,6 +11,16 @@ cc_binary(
 )
 
 cc_binary(
+	name = "tanh_squared_relu.tests",
+	srcs = ["tanh_squared_relu.tests.c"],
+	copts = ccv_default_copts(),
+	deps = [
+		"//test:case",
+		"//lib:nnc"
+	]
+)
+
+cc_binary(
     name = "moe_weights_streaming.tests",
     srcs = ["moe_weights_streaming.tests.c"],
     copts = ccv_default_copts(),

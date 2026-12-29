@@ -1783,6 +1783,53 @@ static ccv_cnnp_model_t* _ccv_cnnp_tanh_copy(const ccv_cnnp_model_t* const super
 	return ccv_cnnp_tanh(self->soft_cap, self->super.name);
 }
 
+// MARK - Tanh Squared ReLU Layer
+
+typedef struct {
+	ccv_cnnp_model_t super;
+	ccv_nnc_tensor_symbol_t output;
+	float soft_cap;
+} ccv_cnnp_model_tanh_squared_relu_t;
+
+static void _ccv_cnnp_tanh_squared_relu_build(ccv_cnnp_model_t* const super, ccv_nnc_symbolic_graph_t* const graph, const ccv_nnc_tensor_symbol_t* const inputs, const int input_size, ccv_nnc_tensor_symbol_t* const outputs, const int output_size)
+{
+	PRINT(CCV_CLI_VERBOSE, "[cnnp_tanh_squared_relu_build] -\n");
+	assert(input_size == 1);
+	assert(output_size == 1);
+	const ccv_cnnp_model_tanh_squared_relu_t* const self = (const ccv_cnnp_model_tanh_squared_relu_t*)super;
+	const ccv_nnc_cmd_t cmd = CMD_TANH_SQUARED_RELU_FORWARD(self->soft_cap);
+	const ccv_nnc_tensor_param_t params = ccv_nnc_tensor_symbol_params(graph, inputs[0]);
+	ccv_nnc_tensor_param_t output_params;
+	ccv_nnc_hint_tensor_auto(cmd, &params, 1, ccv_nnc_no_hint, &output_params, 1);
+	outputs[0] = ccv_nnc_tensor_symbol_new(graph, output_params, 0);
+	ccv_nnc_graph_exec_symbol_new(graph, cmd, inputs, input_size, outputs, output_size, "tanh_squared_relu");
+}
+
+static ccv_cnnp_model_t* _ccv_cnnp_tanh_squared_relu_copy(const ccv_cnnp_model_t* const self, void* const context);
+
+static const ccv_cnnp_model_vtab_t ccv_cnnp_tanh_squared_relu_isa = {
+	.build = _ccv_cnnp_tanh_squared_relu_build,
+	.copy = _ccv_cnnp_tanh_squared_relu_copy,
+};
+
+ccv_cnnp_model_t* ccv_cnnp_tanh_squared_relu(const float soft_cap, const char* const name)
+{
+	ccv_cnnp_model_tanh_squared_relu_t* const model = (ccv_cnnp_model_tanh_squared_relu_t*)cccalloc(1, sizeof(ccv_cnnp_model_tanh_squared_relu_t));
+	model->super.isa = &ccv_cnnp_tanh_squared_relu_isa;
+	model->super.input_size = 1;
+	model->super.outputs = &model->output;
+	model->super.output_size = 1;
+	model->soft_cap = soft_cap;
+	ccv_cnnp_model_copy_name(&model->super, name);
+	return (ccv_cnnp_model_t*)model;
+}
+
+static ccv_cnnp_model_t* _ccv_cnnp_tanh_squared_relu_copy(const ccv_cnnp_model_t* const super, void* const context)
+{
+	const ccv_cnnp_model_tanh_squared_relu_t* const self = (const ccv_cnnp_model_tanh_squared_relu_t*)super;
+	return ccv_cnnp_tanh_squared_relu(self->soft_cap, self->super.name);
+}
+
 // MARK - Exp Layer
 
 typedef struct {
