@@ -26,20 +26,26 @@ static int _test_ftq_bit(const uint8_t* const data, const size_t bit)
 	return (data[bit / 8] >> (bit % 8)) & 1;
 }
 
-// Independent reference from the static-rate FTQ (L = 16, FOLD) definition:
+// Independent reference from the static-rate FTQ (L = 16, FOLD and COSET64) definition:
 // Pair j (weights 2j, 2j + 1) reads the 16-bit LSB-first window ending at E_j = ((j + 1) * n) / 8,
 // wrapping inside the tile's T = 16 * n bits; h = state * 0x83DCD12D; k = (h >> 16) & 511;
 // bit 15 flips q0, bit 31 flips q1.
-static int _test_ftq_q8(const int8_t* const base_table, const uint32_t state, const int parity)
+static int _test_ftq_q8(const int8_t* const base_table, const uint32_t state, const int parity, const int coset64)
 {
 	const uint32_t h = (uint32_t)((uint64_t)(state & 0xffffu) * 0x83DCD12Dull);
 	const uint32_t k = (h >> 16) & 511u;
 	const int base = base_table[2 * k + parity];
 	const int neg = parity ? (int)(h >> 31) : (int)((h >> 15) & 1u);
-	return neg ? -base : base;
+	if (!coset64)
+		return neg ? -base : base;
+	const int offsets[] = { -3, -1, 1, 3 };
+	const int delta = base / 8;
+	const int magnitude = (h & (1u << (29 + parity))) ? base + delta : base - delta;
+	const int offset = offsets[(h >> (25 + 2 * parity)) & 3u];
+	return ccv_clamp((neg ? -magnitude : magnitude) + offset, -127, 127);
 }
 
-static void _test_ftq_decode_table(const uint8_t* const payload, const int rows, const int cols, const int n, const int8_t* const base_table, int* const q8)
+static void _test_ftq_decode_table(const uint8_t* const payload, const int rows, const int cols, const int n, const int coset64, const int8_t* const base_table, int* const q8)
 {
 	const int T = 16 * n;
 	const int tile_cols = cols / 16;
@@ -59,15 +65,15 @@ static void _test_ftq_decode_table(const uint8_t* const payload, const int rows,
 			const int t0 = 2 * j;
 			const int row = tr * 16 + t0 / 16;
 			const int col = tc * 16 + t0 % 16;
-			q8[row * cols + col] = _test_ftq_q8(base_table, state, 0);
-			q8[row * cols + col + 1] = _test_ftq_q8(base_table, state, 1);
+			q8[row * cols + col] = _test_ftq_q8(base_table, state, 0, coset64);
+			q8[row * cols + col + 1] = _test_ftq_q8(base_table, state, 1, coset64);
 		}
 	}
 }
 
-static void _test_ftq_decode(const uint8_t* const data, const int rows, const int cols, const int n, int* const q8)
+static void _test_ftq_decode(const uint8_t* const data, const int rows, const int cols, const int n, const int coset64, int* const q8)
 {
-	_test_ftq_decode_table(data + 1024, rows, cols, n, (const int8_t*)data, q8);
+	_test_ftq_decode_table(data + 1024, rows, cols, n, coset64, (const int8_t*)data, q8);
 }
 
 static size_t _test_ftq_scale_offset(const int rows, const int cols, const int n)
@@ -214,7 +220,7 @@ TEST_CASE("FTQ CPU decode matches independent reference across all 37 rates n = 
 				packed[1024 + i] = (uint8_t)(((i / tile_bytes) * 37 + (i % tile_bytes) * 11) ^ 0x5a);
 			for (i = 0; i < rows; i++)
 				((float*)(packed + scale_offset))[i] = (i % 2 ? -1 : 1) * (i + 1) / 64.f;
-			_test_ftq_decode(packed, rows, cols, n, q8);
+			_test_ftq_decode(packed, rows, cols, n, 0, q8);
 			for (i = 0; i < count; i++)
 				expected[i] = (float)((double)((float*)(packed + scale_offset))[i / cols] * q8[i]);
 			ccv_nnc_dequantize_8i_rowwise_x(packed, CCV_32F, CCV_TENSOR_CPU_MEMORY, size, cols, format, actual, count);
@@ -233,21 +239,20 @@ TEST_CASE("FTQ CPU decode matches independent reference across all 37 rates n = 
 	}
 }
 
-TEST_CASE("FTQ CPU decode with random fold tables and zero entries matches bit for bit in all precisions")
+static void _test_ftq_random_decode(const int coset64, int* const __case_result__)
 {
 	enum { rows = 48, cols = 272, count = rows * cols };
 	const int datatypes[4] = { CCV_16F, CCV_16BF, CCV_32F, CCV_64F };
-	const int rates[] = { 16, 18, 30, 32, 48, 50, 58, 64, 66, 78, 88 };
+	const int first_format = coset64 ? CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N16 : CCV_NNC_QX_8I_ROWWISE_FTQ_N16;
 	dsfmt_t dsfmt;
 	dsfmt_init_gen_rand(&dsfmt, 7331);
 	int* const q8 = ccmalloc(sizeof(int) * count);
 	uint8_t* const decoded = ccmalloc(sizeof(double) * count);
 	uint8_t* const expected = ccmalloc(sizeof(double) * count);
-	int r, d, i;
-	for (r = 0; r < (int)(sizeof(rates) / sizeof(rates[0])); r++)
+	int n, d, i;
+	for (n = 16; n <= 88; n += 2)
 	{
-		const int n = rates[r];
-		const int format = CCV_NNC_QX_8I_ROWWISE_FTQ_N16 + (n - 16) / 2;
+		const int format = first_format + (n - 16) / 2;
 		const size_t scale_offset = _test_ftq_scale_offset(rows, cols, n);
 		for (d = 0; d < 4; d++)
 		{
@@ -263,7 +268,7 @@ TEST_CASE("FTQ CPU decode with random fold tables and zero entries matches bit f
 			for (i = 0; i < rows; i++)
 				scale_f[i] = (float)(dsfmt_genrand_open_close(&dsfmt) - 0.5) / 8;
 			_test_ftq_from_float(scale_f, datatypes[d], rows, packed + scale_offset);
-			_test_ftq_decode(packed, rows, cols, n, q8);
+			_test_ftq_decode(packed, rows, cols, n, coset64, q8);
 			for (i = 0; i < count; i++)
 			{
 				const double v = _test_ftq_load_scale(packed + scale_offset, datatypes[d], i / cols) * q8[i];
@@ -281,6 +286,65 @@ TEST_CASE("FTQ CPU decode with random fold tables and zero entries matches bit f
 	ccfree(expected);
 	ccfree(decoded);
 	ccfree(q8);
+}
+
+TEST_CASE("FTQ CPU decode with random fold tables and zero entries matches bit for bit in all precisions")
+{
+	_test_ftq_random_decode(0, __case_result__);
+}
+
+TEST_CASE("FTQ COSET64 CPU decode matches the reference at all 37 rates in all precisions")
+{
+	_test_ftq_random_decode(1, __case_result__);
+}
+
+TEST_CASE("FTQ COSET64 applies the offset after the sign and clamps both components")
+{
+	// At n = 64 each pair advances one byte. The odd pairs below read states 0, 9, 17 and 18.
+	const int format = CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N64;
+	ccv_nnc_tensor_t* const packed = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(CPU_TENSOR_NHWC(32F, 16, 16), format), 0);
+	memset(packed->data.u8, 127, 1024);
+	packed->data.u8[0] = 0;
+	packed->data.u8[1] = 15;
+	const uint8_t payload[128] = { 0, 0, 9, 0, 17, 0, 18, 0 };
+	memcpy(packed->data.u8 + 1024, payload, sizeof(payload));
+	int i;
+	for (i = 0; i < 16; i++)
+		packed->data.f32[(1024 + sizeof(payload)) / sizeof(float) + i] = 1;
+	float decoded[256];
+	ccv_nnc_dequantize_8i_rowwise_x(packed->data.u8, CCV_32F, CCV_TENSOR_CPU_MEMORY, ccv_nnc_tensor_data_size_without_padding(packed->info), 16, format, decoded, 256);
+	const float expected[] = { -3, 11, 127, -115, -115, -127, -111, 127 };
+	for (i = 0; i < 4; i++)
+		REQUIRE_ARRAY_EQ(float, expected + 2 * i, decoded + 4 * i + 2, 2, "COSET64 pair %d", 2 * i + 1);
+	ccv_nnc_tensor_free(packed);
+}
+
+TEST_CASE("FTQ COSET64 uses the FTQ layout and rejects quantization without modifying output")
+{
+	enum { rows = 16, cols = 256, count = rows * cols };
+	const float values[count] = {0};
+	uint8_t output[count];
+	memset(output, 0xa5, sizeof(output));
+	REQUIRE_EQ(CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N88, CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N16 + 36, "COSET64 has 37 rates");
+	REQUIRE(!ccv_nnc_8i_rowwise_x_is_ftq(CCV_NNC_QX_8I_ROWWISE_MXFP4), "MXFP4 is outside both FTQ ranges");
+	int i;
+	for (i = 0; i < 37; i++)
+	{
+		const int format = CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N16 + i;
+		const int fold = _test_ftq_format_at(i);
+		REQUIRE(ccv_nnc_8i_rowwise_x_is_ftq_coset64(format), "COSET64 format %d recognized", format);
+		REQUIRE(!ccv_nnc_8i_rowwise_x_is_ftq_coset64(fold), "ordinary FTQ must retain its original mapping");
+		REQUIRE(ccv_nnc_8i_rowwise_x_is_tiled(format), "COSET64 is tiled");
+		REQUIRE_EQ(ccv_nnc_8i_rowwise_x_ftq_rate(format), 16 + 2 * i, "COSET64 rate matches");
+		const size_t size = ccv_nnc_8i_rowwise_x_data_size(fold, CCV_32F, count, cols);
+		REQUIRE_EQ(ccv_nnc_tensor_data_size_without_padding(ccv_nnc_tensor_8i_rowwise_x(CPU_TENSOR_NHWC(32F, rows, cols), format)), size, "same storage as FTQ");
+		REQUIRE_EQ(ccv_nnc_8i_rowwise_x_data_size(format | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256, CCV_32F, count, cols), 0, "H256 rejected");
+		REQUIRE_EQ(ccv_nnc_8i_rowwise_x_data_size(format, CCV_32F, 15 * cols, cols), 0, "partial tile rejected");
+		REQUIRE(size <= sizeof(output), "buffer must be large enough for a valid encoding");
+		REQUIRE_EQ(ccv_nnc_quantize_8i_rowwise_x(values, CCV_32F, CCV_TENSOR_CPU_MEMORY, count, cols, format, 0, 0, 0, 0, output, size), 0, "COSET64 is decode only");
+	}
+	for (i = 0; i < (int)sizeof(output); i++)
+		REQUIRE_EQ(output[i], 0xa5, "rejected quantization leaves output untouched");
 }
 
 TEST_CASE("FTQ quantize then dequantize improves monotonically across n = 16..88")

@@ -1065,6 +1065,7 @@ inline void tmcq_codebook_load(threadgroup half2* table, device const uint* code
 }
 )";
     if (isFTQ) {
+      shader += Dequantize8iRowwiseXKernel::createFTQPairSource(format);
       shader += wideWords ? R"(
 struct tmcq_row_words
 {
@@ -1099,9 +1100,7 @@ inline void ftq_decode_row(uint w0, uint w1, uint w2, uint w3, uint s0, thread f
     const uint k = (((i + 1u) * Rate) >> 3) - (Rate >> 3);
     const uint state = (k <= 48u ? uint(lo >> k) : uint(hi >> (k - 32u))) & 0xffffu;
     const uint h = state * 0x83DCD12Du;
-    uint v = as_type<uint>(table[(h >> 16) & 511u]);
-    v ^= h & 0x80008000u;
-    c[i] = float2(as_type<half2>(v));
+    c[i] = float2(ftq_pair(table[(h >> 16) & 511u], h));
   }
   q[0] = float4(c[0], c[1]);
   q[1] = float4(c[2], c[3]);
@@ -1139,9 +1138,7 @@ inline void tmcq_decode_row(uint w0, uint w1, uint w2, uint s0, thread float4* q
     const uint k = (((i + 1u) * Rate) >> 3) - (Rate >> 3);
     const uint state = uint(lo >> k) & 0xffffu;
     const uint h = state * 0x83DCD12Du;
-    uint v = as_type<uint>(table[(h >> 16) & 511u]);
-    v ^= h & 0x80008000u;
-    c[i] = float2(as_type<half2>(v));
+    c[i] = float2(ftq_pair(table[(h >> 16) & 511u], h));
   }
   q[0] = float4(c[0], c[1]);
   q[1] = float4(c[2], c[3]);

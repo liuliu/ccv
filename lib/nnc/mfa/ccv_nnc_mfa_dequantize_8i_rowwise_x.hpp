@@ -9,11 +9,16 @@ static inline uint32_t ccv_nnc_mfa_tmcq_rate(const uint32_t format)
 	return format >= CCV_NNC_QX_8I_ROWWISE_TMCQ_N16 && format <= CCV_NNC_QX_8I_ROWWISE_TMCQ_N32 ? 16 + 2 * (format - CCV_NNC_QX_8I_ROWWISE_TMCQ_N16) : 0;
 }
 
-// FTQ (CCV_NNC_QX_8I_ROWWISE_FTQ_N16 ... N88, see ccv_nnc.h): the rate n (n / 16 bits per weight) of a static-rate FTQ
-// format without modifier bits, 0 for every other format. Same 1024-byte table + 16 x 16 tile layout as TMCQ, with a
-// 16-bit window and quadrant-folded non-negative base table.
+static inline int ccv_nnc_mfa_ftq_coset64(const uint32_t format)
+{
+	return format >= CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N16 && format <= CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N88;
+}
+
+// FTQ and FTQ COSET64 use the same rates and tile layout. As for TMCQ, reject formats with modifiers.
 static inline uint32_t ccv_nnc_mfa_ftq_rate(const uint32_t format)
 {
+	if (ccv_nnc_mfa_ftq_coset64(format))
+		return 16 + 2 * (format - CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N16);
 	return format >= CCV_NNC_QX_8I_ROWWISE_FTQ_N16 && format <= CCV_NNC_QX_8I_ROWWISE_FTQ_N88 ? 16 + 2 * (format - CCV_NNC_QX_8I_ROWWISE_FTQ_N16) : 0;
 }
 

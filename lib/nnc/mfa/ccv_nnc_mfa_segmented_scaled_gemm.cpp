@@ -306,7 +306,7 @@ void ccv_nnc_mfa_encode_segmented_scaled_gemm(
     encoder->useResource(scratch, MTL::ResourceUsageWrite);
     encoder->setBuffer(tensors[3], tensor_offsets[3], 0);
     encoder->setBuffer(scratch, p_layout.fold_table_offset, 1);
-    encoder->dispatchThreadgroups(MTL::Size(1, 1, 1), MTL::Size(256, 1, 1));
+    encoder->dispatchThreadgroups(segmentedKernel->foldTableGridSize(), MTL::Size(256, 1, 1));
     command_batch->finishCommand(encoder);
   }
 
@@ -319,7 +319,7 @@ void ccv_nnc_mfa_encode_segmented_scaled_gemm(
     if (num_tensors >= 6)
       encoder->useResource(tensors[5], MTL::ResourceUsageRead);
     // A TMCQ weight as stored: its pair table at buffer(7), then the tiles.
-    // An FTQ weight uses the GPU-expanded sparse fold LUT in scratch at buffer(7).
+    // An FTQ weight uses the GPU-expanded pair table in scratch at buffer(7).
     const size_t codebook_size = (size_t)ccv_nnc_mfa_tmcq_codebook_size(params.format);
     if (is_ftq)
       encoder->setBuffer(scratch, p_layout.fold_table_offset, 7);

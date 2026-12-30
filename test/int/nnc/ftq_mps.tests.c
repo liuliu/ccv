@@ -16,20 +16,25 @@ TEST_SETUP()
 	ccv_nnc_init();
 }
 
-// Independent reference of static-rate FTQ (L = 16, FOLD):
+// Independent reference of static-rate FTQ (L = 16, FOLD and COSET64):
 // Pair j (weights 2j, 2j + 1) reads the 16-bit LSB-first window ending at E_j = ((j + 1) * n) >> 3,
 // wrapping inside the tile's T = 16 * n bits; h = state * 0x83DCD12D; k = (h >> 16) & 511;
 // bit 15 flips q0, bit 31 flips q1.
-static int ftq_ref_q8(const int8_t* const base_table, const uint32_t state, const int half)
+static int ftq_ref_q8(const int8_t* const base_table, const uint32_t state, const int half, const int coset64)
 {
 	const uint32_t h = (state & 0xffffu) * 0x83DCD12Du;
 	const uint32_t k = (h >> 16) & 511u;
 	const int base = base_table[2 * k + half];
 	const int neg = half ? (int)(h >> 31) : (int)((h >> 15) & 1u);
-	return neg ? -base : base;
+	if (!coset64)
+		return neg ? -base : base;
+	const int magnitude = base + ((int)((h >> (29 + half)) & 1u) * 2 - 1) * (base / 8);
+	const int delta = (int)((h >> (25 + 2 * half)) & 3u) * 2 - 3;
+	const int result = (neg ? -magnitude : magnitude) + delta;
+	return result < -127 ? -127 : (result > 127 ? 127 : result);
 }
 
-static int ftq_ref_decode(const uint8_t* const data, const size_t tile, const int n, const int t)
+static int ftq_ref_decode(const uint8_t* const data, const size_t tile, const int n, const int t, const int coset64)
 {
 	const uint8_t* const payload = data + 1024;
 	const size_t T = (size_t)16 * n;
@@ -43,7 +48,7 @@ static int ftq_ref_decode(const uint8_t* const data, const size_t tile, const in
 		const size_t p = base + (end + T - 16 + b) % T;
 		state |= (uint32_t)((payload[p >> 3] >> (p & 7)) & 1) << b;
 	}
-	return ftq_ref_q8((const int8_t*)data, state, t & 1);
+	return ftq_ref_q8((const int8_t*)data, state, t & 1, coset64);
 }
 
 TEST_CASE("ftq reference decode fixed vectors")
@@ -60,39 +65,39 @@ TEST_CASE("ftq reference decode fixed vectors")
 	uint8_t* const payload = data + 1024;
 	// Zero payload: state = 0 -> h = 0 -> pair 0 with no sign flips.
 	memset(payload, 0, 128);
-	REQUIRE_EQ(ftq_ref_decode(data, 0, 16, 0), base[0], "zero payload decodes even weight to +base[0]");
-	REQUIRE_EQ(ftq_ref_decode(data, 1, 32, 255), base[1], "zero payload decodes odd weight to +base[1]");
+	REQUIRE_EQ(ftq_ref_decode(data, 0, 16, 0, 0), base[0], "zero payload decodes even weight to +base[0]");
+	REQUIRE_EQ(ftq_ref_decode(data, 1, 32, 255, 0), base[1], "zero payload decodes odd weight to +base[1]");
 	// All-ones payload: state = 0xffff -> folded lookup with bits 15 and 31 as signs.
 	const uint32_t h_ones = 0xffffu * 0x83DCD12Du;
 	const uint32_t k_ones = (h_ones >> 16) & 511u;
 	memset(payload, 0xff, 64);
-	REQUIRE_EQ(ftq_ref_decode(data, 0, 22, 16), ((h_ones >> 15) & 1u) ? -base[2 * k_ones] : base[2 * k_ones], "all-ones payload decodes folded even weight");
-	REQUIRE_EQ(ftq_ref_decode(data, 0, 22, 17), (h_ones >> 31) ? -base[2 * k_ones + 1] : base[2 * k_ones + 1], "all-ones payload decodes folded odd weight");
+	REQUIRE_EQ(ftq_ref_decode(data, 0, 22, 16, 0), ((h_ones >> 15) & 1u) ? -base[2 * k_ones] : base[2 * k_ones], "all-ones payload decodes folded even weight");
+	REQUIRE_EQ(ftq_ref_decode(data, 0, 22, 17, 0), (h_ones >> 31) ? -base[2 * k_ones + 1] : base[2 * k_ones + 1], "all-ones payload decodes folded odd weight");
 	// Pair 0 at n = 16 ends at E_0 = 2, reading bits 242..255, 0, 1 (16-bit window, tail-biting wrap).
 	memset(payload, 0, 32);
 	payload[0] = 2;
-	REQUIRE_EQ(ftq_ref_decode(data, 0, 16, 0), ftq_ref_q8(base, 1u << 15, 0), "newest bit is the 16-bit window MSB");
-	REQUIRE_EQ(ftq_ref_decode(data, 0, 16, 1), ftq_ref_q8(base, 1u << 15, 1), "odd weight shares pair 0 window");
+	REQUIRE_EQ(ftq_ref_decode(data, 0, 16, 0, 0), ftq_ref_q8(base, 1u << 15, 0, 0), "newest bit is the 16-bit window MSB");
+	REQUIRE_EQ(ftq_ref_decode(data, 0, 16, 1, 0), ftq_ref_q8(base, 1u << 15, 1, 0), "odd weight shares pair 0 window");
 	payload[0] = 1;
-	REQUIRE_EQ(ftq_ref_decode(data, 0, 16, 0), ftq_ref_q8(base, 1u << 14, 0), "bit 0 lands at window bit 14");
+	REQUIRE_EQ(ftq_ref_decode(data, 0, 16, 0, 0), ftq_ref_q8(base, 1u << 14, 0, 0), "bit 0 lands at window bit 14");
 	payload[0] = 0;
 	payload[31] = 0x80;
-	REQUIRE_EQ(ftq_ref_decode(data, 0, 16, 0), ftq_ref_q8(base, 1u << 13, 0), "bit 255 wraps inside the tile");
-	REQUIRE_EQ(ftq_ref_decode(data, 0, 16, 1), ftq_ref_q8(base, 1u << 13, 1), "wrapped window is shared by the pair");
+	REQUIRE_EQ(ftq_ref_decode(data, 0, 16, 0, 0), ftq_ref_q8(base, 1u << 13, 0, 0), "bit 255 wraps inside the tile");
+	REQUIRE_EQ(ftq_ref_decode(data, 0, 16, 1, 0), ftq_ref_q8(base, 1u << 13, 1, 0), "wrapped window is shared by the pair");
 	// Explicit quadrant sign flips: state = 1 -> h = 0x83DCD12D (bit 15 = 1, bit 31 = 1, k = 476),
 	// state = 2 -> bit 15 = 1, bit 31 = 0; state = 3 -> bit 15 = 0, bit 31 = 1.
 	const uint32_t k1 = (0x83DCD12Du >> 16) & 511u;
-	REQUIRE_EQ(ftq_ref_q8(base, 1u, 0), -base[2 * k1], "bit 15 flips even half");
-	REQUIRE_EQ(ftq_ref_q8(base, 1u, 1), -base[2 * k1 + 1], "bit 31 flips odd half");
+	REQUIRE_EQ(ftq_ref_q8(base, 1u, 0, 0), -base[2 * k1], "bit 15 flips even half");
+	REQUIRE_EQ(ftq_ref_q8(base, 1u, 1, 0), -base[2 * k1 + 1], "bit 31 flips odd half");
 	const uint32_t k2 = ((2u * 0x83DCD12Du) >> 16) & 511u;
-	REQUIRE_EQ(ftq_ref_q8(base, 2u, 0), -base[2 * k2], "state 2 flips even half only");
-	REQUIRE_EQ(ftq_ref_q8(base, 2u, 1), base[2 * k2 + 1], "state 2 leaves odd half positive");
+	REQUIRE_EQ(ftq_ref_q8(base, 2u, 0, 0), -base[2 * k2], "state 2 flips even half only");
+	REQUIRE_EQ(ftq_ref_q8(base, 2u, 1, 0), base[2 * k2 + 1], "state 2 leaves odd half positive");
 	const uint32_t k3 = ((3u * 0x83DCD12Du) >> 16) & 511u;
-	REQUIRE_EQ(ftq_ref_q8(base, 3u, 0), base[2 * k3], "state 3 leaves even half positive");
-	REQUIRE_EQ(ftq_ref_q8(base, 3u, 1), -base[2 * k3 + 1], "state 3 flips odd half only");
+	REQUIRE_EQ(ftq_ref_q8(base, 3u, 0, 0), base[2 * k3], "state 3 leaves even half positive");
+	REQUIRE_EQ(ftq_ref_q8(base, 3u, 1, 0), -base[2 * k3 + 1], "state 3 flips odd half only");
 	// Zero base entry with sign bit set stays zero.
 	data[2 * k1] = 0;
-	REQUIRE_EQ(ftq_ref_q8(base, 1u, 0), 0, "sign flip on zero base entry stays zero");
+	REQUIRE_EQ(ftq_ref_q8(base, 1u, 0, 0), 0, "sign flip on zero base entry stays zero");
 }
 
 #ifdef HAVE_MPS
@@ -107,19 +112,19 @@ static uint32_t ftq_rng_next(uint32_t* const state)
 	return x;
 }
 
-static int ftq_format_of(const int rate)
+static int ftq_format_of(const int rate, const int coset64)
 {
-	return CCV_NNC_QX_8I_ROWWISE_FTQ_N16 + (rate - 16) / 2;
+	return (coset64 ? CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N16 : CCV_NNC_QX_8I_ROWWISE_FTQ_N16) + (rate - 16) / 2;
 }
 
-static void ftq_ref_decode_matrix(const uint8_t* const data, const int rows, const int cols, const int n, int8_t* const q8)
+static void ftq_ref_decode_matrix(const uint8_t* const data, const int rows, const int cols, const int n, const int coset64, int8_t* const q8)
 {
 	const int tiles_per_row = cols / 16;
 	int tr, tc, t;
 	for (tr = 0; tr < rows / 16; tr++)
 		for (tc = 0; tc < tiles_per_row; tc++)
 			for (t = 0; t < 256; t++)
-				q8[(size_t)(tr * 16 + t / 16) * cols + tc * 16 + t % 16] = (int8_t)ftq_ref_decode(data, (size_t)tr * tiles_per_row + tc, n, t);
+				q8[(size_t)(tr * 16 + t / 16) * cols + tc * 16 + t % 16] = (int8_t)ftq_ref_decode(data, (size_t)tr * tiles_per_row + tc, n, t, coset64);
 }
 
 static size_t ftq_payload_bytes(const int rows, const int cols, const int n)
@@ -342,10 +347,10 @@ static void ftq_mps_decode_8i_selected(const ccv_nnc_tensor_t* const weights, co
 	ccv_nnc_stream_context_finish_command_batch(0, command_batch);
 }
 
-static const int ftq_test_rates[] = { 16, 22, 30, 48, 50, 58, 64, 66, 88 };
+static const int ftq_test_rates[] = { 16, 22, 30, 48, 50, 58, 64, 66, 72, 74, 76, 78, 80, 82, 84, 88 };
 static const int ftq_test_datatypes[] = { CCV_32F, CCV_16F, CCV_16BF };
 
-TEST_CASE("mps ftq int8 decode matches independent reference bit for bit")
+static void ftq_test_int8_decode(const int coset64, int* const __case_result__)
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_GEMM_FORWARD, CCV_NNC_BACKEND_MPS));
 	const int shapes[][2] = { { 16, 16 }, { 48, 48 }, { 32, 272 }, { 48, 512 } };
@@ -358,7 +363,7 @@ TEST_CASE("mps ftq int8 decode matches independent reference bit for bit")
 			for (d = 0; d < 3; d++)
 			{
 				const int n = ftq_test_rates[r];
-				const int format = ftq_format_of(n);
+				const int format = ftq_format_of(n, coset64);
 				const int datatype = ftq_test_datatypes[d];
 				const size_t scale_size = CCV_GET_DATA_TYPE_SIZE(datatype);
 				ccv_nnc_tensor_t* const hq = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_2d_params(CCV_TENSOR_CPU_MEMORY, datatype, rows, cols), format), 0);
@@ -373,7 +378,7 @@ TEST_CASE("mps ftq int8 decode matches independent reference bit for bit")
 				ftq_mps_decode_8i(gq, datatype, cols, format, gout, (size_t)rows * cols);
 				ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(gout), TENSOR_LIST(hout), 0);
 				int8_t* const expected = (int8_t*)ccmalloc((size_t)rows * cols);
-				ftq_ref_decode_matrix(hq->data.u8, rows, cols, n, expected);
+				ftq_ref_decode_matrix(hq->data.u8, rows, cols, n, coset64, expected);
 				size_t mismatches = 0, first = (size_t)-1, i;
 				for (i = 0; i < (size_t)rows * cols; i++)
 					if ((int8_t)hout->data.u8[i] != expected[i])
@@ -394,7 +399,17 @@ TEST_CASE("mps ftq int8 decode matches independent reference bit for bit")
 	}
 }
 
-TEST_CASE("mps ftq selected expert int8 decode matches independent reference bit for bit")
+TEST_CASE("mps ftq int8 decode matches independent reference bit for bit")
+{
+	ftq_test_int8_decode(0, __case_result__);
+}
+
+TEST_CASE("mps ftq coset64 int8 decode matches independent reference bit for bit")
+{
+	ftq_test_int8_decode(1, __case_result__);
+}
+
+static void ftq_test_selected_decode(const int coset64, int* const __case_result__)
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_GEMM_FORWARD, CCV_NNC_BACKEND_MPS));
 	const int experts = 8;
@@ -404,7 +419,7 @@ TEST_CASE("mps ftq selected expert int8 decode matches independent reference bit
 	const int bincount = 4;
 	const int h_indices[4] = { 1, 5, 2, 7 };
 	const int h_counts[4] = { 2, 0, 3, 1 };
-	const int rates[] = { 16, 30, 48, 50, 58, 66, 88 };
+	const int rates[] = { 16, 30, 48, 50, 58, 66, 72, 78, 84, 88 };
 	ccv_nnc_tensor_t* const hidx = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32S, bincount), 0);
 	ccv_nnc_tensor_t* const gidx = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32S, bincount), 0);
 	ccv_nnc_tensor_t* const hcnt = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32S, bincount), 0);
@@ -416,7 +431,7 @@ TEST_CASE("mps ftq selected expert int8 decode matches independent reference bit
 	for (r = 0; r < (int)(sizeof(rates) / sizeof(rates[0])); r++)
 	{
 		const int n = rates[r];
-		const int format = ftq_format_of(n);
+		const int format = ftq_format_of(n, coset64);
 		const int datatype = CCV_16F;
 		const size_t scale_size = CCV_GET_DATA_TYPE_SIZE(datatype);
 		ccv_nnc_tensor_t* const hq = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_3d_params(CCV_TENSOR_CPU_MEMORY, datatype, experts, rows_per_expert, cols), format), 0);
@@ -431,7 +446,7 @@ TEST_CASE("mps ftq selected expert int8 decode matches independent reference bit
 		ftq_mps_decode_8i_selected(gq, gidx, gcnt, datatype, experts, rows_per_expert, cols, bincount, format, gout);
 		ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(gout), TENSOR_LIST(hout), 0);
 		int8_t* const expected = (int8_t*)ccmalloc((size_t)total_rows * cols);
-		ftq_ref_decode_matrix(hq->data.u8, total_rows, cols, n, expected);
+		ftq_ref_decode_matrix(hq->data.u8, total_rows, cols, n, coset64, expected);
 		const size_t in_scale_offset = ftq_scale_offset(total_rows, cols, n);
 		int b;
 		for (b = 0; b < bincount; b++)
@@ -459,18 +474,28 @@ TEST_CASE("mps ftq selected expert int8 decode matches independent reference bit
 	ccv_nnc_tensor_free(hidx);
 }
 
-TEST_CASE("mps ftq fp decode matches reference bit for bit including zero weights")
+TEST_CASE("mps ftq selected expert int8 decode matches independent reference bit for bit")
+{
+	ftq_test_selected_decode(0, __case_result__);
+}
+
+TEST_CASE("mps ftq coset64 selected expert int8 decode matches independent reference bit for bit")
+{
+	ftq_test_selected_decode(1, __case_result__);
+}
+
+static void ftq_test_fp_decode(const int coset64, int* const __case_result__)
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_GEMM_FORWARD, CCV_NNC_BACKEND_MPS));
 	const int rows = 32;
 	const int cols = 272;
-	const int rates[] = { 16, 30, 48, 50, 58, 66, 88 };
+	const int rates[] = { 16, 30, 48, 50, 58, 66, 72, 78, 84, 88 };
 	int r, d;
 	for (r = 0; r < (int)(sizeof(rates) / sizeof(rates[0])); r++)
 		for (d = 0; d < 3; d++)
 		{
 			const int n = rates[r];
-			const int format = ftq_format_of(n);
+			const int format = ftq_format_of(n, coset64);
 			const int datatype = ftq_test_datatypes[d];
 			const size_t element_size = CCV_GET_DATA_TYPE_SIZE(datatype);
 			ccv_nnc_tensor_t* const hq = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_2d_params(CCV_TENSOR_CPU_MEMORY, datatype, rows, cols), format), 0);
@@ -484,7 +509,7 @@ TEST_CASE("mps ftq fp decode matches reference bit for bit including zero weight
 			ccv_nnc_dequantize_8i_rowwise_x(gq->data.u8, datatype, CCV_TENSOR_GPU_MEMORY, qsize, cols, format, gout->data.u8, (size_t)rows * cols);
 			ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(gout), TENSOR_LIST(hout), 0);
 			int8_t* const q8 = (int8_t*)ccmalloc((size_t)rows * cols);
-			ftq_ref_decode_matrix(hq->data.u8, rows, cols, n, q8);
+			ftq_ref_decode_matrix(hq->data.u8, rows, cols, n, coset64, q8);
 			size_t mismatches = 0, first = (size_t)-1, i;
 			for (i = 0; i < (size_t)rows * cols; i++)
 			{
@@ -515,9 +540,19 @@ TEST_CASE("mps ftq fp decode matches reference bit for bit including zero weight
 		}
 }
 
-static void ftq_check_dense_gemm_case(const int n, const int datatype, const int M, const int N, const int K, const int use_bias, const int disable_na, const uint32_t seed, int* const __case_result__)
+TEST_CASE("mps ftq fp decode matches reference bit for bit including zero weights")
 {
-	const int format = ftq_format_of(n);
+	ftq_test_fp_decode(0, __case_result__);
+}
+
+TEST_CASE("mps ftq coset64 fp decode matches reference bit for bit including zero weights")
+{
+	ftq_test_fp_decode(1, __case_result__);
+}
+
+static void ftq_check_dense_gemm_case(const int coset64, const int n, const int datatype, const int M, const int N, const int K, const int use_bias, const int disable_na, const uint32_t seed, int* const __case_result__)
+{
+	const int format = ftq_format_of(n, coset64);
 	ccv_nnc_tensor_t* const ha = ccv_nnc_tensor_new(0, ftq_2d_params(CCV_TENSOR_CPU_MEMORY, datatype, M, K), 0);
 	ccv_nnc_tensor_t* const ga = ccv_nnc_tensor_new(0, ftq_2d_params(CCV_TENSOR_GPU_MEMORY, datatype, M, K), 0);
 	ccv_nnc_tensor_t* const hw = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(ftq_2d_params(CCV_TENSOR_CPU_MEMORY, datatype, N, K), format), 0);
@@ -550,7 +585,7 @@ static void ftq_check_dense_gemm_case(const int n, const int datatype, const int
 	REQUIRE_EQ(status, CCV_NNC_EXEC_SUCCESS, "FTQ dense GEMM succeeds (n=%d dt=%x M=%d N=%d K=%d bias=%d no_na=%d)", n, datatype, M, N, K, use_bias, disable_na);
 	ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(gb), TENSOR_LIST(hb), 0);
 	int8_t* const q8 = (int8_t*)ccmalloc((size_t)N * K);
-	ftq_ref_decode_matrix(hw->data.u8, N, K, n, q8);
+	ftq_ref_decode_matrix(hw->data.u8, N, K, n, coset64, q8);
 	double max_err = 0;
 	int m, j, k;
 	for (m = 0; m < M; m++)
@@ -583,43 +618,63 @@ static void ftq_check_dense_gemm_case(const int n, const int datatype, const int
 	ccv_nnc_tensor_free(ha);
 }
 
-TEST_CASE("mps ftq dense gemv M = 1..3 and fused FP16 gemv M = 4..8 match reference")
+static void ftq_test_dense_gemv(const int coset64, int* const __case_result__)
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_GEMM_FORWARD, CCV_NNC_BACKEND_MPS));
-	const int rates[] = { 16, 30, 48, 50, 58, 66, 88 };
+	const int rates[] = { 16, 30, 48, 50, 58, 66, 72, 78, 84, 88 };
 	int r, d, m;
 	// M = 1..3 across all precisions (with and without bias, non-256 K % 16).
 	for (r = 0; r < (int)(sizeof(rates) / sizeof(rates[0])); r++)
 		for (d = 0; d < 3; d++)
 			for (m = 1; m <= 3; m++)
-				ftq_check_dense_gemm_case(rates[r], ftq_test_datatypes[d], m, 48, 272, (r + m) & 1, 0, 0x4001u + r * 53 + d * 17 + m, __case_result__);
+				ftq_check_dense_gemm_case(coset64, rates[r], ftq_test_datatypes[d], m, 48, 272, (r + m) & 1, 0, 0x4001u + r * 53 + d * 17 + m, __case_result__);
 	// M = 4..8 fused FP16 GEMV across rates <= 48 and > 48, with and without bias.
 	for (r = 0; r < (int)(sizeof(rates) / sizeof(rates[0])); r++)
 		for (m = 4; m <= 8; m++)
 		{
-			ftq_check_dense_gemm_case(rates[r], CCV_16F, m, 64, 272, m & 1, 0, 0x5001u + r * 71 + m, __case_result__);
+			ftq_check_dense_gemm_case(coset64, rates[r], CCV_16F, m, 64, 272, m & 1, 0, 0x5001u + r * 71 + m, __case_result__);
 			if (r == 2 || r == 5 || r == 6)
-				ftq_check_dense_gemm_case(rates[r], CCV_16F, m, 128, 512, !(m & 1), 0, 0x5501u + r * 71 + m, __case_result__);
+				ftq_check_dense_gemm_case(coset64, rates[r], CCV_16F, m, 128, 512, !(m & 1), 0, 0x5501u + r * 71 + m, __case_result__);
 		}
 }
 
-TEST_CASE("mps ftq dense gemm prefill and non-NA fallback match reference")
+TEST_CASE("mps ftq dense gemv M = 1..3 and fused FP16 gemv M = 4..8 match reference")
+{
+	ftq_test_dense_gemv(0, __case_result__);
+}
+
+TEST_CASE("mps ftq coset64 dense gemv M = 1..3 and fused FP16 gemv M = 4..8 match reference")
+{
+	ftq_test_dense_gemv(1, __case_result__);
+}
+
+static void ftq_test_dense_gemm(const int coset64, int* const __case_result__)
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_GEMM_FORWARD, CCV_NNC_BACKEND_MPS));
 	const int rates[] = { 16, 30, 50, 58, 88 };
 	int r;
 	for (r = 0; r < (int)(sizeof(rates) / sizeof(rates[0])); r++)
 	{
-		ftq_check_dense_gemm_case(rates[r], CCV_16F, 12, 64, 256, r & 1, 0, 0x6001u + r * 19, __case_result__);
-		ftq_check_dense_gemm_case(rates[r], CCV_32F, 6, 48, 272, !(r & 1), 0, 0x6101u + r * 19, __case_result__);
-		ftq_check_dense_gemm_case(rates[r], CCV_16BF, 5, 64, 256, 0, 0, 0x6201u + r * 19, __case_result__);
+		ftq_check_dense_gemm_case(coset64, rates[r], CCV_16F, 12, 64, 256, r & 1, 0, 0x6001u + r * 19, __case_result__);
+		ftq_check_dense_gemm_case(coset64, rates[r], CCV_32F, 6, 48, 272, !(r & 1), 0, 0x6101u + r * 19, __case_result__);
+		ftq_check_dense_gemm_case(coset64, rates[r], CCV_16BF, 5, 64, 256, 0, 0, 0x6201u + r * 19, __case_result__);
 		// Non-NA fallback (decodes to FP / Int8MatMul).
-		ftq_check_dense_gemm_case(rates[r], CCV_16F, 12, 64, 256, 1, 1, 0x6301u + r * 19, __case_result__);
-		ftq_check_dense_gemm_case(rates[r], CCV_32F, 6, 64, 256, 0, 1, 0x6401u + r * 19, __case_result__);
+		ftq_check_dense_gemm_case(coset64, rates[r], CCV_16F, 12, 64, 256, 1, 1, 0x6301u + r * 19, __case_result__);
+		ftq_check_dense_gemm_case(coset64, rates[r], CCV_32F, 6, 64, 256, 0, 1, 0x6401u + r * 19, __case_result__);
 	}
 }
 
-TEST_CASE("mps ftq interleaved batched gemv matches reference")
+TEST_CASE("mps ftq dense gemm prefill and non-NA fallback match reference")
+{
+	ftq_test_dense_gemm(0, __case_result__);
+}
+
+TEST_CASE("mps ftq coset64 dense gemm prefill and non-NA fallback match reference")
+{
+	ftq_test_dense_gemm(1, __case_result__);
+}
+
+static void ftq_test_batched_gemv(const int coset64, int* const __case_result__)
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_GEMM_FORWARD, CCV_NNC_BACKEND_MPS));
 	const int T_list[2] = { 1, 3 };
@@ -631,7 +686,7 @@ TEST_CASE("mps ftq interleaved batched gemv matches reference")
 		{
 			const int T = T_list[ti];
 			const int n = rates[r];
-			const int format = ftq_format_of(n);
+			const int format = ftq_format_of(n, coset64);
 			const int datatype = CCV_16F;
 			ccv_nnc_tensor_t* const ha = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(16F, T, G, 1, K), 0);
 			ccv_nnc_tensor_t* const ga = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 16F, T, G, 1, K), 0);
@@ -648,7 +703,7 @@ TEST_CASE("mps ftq interleaved batched gemv matches reference")
 			REQUIRE_EQ(ccv_nnc_cmd_exec(cmd, ccv_nnc_no_hint, 0, TENSOR_LIST(ga, gw), TENSOR_LIST(gb), 0), CCV_NNC_EXEC_SUCCESS, "interleaved batched FTQ GEMV succeeds");
 			ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(gb), TENSOR_LIST(hb), 0);
 			int8_t* const q8 = (int8_t*)ccmalloc((size_t)G * N * K);
-			ftq_ref_decode_matrix(hw->data.u8, G * N, K, n, q8);
+			ftq_ref_decode_matrix(hw->data.u8, G * N, K, n, coset64, q8);
 			double max_err = 0;
 			int t, g, j, k;
 			for (t = 0; t < T; t++)
@@ -676,7 +731,17 @@ TEST_CASE("mps ftq interleaved batched gemv matches reference")
 		}
 }
 
-TEST_CASE("mps ftq dense swiglu matches reference with distinct gate and up tables")
+TEST_CASE("mps ftq interleaved batched gemv matches reference")
+{
+	ftq_test_batched_gemv(0, __case_result__);
+}
+
+TEST_CASE("mps ftq coset64 interleaved batched gemv matches reference")
+{
+	ftq_test_batched_gemv(1, __case_result__);
+}
+
+static void ftq_test_dense_swiglu(const int coset64, int* const __case_result__)
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SWIGLU_FORWARD, CCV_NNC_BACKEND_MPS));
 	const int rates[] = { 16, 30, 58, 88 };
@@ -687,7 +752,7 @@ TEST_CASE("mps ftq dense swiglu matches reference with distinct gate and up tabl
 		for (mi = 0; mi < 2; mi++)
 		{
 			const int n = rates[r];
-			const int format = ftq_format_of(n);
+			const int format = ftq_format_of(n, coset64);
 			const int M = m_list[mi];
 			const int datatype = CCV_16F;
 			const float clamp_limit = r == 1 ? 3.5f : 0.0f;
@@ -715,8 +780,8 @@ TEST_CASE("mps ftq dense swiglu matches reference with distinct gate and up tabl
 			ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(gout), TENSOR_LIST(hout), 0);
 			int8_t* const qgate = (int8_t*)ccmalloc((size_t)N * K);
 			int8_t* const qup = (int8_t*)ccmalloc((size_t)N * K);
-			ftq_ref_decode_matrix(hgate->data.u8, N, K, n, qgate);
-			ftq_ref_decode_matrix(hup->data.u8, N, K, n, qup);
+			ftq_ref_decode_matrix(hgate->data.u8, N, K, n, coset64, qgate);
+			ftq_ref_decode_matrix(hup->data.u8, N, K, n, coset64, qup);
 			double max_err = 0;
 			int m, j, k;
 			for (m = 0; m < M; m++)
@@ -751,12 +816,22 @@ TEST_CASE("mps ftq dense swiglu matches reference with distinct gate and up tabl
 		}
 }
 
-static void ftq_check_segmented_gemm_case(const int n, const int datatype, const int experts, const int N, const int K, const int bincount, const int* const h_indices, const int* const h_counts, const int use_bias, const int disable_na, const int load_m, const uint32_t seed, int* const __case_result__)
+TEST_CASE("mps ftq dense swiglu matches reference with distinct gate and up tables")
+{
+	ftq_test_dense_swiglu(0, __case_result__);
+}
+
+TEST_CASE("mps ftq coset64 dense swiglu matches reference with distinct gate and up tables")
+{
+	ftq_test_dense_swiglu(1, __case_result__);
+}
+
+static void ftq_check_segmented_gemm_case(const int coset64, const int n, const int datatype, const int experts, const int N, const int K, const int bincount, const int* const h_indices, const int* const h_counts, const int use_bias, const int disable_na, const int load_m, const uint32_t seed, int* const __case_result__)
 {
 	int M = 0, b;
 	for (b = 0; b < bincount; b++)
 		M += h_counts[b];
-	const int format = ftq_format_of(n);
+	const int format = ftq_format_of(n, coset64);
 	ccv_nnc_tensor_t* const ha = ccv_nnc_tensor_new(0, ftq_2d_params(CCV_TENSOR_CPU_MEMORY, datatype, M, K), 0);
 	ccv_nnc_tensor_t* const ga = ccv_nnc_tensor_new(0, ftq_2d_params(CCV_TENSOR_GPU_MEMORY, datatype, M, K), 0);
 	ccv_nnc_tensor_t* const hidx = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32S, bincount), 0);
@@ -799,7 +874,7 @@ static void ftq_check_segmented_gemm_case(const int n, const int datatype, const
 	REQUIRE_EQ(status, CCV_NNC_EXEC_SUCCESS, "FTQ segmented GEMM succeeds (n=%d dt=%x M=%d N=%d K=%d bias=%d no_na=%d loadM=%d)", n, datatype, M, N, K, use_bias, disable_na, load_m);
 	ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(gb), TENSOR_LIST(hb), 0);
 	int8_t* const q8 = (int8_t*)ccmalloc((size_t)experts * N * K);
-	ftq_ref_decode_matrix(hw->data.u8, experts * N, K, n, q8);
+	ftq_ref_decode_matrix(hw->data.u8, experts * N, K, n, coset64, q8);
 	double max_err = 0;
 	int row = 0;
 	for (b = 0; b < bincount; b++)
@@ -842,60 +917,70 @@ static void ftq_check_segmented_gemm_case(const int n, const int datatype, const
 	ccv_nnc_tensor_free(ha);
 }
 
-TEST_CASE("mps ftq segmented gemv and segmented scaled gemm (32-row, 64-row, fallback) match reference")
+static void ftq_test_segmented_gemm(const int coset64, int* const __case_result__)
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_GEMM_FORWARD, CCV_NNC_BACKEND_MPS));
-	const int gemv_rates[] = { 16, 30, 48, 50, 58, 66, 88 };
+	const int gemv_rates[] = { 16, 30, 48, 50, 58, 66, 72, 78, 84, 88 };
 	const int gemv_idx[4] = { 0, 3, 1, 5 };
 	const int gemv_cnt[4] = { 1, 1, 1, 1 };
 	int r, d;
 	// Segmented GEMV (M == bincount), non-256 K % 16, all precisions, with/without bias.
 	for (r = 0; r < (int)(sizeof(gemv_rates) / sizeof(gemv_rates[0])); r++)
 		for (d = 0; d < 3; d++)
-			ftq_check_segmented_gemm_case(gemv_rates[r], ftq_test_datatypes[d], 6, 48, 272, 4, gemv_idx, gemv_cnt, (r + d) & 1, 0, 0, 0x8001u + r * 37 + d, __case_result__);
+			ftq_check_segmented_gemm_case(coset64, gemv_rates[r], ftq_test_datatypes[d], 6, 48, 272, 4, gemv_idx, gemv_cnt, (r + d) & 1, 0, 0, 0x8001u + r * 37 + d, __case_result__);
 
 	// Fused 32-row register tiles: rate < 32 (always 32-row) and rate >= 32 with M < 32 * bincount.
 	const int idx3[3] = { 2, 0, 4 };
 	const int cnt_small[3] = { 10, 19, 32 }; // M = 61 < 96 -> 32-row tile even for rate >= 32
-	ftq_check_segmented_gemm_case(16, CCV_16F, 6, 64, 128, 3, idx3, cnt_small, 0, 0, 0, 0x8101u, __case_result__);
-	ftq_check_segmented_gemm_case(30, CCV_32F, 6, 128, 192, 3, idx3, cnt_small, 0, 0, 0, 0x8102u, __case_result__);
-	ftq_check_segmented_gemm_case(58, CCV_16F, 6, 64, 128, 3, idx3, cnt_small, 0, 0, 0, 0x8103u, __case_result__);
-	ftq_check_segmented_gemm_case(88, CCV_16BF, 6, 64, 128, 3, idx3, cnt_small, 0, 0, 0, 0x8104u, __case_result__);
+	ftq_check_segmented_gemm_case(coset64, 16, CCV_16F, 6, 64, 128, 3, idx3, cnt_small, 0, 0, 0, 0x8101u, __case_result__);
+	ftq_check_segmented_gemm_case(coset64, 30, CCV_32F, 6, 128, 192, 3, idx3, cnt_small, 0, 0, 0, 0x8102u, __case_result__);
+	ftq_check_segmented_gemm_case(coset64, 58, CCV_16F, 6, 64, 128, 3, idx3, cnt_small, 0, 0, 0, 0x8103u, __case_result__);
+	ftq_check_segmented_gemm_case(coset64, 88, CCV_16BF, 6, 64, 128, 3, idx3, cnt_small, 0, 0, 0, 0x8104u, __case_result__);
 
 	// Fused 64-row register tiles: rate >= 32 and M >= 32 * bincount, hitting all 4 m_count branches
 	// (m < 32, m == 32, 32 < m < 64, m == 64) + K > 512 (exercises the K/512 outer loop and tail).
 	const int idx4[4] = { 1, 4, 0, 5 };
 	const int cnt_64[4] = { 10, 32, 45, 64 }; // M = 151 >= 128 -> 64-row register tiles!
-	const int rates_64[] = { 32, 48, 50, 58, 88 };
+	const int rates_64[] = { 32, 48, 50, 58, 72, 78, 84, 88 };
 	for (r = 0; r < (int)(sizeof(rates_64) / sizeof(rates_64[0])); r++)
 	{
-		ftq_check_segmented_gemm_case(rates_64[r], CCV_16F, 6, 128, 576, 4, idx4, cnt_64, 0, 0, 0, 0x8201u + r * 17, __case_result__);
-		ftq_check_segmented_gemm_case(rates_64[r], CCV_32F, 6, 64, 128, 4, idx4, cnt_64, 0, 0, 1, 0x8301u + r * 17, __case_result__);
+		ftq_check_segmented_gemm_case(coset64, rates_64[r], CCV_16F, 6, 128, 576, 4, idx4, cnt_64, 0, 0, 0, 0x8201u + r * 17, __case_result__);
+		ftq_check_segmented_gemm_case(coset64, rates_64[r], CCV_32F, 6, 64, 128, 4, idx4, cnt_64, 0, 0, 1, 0x8301u + r * 17, __case_result__);
 	}
 	// With loadM = 1, test switching M from 32-row to 64-row on the same format/N/K.
-	ftq_check_segmented_gemm_case(58, CCV_16F, 6, 64, 128, 3, idx3, cnt_small, 0, 0, 1, 0x8401u, __case_result__);
+	ftq_check_segmented_gemm_case(coset64, 58, CCV_16F, 6, 64, 128, 3, idx3, cnt_small, 0, 0, 1, 0x8401u, __case_result__);
 
 	// Non-fused expanded fallback: N/K not divisible by 64, fused_bias, and non-NA FP32.
-	ftq_check_segmented_gemm_case(30, CCV_16F, 6, 48, 80, 3, idx3, cnt_small, 0, 0, 0, 0x8501u, __case_result__);
-	ftq_check_segmented_gemm_case(58, CCV_32F, 6, 64, 128, 3, idx3, cnt_small, 1, 0, 0, 0x8502u, __case_result__);
-	ftq_check_segmented_gemm_case(58, CCV_32F, 6, 64, 128, 3, idx3, cnt_small, 0, 1, 0, 0x8503u, __case_result__);
-	ftq_check_segmented_gemm_case(58, CCV_16F, 6, 64, 128, 3, idx3, cnt_small, 0, 1, 0, 0x8504u, __case_result__);
+	ftq_check_segmented_gemm_case(coset64, 30, CCV_16F, 6, 48, 80, 3, idx3, cnt_small, 0, 0, 0, 0x8501u, __case_result__);
+	ftq_check_segmented_gemm_case(coset64, 58, CCV_32F, 6, 64, 128, 3, idx3, cnt_small, 1, 0, 0, 0x8502u, __case_result__);
+	ftq_check_segmented_gemm_case(coset64, 58, CCV_32F, 6, 64, 128, 3, idx3, cnt_small, 0, 1, 0, 0x8503u, __case_result__);
+	ftq_check_segmented_gemm_case(coset64, 58, CCV_16F, 6, 64, 128, 3, idx3, cnt_small, 0, 1, 0, 0x8504u, __case_result__);
 
 	// Whole-bank FP decode fallback when per-expert rows % 16 != 0 but total rows (experts * N) % 16 == 0.
 	const int idx2[2] = { 0, 1 };
 	const int cnt2_gemv[2] = { 1, 1 };
 	const int cnt2_gemm[2] = { 2, 2 };
-	ftq_check_segmented_gemm_case(30, CCV_16F, 2, 8, 64, 2, idx2, cnt2_gemv, 0, 0, 0, 0x8601u, __case_result__);
-	ftq_check_segmented_gemm_case(58, CCV_16F, 2, 8, 64, 2, idx2, cnt2_gemm, 1, 0, 0, 0x8602u, __case_result__);
+	ftq_check_segmented_gemm_case(coset64, 30, CCV_16F, 2, 8, 64, 2, idx2, cnt2_gemv, 0, 0, 0, 0x8601u, __case_result__);
+	ftq_check_segmented_gemm_case(coset64, 58, CCV_16F, 2, 8, 64, 2, idx2, cnt2_gemm, 1, 0, 0, 0x8602u, __case_result__);
 }
 
-static void ftq_check_segmented_swiglu_case(const int n, const int datatype, const int experts, const int N, const int K, const int bincount, const int* const h_indices, const int* const h_counts, const int broadcast_input, const float clamp_limit, const float gate_cap, const float up_cap, const int disable_na, const uint32_t seed, int* const __case_result__)
+TEST_CASE("mps ftq segmented gemv and segmented scaled gemm (32-row, 64-row, fallback) match reference")
+{
+	ftq_test_segmented_gemm(0, __case_result__);
+}
+
+TEST_CASE("mps ftq coset64 segmented gemv and segmented scaled gemm (32-row, 64-row, fallback) match reference")
+{
+	ftq_test_segmented_gemm(1, __case_result__);
+}
+
+static void ftq_check_segmented_swiglu_case(const int coset64, const int n, const int datatype, const int experts, const int N, const int K, const int bincount, const int* const h_indices, const int* const h_counts, const int broadcast_input, const float clamp_limit, const float gate_cap, const float up_cap, const int disable_na, const uint32_t seed, int* const __case_result__)
 {
 	int M = 0, b;
 	for (b = 0; b < bincount; b++)
 		M += h_counts[b];
 	const int input_rows = broadcast_input ? 1 : M;
-	const int format = ftq_format_of(n);
+	const int format = ftq_format_of(n, coset64);
 	ccv_nnc_tensor_t* const ha = ccv_nnc_tensor_new(0, ftq_2d_params(CCV_TENSOR_CPU_MEMORY, datatype, input_rows, K), 0);
 	ccv_nnc_tensor_t* const ga = ccv_nnc_tensor_new(0, ftq_2d_params(CCV_TENSOR_GPU_MEMORY, datatype, input_rows, K), 0);
 	ccv_nnc_tensor_t* const hidx = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32S, bincount), 0);
@@ -934,8 +1019,8 @@ static void ftq_check_segmented_swiglu_case(const int n, const int datatype, con
 	ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(gout), TENSOR_LIST(hout), 0);
 	int8_t* const qgate = (int8_t*)ccmalloc((size_t)experts * N * K);
 	int8_t* const qup = (int8_t*)ccmalloc((size_t)experts * N * K);
-	ftq_ref_decode_matrix(hgate->data.u8, experts * N, K, n, qgate);
-	ftq_ref_decode_matrix(hup->data.u8, experts * N, K, n, qup);
+	ftq_ref_decode_matrix(hgate->data.u8, experts * N, K, n, coset64, qgate);
+	ftq_ref_decode_matrix(hup->data.u8, experts * N, K, n, coset64, qup);
 	double max_err = 0;
 	int row = 0;
 	for (b = 0; b < bincount; b++)
@@ -986,46 +1071,46 @@ static void ftq_check_segmented_swiglu_case(const int n, const int datatype, con
 	ccv_nnc_tensor_free(ha);
 }
 
-TEST_CASE("mps ftq segmented swiglu small-batch, prefill (32/64-row), soft caps, and shared expert fusion")
+static void ftq_test_segmented_swiglu(const int coset64, int* const __case_result__)
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_SEGMENTED_SWIGLU_FORWARD, CCV_NNC_BACKEND_MPS));
-	const int small_rates[] = { 16, 30, 48, 50, 58, 88 };
+	const int small_rates[] = { 16, 30, 48, 50, 58, 72, 78, 84, 88 };
 	const int idx4[4] = { 1, 3, 0, 5 };
 	const int cnt_1[4] = { 1, 1, 1, 1 };
 	int r;
 	// Small batch packed decode (broadcast and non-broadcast, clamp, soft caps).
 	for (r = 0; r < (int)(sizeof(small_rates) / sizeof(small_rates[0])); r++)
 	{
-		ftq_check_segmented_swiglu_case(small_rates[r], CCV_16F, 6, 48, 272, 4, idx4, cnt_1, 1, 0, 0, 0, 0, 0x9001u + r * 29, __case_result__);
-		ftq_check_segmented_swiglu_case(small_rates[r], CCV_32F, 6, 48, 272, 4, idx4, cnt_1, 0, r == 1 ? 3.0f : 0, r == 2 ? 4.0f : 0, r == 3 ? 5.0f : 0, 0, 0x9101u + r * 29, __case_result__);
+		ftq_check_segmented_swiglu_case(coset64, small_rates[r], CCV_16F, 6, 48, 272, 4, idx4, cnt_1, 1, 0, 0, 0, 0, 0x9001u + r * 29, __case_result__);
+		ftq_check_segmented_swiglu_case(coset64, small_rates[r], CCV_32F, 6, 48, 272, 4, idx4, cnt_1, 0, r == 1 ? 3.0f : 0, r == 2 ? 4.0f : 0, r == 3 ? 5.0f : 0, 0, 0x9101u + r * 29, __case_result__);
 	}
 	// FP32 M = 48 (between TMCQ 36 and FTQ 64 threshold, packed small-batch path).
 	int idx24[24], cnt24[24], i;
 	for (i = 0; i < 24; i++)
 		idx24[i] = i % 6, cnt24[i] = 2; // M = 48 <= 64 and <= 24 * 3
-	ftq_check_segmented_swiglu_case(30, CCV_32F, 6, 64, 128, 24, idx24, cnt24, 0, 0, 0, 0, 0, 0x9201u, __case_result__);
-	ftq_check_segmented_swiglu_case(58, CCV_32F, 6, 64, 128, 24, idx24, cnt24, 0, 0, 0, 0, 0, 0x9202u, __case_result__);
+	ftq_check_segmented_swiglu_case(coset64, 30, CCV_32F, 6, 64, 128, 24, idx24, cnt24, 0, 0, 0, 0, 0, 0x9201u, __case_result__);
+	ftq_check_segmented_swiglu_case(coset64, 58, CCV_32F, 6, 64, 128, 24, idx24, cnt24, 0, 0, 0, 0, 0, 0x9202u, __case_result__);
 
 	// Prefill fused path: 32-row (n = 16, 30) and 64-row (n = 32, 58, 88) register tiles, distinct gate/up tables!
 	const int cnt_prefill[4] = { 12, 32, 44, 64 }; // M = 152 >= 128 -> 64-row register tiles for n >= 32
-	ftq_check_segmented_swiglu_case(16, CCV_16F, 6, 64, 128, 4, idx4, cnt_prefill, 0, 0, 0, 0, 0, 0x9301u, __case_result__);
-	ftq_check_segmented_swiglu_case(30, CCV_32F, 6, 64, 128, 4, idx4, cnt_prefill, 0, 2.5f, 0, 0, 0, 0x9302u, __case_result__);
-	ftq_check_segmented_swiglu_case(32, CCV_16F, 6, 128, 192, 4, idx4, cnt_prefill, 0, 0, 4.0f, 5.0f, 0, 0x9303u, __case_result__);
-	ftq_check_segmented_swiglu_case(58, CCV_16F, 6, 64, 128, 4, idx4, cnt_prefill, 0, 0, 0, 0, 0, 0x9304u, __case_result__);
-	ftq_check_segmented_swiglu_case(88, CCV_32F, 6, 64, 128, 4, idx4, cnt_prefill, 0, 0, 0, 0, 0, 0x9305u, __case_result__);
+	ftq_check_segmented_swiglu_case(coset64, 16, CCV_16F, 6, 64, 128, 4, idx4, cnt_prefill, 0, 0, 0, 0, 0, 0x9301u, __case_result__);
+	ftq_check_segmented_swiglu_case(coset64, 30, CCV_32F, 6, 64, 128, 4, idx4, cnt_prefill, 0, 2.5f, 0, 0, 0, 0x9302u, __case_result__);
+	ftq_check_segmented_swiglu_case(coset64, 32, CCV_16F, 6, 128, 192, 4, idx4, cnt_prefill, 0, 0, 4.0f, 5.0f, 0, 0x9303u, __case_result__);
+	ftq_check_segmented_swiglu_case(coset64, 58, CCV_16F, 6, 64, 128, 4, idx4, cnt_prefill, 0, 0, 0, 0, 0, 0x9304u, __case_result__);
+	ftq_check_segmented_swiglu_case(coset64, 88, CCV_32F, 6, 64, 128, 4, idx4, cnt_prefill, 0, 0, 0, 0, 0, 0x9305u, __case_result__);
 
 	// Non-64 expanded fallback and non-NA fallback.
 	const int cnt_med[4] = { 6, 5, 4, 5 }; // M = 20 > 12 -> segmented_scaled_swiglu
-	ftq_check_segmented_swiglu_case(58, CCV_16F, 6, 48, 80, 4, idx4, cnt_med, 0, 0, 0, 0, 0, 0x9401u, __case_result__);
-	ftq_check_segmented_swiglu_case(58, CCV_32F, 6, 64, 128, 4, idx4, cnt_med, 0, 0, 0, 0, 1, 0x9402u, __case_result__);
-	ftq_check_segmented_swiglu_case(58, CCV_16F, 6, 64, 128, 4, idx4, cnt_med, 0, 0, 0, 0, 1, 0x9403u, __case_result__);
+	ftq_check_segmented_swiglu_case(coset64, 58, CCV_16F, 6, 48, 80, 4, idx4, cnt_med, 0, 0, 0, 0, 0, 0x9401u, __case_result__);
+	ftq_check_segmented_swiglu_case(coset64, 58, CCV_32F, 6, 64, 128, 4, idx4, cnt_med, 0, 0, 0, 0, 1, 0x9402u, __case_result__);
+	ftq_check_segmented_swiglu_case(coset64, 58, CCV_16F, 6, 64, 128, 4, idx4, cnt_med, 0, 0, 0, 0, 1, 0x9403u, __case_result__);
 
 	// Fused shared expert (Q8_0) with FTQ routed experts (both n <= 48 and n > 48).
 	const int shared_rates[2] = { 30, 58 };
 	for (r = 0; r < 2; r++)
 	{
 		const int n = shared_rates[r];
-		const int format = ftq_format_of(n);
+		const int format = ftq_format_of(n, coset64);
 		const int experts = 4, N = 48, K = 256, shared_N = 32;
 		const int M = 4;
 		ccv_nnc_tensor_t* const ha = ccv_nnc_tensor_new(0, CPU_TENSOR_NHWC(32F, 1, K), 0);
@@ -1118,12 +1203,22 @@ TEST_CASE("mps ftq segmented swiglu small-batch, prefill (32/64-row), soft caps,
 	}
 }
 
-TEST_CASE("mps ftq rejects index_select, H256, and invalid tile shapes")
+TEST_CASE("mps ftq segmented swiglu small-batch, prefill (32/64-row), soft caps, and shared expert fusion")
+{
+	ftq_test_segmented_swiglu(0, __case_result__);
+}
+
+TEST_CASE("mps ftq coset64 segmented swiglu small-batch, prefill (32/64-row), soft caps, and shared expert fusion")
+{
+	ftq_test_segmented_swiglu(1, __case_result__);
+}
+
+static void ftq_test_invalid_inputs(const int coset64, int* const __case_result__)
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_GEMM_FORWARD, CCV_NNC_BACKEND_MPS));
 	// index_select must return CCV_NNC_EXEC_INVALID on FTQ.
 	{
-		ccv_nnc_tensor_t* const gw = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(GPU_TENSOR_NHWC(000, 16F, 32, 64), CCV_NNC_QX_8I_ROWWISE_FTQ_N30), 0);
+		ccv_nnc_tensor_t* const gw = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(GPU_TENSOR_NHWC(000, 16F, 32, 64), ftq_format_of(30, coset64)), 0);
 		ccv_nnc_tensor_t* const gidx = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 32S, 2), 0);
 		ccv_nnc_tensor_t* const gout = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 16F, 2, 64), 0);
 		ccv_nnc_cmd_t cmd = CMD_INDEX_SELECT_FORWARD();
@@ -1136,11 +1231,11 @@ TEST_CASE("mps ftq rejects index_select, H256, and invalid tile shapes")
 	// GEMM rejects H256 and non-16 shapes without asserting.
 	{
 		ccv_nnc_tensor_t* const ga = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 16F, 2, 64), 0);
-		ccv_nnc_tensor_t* const gw = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(GPU_TENSOR_NHWC(000, 16F, 32, 64), CCV_NNC_QX_8I_ROWWISE_FTQ_N30), 0);
+		ccv_nnc_tensor_t* const gw = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(GPU_TENSOR_NHWC(000, 16F, 32, 64), ftq_format_of(30, coset64)), 0);
 		ccv_nnc_tensor_t* const gb = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 16F, 2, 32), 0);
 		ccv_nnc_cmd_t cmd = CMD_GEMM_FORWARD(NO_TRANSPOSE, TRANSPOSE(0, 1));
 		cmd.backend = CCV_NNC_BACKEND_MPS;
-		gw->info.reserved = CCV_NNC_QX_8I_ROWWISE_FTQ_N30 | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256;
+		gw->info.reserved = ftq_format_of(30, coset64) | CCV_NNC_QX_8I_ROWWISE_HADAMARD_256;
 		REQUIRE_EQ(ccv_nnc_cmd_exec(cmd, ccv_nnc_no_hint, 0, TENSOR_LIST(ga, gw), TENSOR_LIST(gb), 0), CCV_NNC_EXEC_INVALID, "GEMM rejects FTQ + H256");
 		ccv_nnc_tensor_free(gb);
 		ccv_nnc_tensor_free(gw);
@@ -1149,7 +1244,7 @@ TEST_CASE("mps ftq rejects index_select, H256, and invalid tile shapes")
 	// Non-16 N or K rejected cleanly on GEMM and SwiGLU.
 	{
 		ccv_nnc_tensor_t* const ga = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 16F, 1, 24), 0);
-		ccv_nnc_tensor_t* const gw = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(GPU_TENSOR_NHWC(000, 16F, 32, 64), CCV_NNC_QX_8I_ROWWISE_FTQ_N30), 0);
+		ccv_nnc_tensor_t* const gw = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(GPU_TENSOR_NHWC(000, 16F, 32, 64), ftq_format_of(30, coset64)), 0);
 		gw->info.dim[0] = 24;
 		gw->info.dim[1] = 24;
 		ccv_nnc_tensor_t* const gb = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 16F, 1, 24), 0);
@@ -1173,7 +1268,7 @@ TEST_CASE("mps ftq rejects index_select, H256, and invalid tile shapes")
 		hidx->data.i32[0] = 0;
 		hcnt->data.i32[0] = 1;
 		ccv_nnc_cmd_exec(CMD_DATA_TRANSFER_FORWARD(), ccv_nnc_no_hint, 0, TENSOR_LIST(hidx, hcnt), TENSOR_LIST(gidx, gcnt), 0);
-		ccv_nnc_tensor_t* const gw = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(GPU_TENSOR_NHWC(000, 16F, 2, 8, 64), CCV_NNC_QX_8I_ROWWISE_FTQ_N30), 0);
+		ccv_nnc_tensor_t* const gw = ccv_nnc_tensor_new(0, ccv_nnc_tensor_8i_rowwise_x(GPU_TENSOR_NHWC(000, 16F, 2, 8, 64), ftq_format_of(30, coset64)), 0);
 		const ccv_nnc_tensor_param_t saved = gw->info;
 		gw->info.dim[0] = 1;
 		ccv_nnc_tensor_t* const gb = ccv_nnc_tensor_new(0, GPU_TENSOR_NHWC(000, 16F, 1, 8), 0);
@@ -1189,6 +1284,16 @@ TEST_CASE("mps ftq rejects index_select, H256, and invalid tile shapes")
 		ccv_nnc_tensor_free(hidx);
 		ccv_nnc_tensor_free(ga);
 	}
+}
+
+TEST_CASE("mps ftq rejects index_select, H256, and invalid tile shapes")
+{
+	ftq_test_invalid_inputs(0, __case_result__);
+}
+
+TEST_CASE("mps ftq coset64 rejects index_select, H256, and invalid tile shapes")
+{
+	ftq_test_invalid_inputs(1, __case_result__);
 }
 
 #endif

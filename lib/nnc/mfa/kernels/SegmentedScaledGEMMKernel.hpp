@@ -20,12 +20,13 @@ struct SegmentedScaledGEMMKernel {
   NS::SharedPtr<MTL::ComputePipelineState> foldTablePipeline;
   std::string source;
 
-  // Expanded quadrant-folded FTQ pair table size (0x10400 ushorts; only the 2048 entries at 0 and 0x10000 are read).
+  // FTQ addresses two 1024-entry ranges at 0 and 0x10000. COSET64 indexes the first 65536 entries by state.
   static constexpr size_t kFTQFoldTableBytes = 0x10400 * sizeof(uint16_t);
 
   SegmentedScaledGEMMKernel(SegmentedScaledGEMMKernelDescriptor descriptor, MTL::Device* const device);
 
   uint16_t threadgroupSize(MTL::ComputePipelineState* const pipelineState) const noexcept;
+  MTL::Size foldTableGridSize() const noexcept;
   uint32_t maxTileRecords(uint32_t originalM, uint32_t bincount) const noexcept;
 
   static bool usesRegisterTiles(uint32_t format) noexcept;

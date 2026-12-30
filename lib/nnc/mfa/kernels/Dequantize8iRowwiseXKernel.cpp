@@ -259,6 +259,39 @@ MTL::Size Dequantize8iRowwiseXKernel::gridSize(uint32_t dispatchItems) const noe
 	return MTL::Size((dispatchItems + 255) / 256, 1, 1);
 }
 
+std::string Dequantize8iRowwiseXKernel::createFTQPairSource(const uint32_t format) noexcept
+{
+	if (!ccv_nnc_mfa_ftq_coset64(format))
+		return R"(
+inline half2 ftq_pair(half2 base, uint h)
+{
+  return as_type<half2>(as_type<uint>(base) ^ (h & 0x80008000u));
+}
+)";
+
+	// Bits 25..30 select the two magnitude adjustments and the two signed offsets.
+	// All intermediate integers are exact in half precision.
+	std::string shader = "constant half4 ftq_adjustments[64] = {";
+	for (int i = 0; i < 64; ++i)
+	{
+		if (i % 4 == 0)
+			shader += "\n  ";
+		shader += "half4(" + std::to_string((i & 16) ? 1 : -1) + "," + std::to_string((i & 32) ? 1 : -1) + "," +
+			std::to_string(2 * (i & 3) - 3) + "," + std::to_string(2 * ((i >> 2) & 3) - 3) + "),";
+	}
+	shader += R"(
+};
+inline half2 ftq_pair(half2 base, uint h)
+{
+  const half4 adjustment = ftq_adjustments[(h >> 25) & 63u];
+  const half2 m = fma(floor(base * 0.125h), adjustment.xy, base);
+  const half2 v = as_type<half2>(as_type<uint>(m) ^ (h & 0x80008000u));
+  return clamp(v + adjustment.zw, -127.0h, 127.0h);
+}
+)";
+	return shader;
+}
+
 std::string Dequantize8iRowwiseXKernel::createFP4PairSource(const uint32_t format, const bool packed) noexcept
 {
 	// A byte selects two signed E2M1 values, doubled to match the rowwise integer decoder.
@@ -742,6 +775,7 @@ inline void tmcq_codebook_load(threadgroup half2* table, device const uint* code
 }
 )";
 		if (isFTQ) {
+			shader += createFTQPairSource(format);
 			shader += R"(
 // int8 codes of row r (weights 16 r ... 16 r + 15) of an FTQ tile, as q[0 .. 3] = columns 0-3, ..., 12-15.
 // Pair j reads the 16-bit window ending at floor((j + 1) Rate / 8) and applies quadrant folding to the 512-pair
@@ -777,9 +811,7 @@ inline void tmcq_decode_row(device const uint* tile, uint r, thread int4* q, thr
     const uint k = (((i + 1u) * Rate) >> 3) - (Rate >> 3);
     const uint state = (k <= 48u ? uint(lo >> k) : uint(hi >> (k - 32u))) & 0xffffu;
     const uint h = state * 0x83DCD12Du;
-    uint packed = as_type<uint>(table[(h >> 16) & 511u]);
-    packed ^= h & 0x80008000u;
-    const char2 v = char2(as_type<half2>(packed));
+    const char2 v = char2(ftq_pair(table[(h >> 16) & 511u], h));
     c[2u * i] = v.x;
     c[2u * i + 1u] = v.y;
   }

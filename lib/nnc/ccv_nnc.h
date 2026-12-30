@@ -1249,6 +1249,47 @@ enum {
 	 * These are ROWWISE_X formats, distinct from native checkpoint bytes. */
 	CCV_NNC_QX_8I_ROWWISE_NVFP4,
 	CCV_NNC_QX_8I_ROWWISE_MXFP4,
+	/* FTQ COSET64 (decode only, CPU and Metal) uses the same rates, tiles, non-negative base table and
+	 * row scales as FTQ. For component i = 0, 1 of the base pair, add floor(a / 8) to its magnitude a
+	 * if bit 29 + i of h is set, otherwise subtract it. Apply the FTQ sign, then add
+	 * 2 * ((h >> (25 + 2 * i)) & 3) - 3 and clamp the result to [-127, 127]. */
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N16,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N18,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N20,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N22,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N24,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N26,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N28,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N30,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N32,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N34,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N36,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N38,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N40,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N42,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N44,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N46,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N48,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N50,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N52,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N54,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N56,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N58,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N60,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N62,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N64,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N66,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N68,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N70,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N72,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N74,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N76,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N78,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N80,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N82,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N84,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N86,
+	CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N88,
 };
 
 /* Modifiers for the format argument / tensor reserved field of ROWWISE_X. */
@@ -1341,6 +1382,7 @@ CCV_WARN_UNUSED(size_t) ccv_nnc_8i_rowwise_x_data_size(const int format, const i
  * TMCQ writes the built-in pair table (ccv_nnc_trellis_builtin_table.inc) at the start of the output and fits the
  * tiles to it unweighted: a tail-biting Viterbi per tile on the squared error, row scale rms(row) / cb_rms (cb_rms
  * the code rms over all window states). It returns 0 with an imatrix or a Hessian.
+ * FTQ COSET64 is decode-only. Quantizing to these formats returns 0 without writing output.
  */
 CCV_WARN_UNUSED(size_t) ccv_nnc_quantize_8i_rowwise_x(const void* input, const int datatype, const int memory_type, const size_t input_length, const size_t row_length, const int format, const float* const imatrix, const size_t imatrix_length, const float* const hessian, const size_t hessian_length, void* output, const size_t output_length);
 /**

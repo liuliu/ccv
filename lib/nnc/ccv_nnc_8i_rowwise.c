@@ -1464,7 +1464,7 @@ static void _ccv_nnc_8i_rowwise_tmcq_decode_tile(const uint8_t* const input, con
 
 // Decode the 256 int8 codes of FTQ tile g (16-bit LSB-first tail-biting window ending at floor((j + 1) n / 8),
 // quadrant-folded 512-pair non-negative base table).
-static void _ccv_nnc_8i_rowwise_ftq_decode_tile(const uint8_t* const input, const size_t g, const int n, const int8_t* const table, int8_t* const q8)
+static void _ccv_nnc_8i_rowwise_ftq_decode_tile(const uint8_t* const input, const size_t g, const int n, const int coset64, const int8_t* const table, int8_t* const q8)
 {
 	const int T = 16 * n;
 	assert(T >= 256 && T <= 1408);
@@ -1486,8 +1486,23 @@ static void _ccv_nnc_8i_rowwise_ftq_decode_tile(const uint8_t* const input, cons
 			state |= (uint32_t)bits[end + j] << j;
 		const uint32_t h = state * 0x83DCD12Du;
 		const int k = (int)((h >> 16) & 511u);
-		q8[2 * pj] = (int8_t)((h & 0x8000u) ? -(int)table[2 * k] : (int)table[2 * k]);
-		q8[2 * pj + 1] = (int8_t)((h & 0x80000000u) ? -(int)table[2 * k + 1] : (int)table[2 * k + 1]);
+		int x = table[2 * k], y = table[2 * k + 1];
+		if (coset64)
+		{
+			x += (h & (1u << 29)) ? x >> 3 : -(x >> 3);
+			y += (h & (1u << 30)) ? y >> 3 : -(y >> 3);
+		}
+		x = (h & 0x8000u) ? -x : x;
+		y = (h & 0x80000000u) ? -y : y;
+		if (coset64)
+		{
+			x += 2 * (int)((h >> 25) & 3u) - 3;
+			y += 2 * (int)((h >> 27) & 3u) - 3;
+			x = ccv_clamp(x, -127, 127);
+			y = ccv_clamp(y, -127, 127);
+		}
+		q8[2 * pj] = (int8_t)x;
+		q8[2 * pj + 1] = (int8_t)y;
 	}
 }
 
@@ -3045,6 +3060,9 @@ CCV_WARN_UNUSED(size_t) ccv_nnc_quantize_8i_rowwise_x(const void* input, const i
 	}
 	if (ccv_nnc_8i_rowwise_x_is_tiled(format))
 	{
+		// The FTQ encoder scores only the 2048 folded pairs, without COSET64 adjustments.
+		if (ccv_nnc_8i_rowwise_x_is_ftq_coset64(format))
+			return 0;
 		// TMCQ / FTQ: whole 16 x 16 tiles, unweighted (no imatrix or Hessian).
 		if (imatrix || imatrix_length || hessian || hessian_length || row_length % 16 != 0 || row_count == 0 || row_count % 16 != 0 ||
 			(format & ~CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK))
@@ -3088,6 +3106,7 @@ void ccv_nnc_dequantize_8i_rowwise_x(const void* input, const int datatype, cons
 		assert(!(format & ~CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK));
 		assert(row_length % 16 == 0 && row_count % 16 == 0);
 		const int ftq = ccv_nnc_8i_rowwise_x_is_ftq(format);
+		const int coset64 = ccv_nnc_8i_rowwise_x_is_ftq_coset64(format);
 		const int n = ftq ? ccv_nnc_8i_rowwise_x_ftq_rate(format) : ccv_nnc_8i_rowwise_x_tmcq_rate(format);
 		const size_t strips = row_length / 16;
 		parallel_for(tr, (int)(row_count / 16)) {
@@ -3100,7 +3119,7 @@ void ccv_nnc_dequantize_8i_rowwise_x(const void* input, const int datatype, cons
 			{
 				int8_t q8[256];
 				if (ftq)
-					_ccv_nnc_8i_rowwise_ftq_decode_tile(u8, (size_t)tr * strips + tc, n, table, q8);
+					_ccv_nnc_8i_rowwise_ftq_decode_tile(u8, (size_t)tr * strips + tc, n, coset64, table, q8);
 				else
 					_ccv_nnc_8i_rowwise_tmcq_decode_tile(u8, (size_t)tr * strips + tc, n, table, q8);
 				int t;

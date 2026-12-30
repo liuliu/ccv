@@ -209,6 +209,7 @@ inline void tmcq_codebook_load(threadgroup half2* table, device const uint* code
 }
 )";
 		if (isFTQ) {
+			shader += Dequantize8iRowwiseXKernel::createFTQPairSource(format);
 			shader += R"(
 inline void tmcq_decode_row(device const uint* tile, uint r, thread int4* q, threadgroup const half2* table)
 {
@@ -241,9 +242,7 @@ inline void tmcq_decode_row(device const uint* tile, uint r, thread int4* q, thr
     const uint k = (((i + 1u) * Rate) >> 3) - (Rate >> 3);
     const uint state = (k <= 48u ? uint(lo >> k) : uint(hi >> (k - 32u))) & 0xffffu;
     const uint h = state * 0x83DCD12Du;
-    uint packed = as_type<uint>(table[(h >> 16) & 511u]);
-    packed ^= h & 0x80008000u;
-    const char2 v = char2(as_type<half2>(packed));
+    const char2 v = char2(ftq_pair(table[(h >> 16) & 511u], h));
     c[2u * i] = v.x;
     c[2u * i + 1u] = v.y;
   }

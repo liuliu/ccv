@@ -1346,6 +1346,7 @@ inline void tmcq_codebook_load(threadgroup half2* table, device const uint* code
 )";
   const bool isFTQ = ccv_nnc_mfa_ftq_rate(descriptor.format) != 0;
   if (isFTQ) {
+    shader += Dequantize8iRowwiseXKernel::createFTQPairSource(descriptor.format);
     shader += R"(
 // FTQ codes of rows r0 .. r0 + R - 1 of a tile: 16-bit LSB-first window ending at floor((j + 1) Rate / 8)
 // and quadrant-folded 512-pair base table.
@@ -1382,9 +1383,7 @@ inline void tmcq_decode_rows(device const uint* tile, uint r0, thread half4* q, 
       const uint sub = k & 31u;
       const uint state = (sub + 16u <= 32u ? (f[fi] >> sub) : ((f[fi] >> sub) | (f[fi + 1] << (32u - sub)))) & 0xffffu;
       const uint h = state * 0x83DCD12Du;
-      uint packed = as_type<uint>(table[(h >> 16) & 511u]);
-      packed ^= h & 0x80008000u;
-      c[i] = as_type<half2>(packed);
+      c[i] = ftq_pair(table[(h >> 16) & 511u], h);
     }
     q[4 * rr + 0] = half4(c[0], c[1]);
     q[4 * rr + 1] = half4(c[2], c[3]);

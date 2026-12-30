@@ -877,7 +877,7 @@ TEST_CASE("MPS MoE weights streaming stages TMCQ experts with their own tables f
 	_moe_weights_streaming_tmcq_case(1, __case_result__);
 }
 
-static void _moe_weights_streaming_ftq_case(const int own_tables, int* const __case_result__)
+static void _moe_weights_streaming_ftq_case(const int own_tables, const int coset64, int* const __case_result__)
 {
 	// Static-rate FTQ experts are whole 16-row tile rows with a 1024-byte non-negative fold base table at byte 0.
 	const int experts = 32;
@@ -891,11 +891,9 @@ static void _moe_weights_streaming_ftq_case(const int own_tables, int* const __c
 		"/tmp/ccv-moe-ftq-up-XXXXXX",
 		"/tmp/ccv-moe-ftq-down-XXXXXX",
 	};
-	const int formats[3] = {
-		CCV_NNC_QX_8I_ROWWISE_FTQ_N30,
-		CCV_NNC_QX_8I_ROWWISE_FTQ_N30,
-		CCV_NNC_QX_8I_ROWWISE_FTQ_N58,
-	};
+	const int gate_up = coset64 ? CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N30 : CCV_NNC_QX_8I_ROWWISE_FTQ_N30;
+	const int down = coset64 ? CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N58 : CCV_NNC_QX_8I_ROWWISE_FTQ_N58;
+	const int formats[3] = { gate_up, gate_up, down };
 	int i;
 	for (i = 0; i < 3; i++)
 	{
@@ -990,13 +988,19 @@ static void _moe_weights_streaming_ftq_case(const int own_tables, int* const __c
 TEST_CASE("MPS MoE weights streaming stages FTQ experts with built-in base table")
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_MOE_WEIGHTS_STREAMING_FORWARD, CCV_NNC_BACKEND_MPS));
-	_moe_weights_streaming_ftq_case(0, __case_result__);
+	_moe_weights_streaming_ftq_case(0, 0, __case_result__);
 }
 
 TEST_CASE("MPS MoE weights streaming stages FTQ experts with per-projection fold tables")
 {
 	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_MOE_WEIGHTS_STREAMING_FORWARD, CCV_NNC_BACKEND_MPS));
-	_moe_weights_streaming_ftq_case(1, __case_result__);
+	_moe_weights_streaming_ftq_case(1, 0, __case_result__);
+}
+
+TEST_CASE("MPS MoE weights streaming stages FTQ COSET64 experts with per-projection tables")
+{
+	GUARD_ELSE_RETURN(ccv_nnc_cmd_ok(CCV_NNC_MOE_WEIGHTS_STREAMING_FORWARD, CCV_NNC_BACKEND_MPS));
+	_moe_weights_streaming_ftq_case(1, 1, __case_result__);
 }
 
 #include "case_main.h"

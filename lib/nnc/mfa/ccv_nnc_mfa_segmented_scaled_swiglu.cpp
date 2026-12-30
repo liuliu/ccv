@@ -250,7 +250,7 @@ static void encode_projection(
       MTL::ResourceUsageRead | MTL::ResourceUsageWrite : MTL::ResourceUsageWrite);
     encoder->setBuffer(weight, weight_offset, 0);
     encoder->setBuffer(scratch, p_layout.fold_table_offset, 1);
-    encoder->dispatchThreadgroups(MTL::Size(1, 1, 1), MTL::Size(256, 1, 1));
+    encoder->dispatchThreadgroups(segmented_kernel->foldTableGridSize(), MTL::Size(256, 1, 1));
     command_batch->finishCommand(encoder);
   }
 
@@ -263,7 +263,7 @@ static void encode_projection(
   if (destination != scratch)
     encoder->useResource(destination, MTL::ResourceUsageWrite);
   // A TMCQ weight of the fused tile decode as stored: its pair table at buffer(7), then the tiles.
-  // An FTQ weight uses the GPU-expanded sparse fold LUT in scratch at buffer(7).
+  // An FTQ weight uses the GPU-expanded pair table in scratch at buffer(7).
   const size_t codebook_size = (size_t)ccv_nnc_mfa_tmcq_codebook_size(execution.segmented_desc.format);
   if (is_ftq)
     encoder->setBuffer(scratch, p_layout.fold_table_offset, 7);

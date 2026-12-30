@@ -239,17 +239,25 @@ static inline int ccv_nnc_8i_rowwise_x_tmcq_rate(const int format)
 	return 16 + 2 * ((format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK) - CCV_NNC_QX_8I_ROWWISE_TMCQ_N16);
 }
 
+static inline int ccv_nnc_8i_rowwise_x_is_ftq_coset64(const int format)
+{
+	const int codec = format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK;
+	return codec >= CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N16 && codec <= CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N88;
+}
+
 static inline int ccv_nnc_8i_rowwise_x_is_ftq(const int format)
 {
 	const int codec = format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK;
-	return codec >= CCV_NNC_QX_8I_ROWWISE_FTQ_N16 && codec <= CCV_NNC_QX_8I_ROWWISE_FTQ_N88;
+	return (codec >= CCV_NNC_QX_8I_ROWWISE_FTQ_N16 && codec <= CCV_NNC_QX_8I_ROWWISE_FTQ_N88) ||
+		ccv_nnc_8i_rowwise_x_is_ftq_coset64(codec);
 }
 
 /* The FTQ rate n (n / 16 bits per weight). */
 static inline int ccv_nnc_8i_rowwise_x_ftq_rate(const int format)
 {
 	assert(ccv_nnc_8i_rowwise_x_is_ftq(format));
-	return 16 + 2 * ((format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK) - CCV_NNC_QX_8I_ROWWISE_FTQ_N16);
+	const int base = ccv_nnc_8i_rowwise_x_is_ftq_coset64(format) ? CCV_NNC_QX_8I_ROWWISE_FTQ_COSET64_N16 : CCV_NNC_QX_8I_ROWWISE_FTQ_N16;
+	return 16 + 2 * ((format & CCV_NNC_QX_8I_ROWWISE_FORMAT_MASK) - base);
 }
 
 static inline int ccv_nnc_8i_rowwise_x_is_tiled(const int format)

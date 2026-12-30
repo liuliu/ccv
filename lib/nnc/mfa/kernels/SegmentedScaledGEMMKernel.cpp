@@ -179,6 +179,12 @@ uint16_t SegmentedScaledGEMMKernel::threadgroupSize(MTL::ComputePipelineState* c
   return pipelineState->threadExecutionWidth() * executionSIMDGroups;
 }
 
+MTL::Size SegmentedScaledGEMMKernel::foldTableGridSize() const noexcept
+{
+  // One thread per 16-bit state for COSET64. Ordinary FTQ expands eight pairs per thread in a single group.
+  return MTL::Size(ccv_nnc_mfa_ftq_coset64(format) ? 65536 / 256 : 1, 1, 1);
+}
+
 uint32_t SegmentedScaledGEMMKernel::maxTileRecords(uint32_t originalM, uint32_t bincount) const noexcept
 {
   const uint32_t tilesPerBin = (originalM + blockDimensions[0] - 1) / blockDimensions[0];
@@ -264,7 +270,7 @@ std::string SegmentedScaledGEMMKernel::createSource() const noexcept
   }
   if (format) {
     source.SetValue("PACKED_ROW_BYTES", packedRowBytes);
-    // TMCQ takes the raw 512-pair table at buffer(7); FTQ takes the expanded 2048-entry fold LUT in scratch at buffer(7).
+    // TMCQ takes the raw 512-pair table at buffer(7); FTQ takes the expanded fold or COSET64 LUT in scratch at buffer(7).
     source.SetValue("TMCQ_CODEBOOK_ARGUMENT", tileRate ? "    device const ushort* codebook [[buffer(7)]],\n" : "");
     source.SetValue("REGISTER_WEIGHT_ROW_OFFSET", tileRate || format == CCV_NNC_QX_8I_ROWWISE_Q2_K || format == CCV_NNC_QX_8I_ROWWISE_MXFP4 ?
       "  // Address the row inside decode_weight_tiles." :
@@ -404,7 +410,23 @@ inline uint4 tmcq_decode_row_bytes(device const uint* tile, uint n, uint r, thre
 }
 )";
   } else if (ftqRate) {
-    source += R"(
+    if (ccv_nnc_mfa_ftq_coset64(format)) {
+      // COSET64 uses all six hash bits omitted from the sparse FTQ index. Expand one pair per state.
+      source += Dequantize8iRowwiseXKernel::createFTQPairSource(format);
+      source += R"(
+[[kernel, max_total_threads_per_threadgroup(256)]] void segmented_scaled_gemm_expand_ftq_fold(
+    device const char2* pairs [[buffer(0)]],
+    device ushort* table [[buffer(1)]],
+    uint state [[thread_position_in_grid]])
+{
+  const uint h = state * 0x83DCD12Du;
+  table[state] = as_type<ushort>(char2(ftq_pair(half2(pairs[(h >> 16) & 511u]), h)));
+}
+)";
+      source.SetValue("FTQ_INDEX", "state");
+    } else {
+      source.SetValue("FTQ_INDEX", "((state * 0x83DCD12Du) >> 15) & 0x103ffu");
+      source += R"(
 // Expands the 512 non-negative int8 base pairs into the 2048-entry sparse fold LUT in scratch:
 // entry (h >> 15) & 0x103ff gives the signed int8 pair (q0 low byte, q1 high byte) for h = state * 0x83DCD12D.
 [[kernel, max_total_threads_per_threadgroup(256)]] void segmented_scaled_gemm_expand_ftq_fold(
@@ -419,6 +441,9 @@ inline uint4 tmcq_decode_row_bytes(device const uint* tile, uint n, uint r, thre
     table[(i & 1023u) | ((i >> 10) << 16)] = ushort((uchar)x) | (ushort((uchar)y) << 8);
   }
 }
+)";
+    }
+    source += R"(
 
 inline uint tmcq_funnel(uint lo, uint hi, uint o)
 {
@@ -455,7 +480,7 @@ inline uint4 ftq_decode_row_bytes(device const uint* tile, uint n, uint r, devic
   {
     const uint k = (((i + 1u) * n) >> 3) - (n >> 3);
     const uint state = (k <= 48u ? uint(lo >> k) : uint(hi >> (k - 32u))) & 0xffffu;
-    t[i] = table[((state * 0x83DCD12Du) >> 15) & 0x103ffu];
+    t[i] = table[{{FTQ_INDEX}}];
   }
   return uint4(t[0] | (t[1] << 16), t[2] | (t[3] << 16), t[4] | (t[5] << 16), t[6] | (t[7] << 16));
 }
@@ -634,7 +659,7 @@ __attribute__((always_inline)) inline void decode_weight_tiles(thread register_t
 )";
     } else if (ftqRate) {
       source += R"(
-// FTQ reads the pre-expanded 2048-entry fold table from device memory (4 KB active footprint in L1):
+// FTQ reads the pre-expanded pair table from device memory:
 // no threadgroup copy and no barrier before the K loop.
 struct decode_tables {
   device const ushort* table;

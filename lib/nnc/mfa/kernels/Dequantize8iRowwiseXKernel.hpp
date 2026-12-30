@@ -20,6 +20,9 @@ struct Dequantize8iRowwiseXKernel {
 	// Metal source defining decode_group(source, group_index, q8) for one packed format, shared with fused kernels.
 	static std::string createDecodeGroupSource(uint32_t format) noexcept;
 
+	// Decode a quadrant-folded or COSET64 pair from the FTQ base table and the state hash.
+	static std::string createFTQPairSource(uint32_t format) noexcept;
+
 	// FP4 pair lookup and MXFP4 word extraction. Register tiles use two packed signed bytes per pair.
 	static std::string createFP4PairSource(uint32_t format, bool packed) noexcept;
 
